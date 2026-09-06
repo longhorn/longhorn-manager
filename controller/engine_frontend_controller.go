@@ -720,16 +720,15 @@ func (efc *EngineFrontendController) CreateInstance(obj interface{}) (*longhorn.
 			nvmeTcpNrIoQueues = int(nvmeTcpNrIoQueuesInt64)
 		}
 	}
+	volume, err := efc.ds.GetVolumeRO(ef.Spec.VolumeName)
+	if err != nil {
+		return nil, err
+	}
 
 	ef.Status.Starting = true
 	efName := ef.Name
 	if ef, err = efc.ds.UpdateEngineFrontendStatus(ef); err != nil {
 		return nil, errors.Wrapf(err, "failed to update engine frontend %v status.starting to true", efName)
-	}
-
-	volume, err := efc.ds.GetVolumeRO(ef.Spec.VolumeName)
-	if err != nil {
-		return nil, err
 	}
 
 	// Create initiator instance via Instance Manager
@@ -1283,7 +1282,7 @@ func copyEngineFrontendNvmeTCPPaths(paths []longhorn.EngineFrontendNvmeTCPPath) 
 
 func getEngineFrontendTargetFromPaths(activePath string, targetPort int32, paths []longhorn.EngineFrontendNvmeTCPPath) (string, int, bool) {
 	for _, path := range paths {
-		if fmt.Sprintf("%s:%d", path.TargetIP, path.TargetPort) == activePath && path.TargetIP != "" && path.TargetPort != 0 {
+		if util.BuildTargetAddress(path.TargetIP, path.TargetPort) == activePath && path.TargetIP != "" && path.TargetPort != 0 {
 			return path.TargetIP, path.TargetPort, true
 		}
 	}

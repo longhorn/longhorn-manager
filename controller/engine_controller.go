@@ -738,12 +738,18 @@ func (ec *EngineController) CreateInstance(obj interface{}) (*longhorn.InstanceP
 		return nil, err
 	}
 
+	ipFamily := im.Status.IPFamily
+
 	instanceManagerPod, err := ec.ds.GetPod(im.Name)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to get pod for instance manager %v", im.Name)
 	}
 
-	instanceManagerStorageIP := ec.ds.GetIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
+	instanceManagerStorageIP, err := ec.ds.GetDataEngineIPFromPodByCNISettingForIPFamily(
+		instanceManagerPod, types.SettingNameStorageNetwork, ipFamily)
+	if err != nil {
+		return nil, err
+	}
 	dataLayoutType := toIMRPCDataLayoutType(v.Spec.DataLayout.Type)
 
 	e.Status.Starting = true
