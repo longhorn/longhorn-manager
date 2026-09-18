@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,6 +21,7 @@ import (
 	"k8s.io/mount-utils"
 
 	corev1 "k8s.io/api/core/v1"
+	utilexec "k8s.io/utils/exec"
 
 	"github.com/longhorn/longhorn-manager/types"
 
@@ -395,6 +397,90 @@ func TestGetSharedVolumeMountOptionsList(t *testing.T) {
 	}
 }
 
+func TestProbeDeviceForInitialization(t *testing.T) {
+	readErr := errors.New("read failed")
+	probeErr := errors.New("probe failed")
+
+	for _, tc := range []struct {
+		name              string
+		mayInitialize     bool
+		format            string
+		probeErr          error
+		readErr           error
+		expectedCode      codes.Code
+		expectedFormat    string
+		expectedReadCalls int
+	}{
+		{
+			name:              "empty format and unreadable device",
+			mayInitialize:     true,
+			readErr:           readErr,
+			expectedCode:      codes.Aborted,
+			expectedReadCalls: 1,
+		},
+		{
+			name:              "empty format and readable device",
+			mayInitialize:     true,
+			expectedCode:      codes.OK,
+			expectedReadCalls: 1,
+		},
+		{
+			name:           "existing filesystem skips readability check",
+			mayInitialize:  true,
+			format:         "xfs",
+			readErr:        readErr,
+			expectedCode:   codes.OK,
+			expectedFormat: "xfs",
+		},
+		{
+			name:          "raw block volume skips readability check",
+			mayInitialize: false,
+			readErr:       readErr,
+			expectedCode:  codes.OK,
+		},
+		{
+			name:          "probe failure is internal",
+			mayInitialize: true,
+			probeErr:      probeErr,
+			expectedCode:  codes.Internal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probeCalls := 0
+			probe := func(string) (string, error) {
+				probeCalls++
+				return tc.format, tc.probeErr
+			}
+			readCalls := 0
+			checkReadable := func(string) error {
+				readCalls++
+				return tc.readErr
+			}
+
+			format, err := probeDeviceForInitialization(
+				"/dev/longhorn/vol",
+				"vol",
+				tc.mayInitialize,
+				probe,
+				checkReadable,
+			)
+
+			if status.Code(err) != tc.expectedCode {
+				t.Errorf("code = %v, want %v; err=%v", status.Code(err), tc.expectedCode, err)
+			}
+			if format != tc.expectedFormat {
+				t.Errorf("format = %q, want %q", format, tc.expectedFormat)
+			}
+			if probeCalls != 1 {
+				t.Errorf("probe calls = %v, want 1", probeCalls)
+			}
+			if readCalls != tc.expectedReadCalls {
+				t.Errorf("readability check calls = %v, want %v", readCalls, tc.expectedReadCalls)
+			}
+		})
+	}
+}
+
 // optionRejectingMounter fails a mount the way the kernel does when any of
 // its options is not supported.
 type optionRejectingMounter struct {
@@ -559,6 +645,210 @@ func TestGetRWXVolumeNumberOfConnections(t *testing.T) {
 			}
 			if want := string(types.SettingNameRWXVolumeNumberOfConnections); settingClient.requestedID != want {
 				t.Errorf("requested setting = %q, want %q", settingClient.requestedID, want)
+			}
+		})
+	}
+}
+
+type stageMountCommand struct {
+	name string
+	args []string
+}
+
+type stageMountExec struct {
+	utilexec.Interface
+	formats   []string
+	commands  []stageMountCommand
+	formatErr error
+}
+
+type stageMountCmd struct {
+	utilexec.Cmd
+	output []byte
+	err    error
+}
+
+func (c stageMountCmd) CombinedOutput() ([]byte, error) {
+	return c.output, c.err
+}
+
+func (e *stageMountExec) Command(name string, args ...string) utilexec.Cmd {
+	e.commands = append(e.commands, stageMountCommand{name: name, args: slices.Clone(args)})
+
+	switch filepath.Base(name) {
+	case "blkid":
+		if len(e.formats) == 0 {
+			panic("unexpected blkid command")
+		}
+		format := e.formats[0]
+		e.formats = e.formats[1:]
+		if format == "" {
+			return stageMountCmd{err: utilexec.CodeExitError{Err: errors.New("no signature"), Code: 2}}
+		}
+		return stageMountCmd{output: []byte("TYPE=" + format + "\n")}
+	case "fsck":
+		return stageMountCmd{}
+	case "mkfs.xfs":
+		return stageMountCmd{err: e.formatErr}
+	default:
+		panic("unexpected staging command: " + name)
+	}
+}
+
+func TestNodeStageMountVolumeFormatGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		observedFormat    string
+		formatAtMount     string
+		mountFlags        []string
+		readErr           error
+		formatErr         error
+		expectedCode      codes.Code
+		expectedCommands  []string
+		expectedReadCalls int
+		expectedMounted   bool
+		expectMkfsParams  bool
+		preMounted        bool
+	}{
+		{
+			name:             "existing filesystem keeps fsck",
+			observedFormat:   "xfs",
+			formatAtMount:    "xfs",
+			expectedCode:     codes.OK,
+			expectedCommands: []string{"blkid", "fsck"},
+			expectedMounted:  true,
+		},
+		{
+			name:             "existing filesystem cannot disappear into mkfs",
+			observedFormat:   "xfs",
+			expectedCode:     codes.Aborted,
+			expectedCommands: []string{"blkid"},
+		},
+		{
+			name:              "new readable device keeps mkfs parameters",
+			expectedCode:      codes.OK,
+			expectedCommands:  []string{"blkid", "mkfs.xfs"},
+			expectedReadCalls: 1,
+			expectedMounted:   true,
+			expectMkfsParams:  true,
+		},
+		{
+			name:              "new device is checked immediately before mkfs",
+			readErr:           unix.EIO,
+			expectedCode:      codes.Aborted,
+			expectedCommands:  []string{"blkid"},
+			expectedReadCalls: 1,
+		},
+		{
+			name:             "filesystem appearing before mount keeps fsck",
+			formatAtMount:    "xfs",
+			expectedCode:     codes.OK,
+			expectedCommands: []string{"blkid", "fsck"},
+			expectedMounted:  true,
+		},
+		{
+			name:              "ordinary mkfs failure remains internal",
+			formatErr:         errors.New("mkfs failed"),
+			expectedCode:      codes.Internal,
+			expectedCommands:  []string{"blkid", "mkfs.xfs"},
+			expectedReadCalls: 1,
+		},
+		{
+			name:             "read-only existing filesystem skips fsck",
+			observedFormat:   "xfs",
+			formatAtMount:    "xfs",
+			mountFlags:       []string{mountOptionReadOnly},
+			expectedCode:     codes.OK,
+			expectedCommands: []string{"blkid"},
+			expectedMounted:  true,
+		},
+		{
+			name:             "read-only empty device keeps existing error",
+			mountFlags:       []string{mountOptionReadOnly},
+			expectedCode:     codes.Internal,
+			expectedCommands: []string{"blkid"},
+		},
+		{
+			name:            "already staged volume is idempotent",
+			expectedCode:    codes.OK,
+			expectedMounted: true,
+			preMounted:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			devicePath := filepath.Join(dir, "device")
+			if err := os.WriteFile(devicePath, make([]byte, deviceProbeSize), 0600); err != nil {
+				t.Fatal(err)
+			}
+			stagingTargetPath := filepath.Join(dir, "stage")
+			if err := os.MkdirAll(stagingTargetPath, 0750); err != nil {
+				t.Fatal(err)
+			}
+
+			var mountPoints []mount.MountPoint
+			if tc.preMounted {
+				mountPoints = []mount.MountPoint{{Device: devicePath, Path: stagingTargetPath, Type: "xfs"}}
+			}
+			fakeMounter := mount.NewFakeMounter(mountPoints)
+			exec := &stageMountExec{
+				formats:   []string{tc.formatAtMount},
+				formatErr: tc.formatErr,
+			}
+			formatExec := &forcedParamsOsExec{
+				exec: exec,
+				cmdParamMapping: map[string]string{
+					"mkfs.xfs": "-ssize=4096 -bsize=4096",
+				},
+			}
+			mounter := mount.NewSafeFormatAndMount(fakeMounter, formatExec)
+			readCalls := 0
+			checkReadable := func(string) error {
+				readCalls++
+				return tc.readErr
+			}
+			ns := &NodeServer{log: logrus.NewEntry(logrus.New())}
+
+			err := ns.nodeStageMountVolume(
+				"vol",
+				devicePath,
+				stagingTargetPath,
+				"xfs",
+				tc.observedFormat,
+				tc.mountFlags,
+				checkReadable,
+				mounter,
+			)
+
+			if status.Code(err) != tc.expectedCode {
+				t.Errorf("code = %v, want %v; err=%v", status.Code(err), tc.expectedCode, err)
+			}
+			var commandNames []string
+			for _, command := range exec.commands {
+				commandNames = append(commandNames, filepath.Base(command.name))
+			}
+			if !slices.Equal(commandNames, tc.expectedCommands) {
+				t.Errorf("commands = %v, want %v", commandNames, tc.expectedCommands)
+			}
+			if readCalls != tc.expectedReadCalls {
+				t.Errorf("readability check calls = %v, want %v", readCalls, tc.expectedReadCalls)
+			}
+			mountPoints, _ = fakeMounter.List()
+			if mounted := len(mountPoints) != 0; mounted != tc.expectedMounted {
+				t.Errorf("mounted = %v, want %v", mounted, tc.expectedMounted)
+			}
+			if tc.expectMkfsParams {
+				var mkfsArgs []string
+				for _, command := range exec.commands {
+					if filepath.Base(command.name) == "mkfs.xfs" {
+						mkfsArgs = command.args
+						break
+					}
+				}
+				expectedArgs := []string{"-ssize=4096", "-bsize=4096", "-f", devicePath}
+				if !slices.Equal(mkfsArgs, expectedArgs) {
+					t.Errorf("mkfs args = %v, want %v", mkfsArgs, expectedArgs)
+				}
 			}
 		})
 	}
