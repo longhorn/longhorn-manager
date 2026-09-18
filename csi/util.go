@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -55,6 +56,73 @@ type forcedParamsOsExec struct {
 	exec            utilexec.Interface
 	cmdParamMapping map[string]string
 }
+
+// formatGuardExec prevents SafeFormatAndMount from formatting a device when an
+// earlier probe already identified a filesystem, and verifies readability again
+// immediately before formatting a device that previously appeared empty.
+type formatGuardExec struct {
+	utilexec.Interface
+	devicePath     string
+	observedFormat string
+	checkReadable  func(string) error
+	rejectionErr   error
+}
+
+func (e *formatGuardExec) Command(cmd string, args ...string) utilexec.Cmd {
+	if err := e.checkFormatAllowed(cmd); err != nil {
+		return formatGuardCommand{err: err}
+	}
+	return e.Interface.Command(cmd, args...)
+}
+
+func (e *formatGuardExec) CommandContext(ctx context.Context, cmd string, args ...string) utilexec.Cmd {
+	if err := e.checkFormatAllowed(cmd); err != nil {
+		return formatGuardCommand{err: err}
+	}
+	return e.Interface.CommandContext(ctx, cmd, args...)
+}
+
+func (e *formatGuardExec) checkFormatAllowed(cmd string) error {
+	if !strings.HasPrefix(filepath.Base(cmd), "mkfs.") {
+		return nil
+	}
+
+	if e.observedFormat != "" {
+		e.rejectionErr = errors.Errorf(
+			"refusing to format device %v: an earlier probe identified filesystem %q",
+			e.devicePath,
+			e.observedFormat,
+		)
+		return e.rejectionErr
+	}
+	if err := e.checkReadable(e.devicePath); err != nil {
+		e.rejectionErr = errors.Wrapf(err, "refusing to format unreadable device %v", e.devicePath)
+		return e.rejectionErr
+	}
+
+	return nil
+}
+
+// formatGuardCommand reports a format guard rejection without starting a
+// process. SafeFormatAndMount wraps this error, so callers inspect the guard's
+// rejectionErr rather than relying on the wrapped error message.
+type formatGuardCommand struct {
+	err error
+}
+
+func (c formatGuardCommand) Run() error                         { return c.err }
+func (c formatGuardCommand) CombinedOutput() ([]byte, error)    { return nil, c.err }
+func (c formatGuardCommand) Output() ([]byte, error)            { return nil, c.err }
+func (c formatGuardCommand) SetDir(string)                      {}
+func (c formatGuardCommand) SetStdin(io.Reader)                 {}
+func (c formatGuardCommand) SetStdout(io.Writer)                {}
+func (c formatGuardCommand) SetStderr(io.Writer)                {}
+func (c formatGuardCommand) SetEnv([]string)                    {}
+func (c formatGuardCommand) StdoutPipe() (io.ReadCloser, error) { return nil, c.err }
+func (c formatGuardCommand) StderrPipe() (io.ReadCloser, error) { return nil, c.err }
+func (c formatGuardCommand) Start() error                       { return c.err }
+func (c formatGuardCommand) Wait() error                        { return c.err }
+func (c formatGuardCommand) Stop()                              {}
 
 type volumeFilesystemStatistics struct {
 	availableBytes int64
@@ -590,6 +658,82 @@ func isBlockDevice(volumePath string) (bool, error) {
 func getDiskFormat(devicePath string) (string, error) {
 	m := mount.SafeFormatAndMount{Interface: mount.New(""), Exec: utilexec.New()}
 	return m.GetDiskFormat(devicePath)
+}
+
+// checkDeviceReadable verifies that the first block of the device can be
+// read before allowing filesystem initialization.
+//
+// The existence of a device node does not guarantee that the underlying
+// Longhorn data path is healthy. When the data path is unavailable (e.g.
+// all reads fail with ENODATA), filesystem probing incorrectly reports
+// the device as unformatted and SafeFormatAndMount may enter the
+// formatting path, destroying an existing volume.
+//
+// The device is opened with O_DIRECT so the read reaches the data path instead
+// of being served from the block device page cache. The kernel drops that cache
+// when the last opener closes the device, but while another opener (e.g. a
+// leftover mount or dm-crypt mapping) keeps it open, a cached first block can
+// make a buffered read succeed after the data path has failed, even though
+// blkid already reported no filesystem.
+//
+// Limitation: this is a narrow guard, not a complete blank-device proof.
+// It rejects hard read errors in the first block and reads returning no data. It
+// does not detect partial failures where the first block is readable
+// while other regions that blkid inspects are failing, and it does not
+// verify that the readable content is actually blank.
+func checkDeviceReadable(devicePath string) error {
+	device, err := os.OpenFile(devicePath, os.O_RDONLY|unix.O_DIRECT, 0)
+	if err != nil {
+		return errors.Wrapf(err, "failed to open device %v", devicePath)
+	}
+	defer func() {
+		if err := device.Close(); err != nil {
+			logrus.WithError(err).Warnf("Failed to close device %v", devicePath)
+		}
+	}()
+
+	return checkDeviceReaderReadable(device, devicePath)
+}
+
+// checkDeviceReaderReadable probes the first block and rejects hard read errors,
+// including errors returned together with a partial read.
+func checkDeviceReaderReadable(device io.ReaderAt, devicePath string) error {
+	// Reading the first block is a cheap availability probe for the data
+	// path; filesystem validation itself remains mount-utils' job. The
+	// content of the block is intentionally not inspected.
+	buf := alignedBuffer(deviceProbeSize)
+
+	// Per the io.ReaderAt contract, a short read may return both a positive
+	// byte count and a non-nil error. A partial read ending in io.EOF means
+	// the device is merely smaller than the probe size, which is fine. Any
+	// other error (e.g. EIO, ENODATA) indicates part of the first block is
+	// unavailable, and zero bytes read means the data path is unavailable.
+	// Both must be rejected so the caller does not initialize the device.
+	n, err := device.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return errors.Wrapf(err, "failed to read device %v", devicePath)
+	}
+	if n == 0 {
+		return errors.Errorf("failed to read device %v: no data returned", devicePath)
+	}
+
+	return nil
+}
+
+// deviceProbeSize is the size and alignment of the readability probe. It
+// covers the largest common logical block size, as O_DIRECT requires.
+const deviceProbeSize = 4096
+
+// alignedBuffer returns a buffer of the given size whose address is aligned to
+// that size, as O_DIRECT requires. size must be a power of two.
+func alignedBuffer(size int) []byte {
+	buf := make([]byte, 2*size)
+	offset := 0
+	if rem := int(uintptr(unsafe.Pointer(&buf[0])) & uintptr(size-1)); rem != 0 {
+		offset = size - rem
+	}
+
+	return buf[offset : offset+size : offset+size]
 }
 
 func getFilesystemStatistics(volumePath string) (*volumeFilesystemStatistics, error) {
