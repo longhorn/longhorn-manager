@@ -23,8 +23,11 @@ type Store interface {
 	// UpdateSnapshotGroupStatus writes status only and returns the stored
 	// object. A Conflict error is returned as is.
 	UpdateSnapshotGroupStatus(ctx context.Context, group *longhorn.SnapshotGroup) (*longhorn.SnapshotGroup, error)
-	// ListSnapshotGroupsRO lists every group from cache.
-	ListSnapshotGroupsRO() ([]*longhorn.SnapshotGroup, error)
+	// ListSnapshotGroups lists every group live. The conflict checks need
+	// what the informer cache cannot promise: a group committed before this
+	// one is always visible, so exactly one of two concurrent groups backs
+	// off.
+	ListSnapshotGroups(ctx context.Context) ([]*longhorn.SnapshotGroup, error)
 	// GetVolumeRO reads the volume from cache.
 	GetVolumeRO(name string) (*longhorn.Volume, error)
 	// GetPersistentVolumeClaim reads the claim live.
