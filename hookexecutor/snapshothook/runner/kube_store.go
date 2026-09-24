@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/labels"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,19 +31,17 @@ type KubeStore struct {
 	lhClient   lhclientset.Interface
 	kubeClient clientset.Interface
 
-	groupLister   lhlisters.SnapshotGroupLister
 	volumeLister  lhlisters.VolumeLister
 	settingLister lhlisters.SettingLister
 }
 
 // NewKubeStore wires the clientsets and listers into a Store.
 func NewKubeStore(namespace string, lhClient lhclientset.Interface, kubeClient clientset.Interface,
-	groupLister lhlisters.SnapshotGroupLister, volumeLister lhlisters.VolumeLister, settingLister lhlisters.SettingLister) *KubeStore {
+	volumeLister lhlisters.VolumeLister, settingLister lhlisters.SettingLister) *KubeStore {
 	return &KubeStore{
 		namespace:     namespace,
 		lhClient:      lhClient,
 		kubeClient:    kubeClient,
-		groupLister:   groupLister,
 		volumeLister:  volumeLister,
 		settingLister: settingLister,
 	}
@@ -62,8 +59,16 @@ func (s *KubeStore) UpdateSnapshotGroupStatus(ctx context.Context, group *longho
 	return s.lhClient.LonghornV1beta2().SnapshotGroups(s.namespace).UpdateStatus(ctx, group, metav1.UpdateOptions{})
 }
 
-func (s *KubeStore) ListSnapshotGroupsRO() ([]*longhorn.SnapshotGroup, error) {
-	return s.groupLister.SnapshotGroups(s.namespace).List(labels.Everything())
+func (s *KubeStore) ListSnapshotGroups(ctx context.Context) ([]*longhorn.SnapshotGroup, error) {
+	list, err := s.lhClient.LonghornV1beta2().SnapshotGroups(s.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	groups := make([]*longhorn.SnapshotGroup, 0, len(list.Items))
+	for i := range list.Items {
+		groups = append(groups, &list.Items[i])
+	}
+	return groups, nil
 }
 
 func (s *KubeStore) GetVolumeRO(name string) (*longhorn.Volume, error) {
