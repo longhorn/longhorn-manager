@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/kubernetes/pkg/controller"
 
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
@@ -37,7 +38,7 @@ func TestCreatePreservesSpecFields(t *testing.T) {
 	informerFactories.LhInformerFactory.WaitForCacheSync(stop)
 	informerFactories.KubeInformerFactory.WaitForCacheSync(stop)
 
-	m := NewVolumeManager("test-node", ds, util.NewAtomicCounter(), nil)
+	m := NewVolumeManager("test-node", ds, util.NewAtomicCounter(), nil, record.NewFakeRecorder(10))
 
 	spec := &longhorn.VolumeSpec{
 		Size:             1073741824,
@@ -108,7 +109,7 @@ func TestExpandDefersAffectedV2VolumeDuringLiveUpgrade(t *testing.T) {
 			informerFactories.LhInformerFactory.WaitForCacheSync(stop)
 			informerFactories.KubeInformerFactory.WaitForCacheSync(stop)
 
-			m := NewVolumeManager("test-node", ds, util.NewAtomicCounter(), nil)
+			m := NewVolumeManager("test-node", ds, util.NewAtomicCounter(), nil, record.NewFakeRecorder(10))
 			if _, err := m.Expand(volume.Name, 3*1024*1024*1024); err == nil {
 				t.Fatal("expected expansion to be deferred during the live upgrade")
 			}
@@ -168,7 +169,7 @@ func TestV2VolumeExpansionIgnoresTerminalLiveUpgrade(t *testing.T) {
 	informerFactories.LhInformerFactory.WaitForCacheSync(stop)
 	informerFactories.KubeInformerFactory.WaitForCacheSync(stop)
 
-	m := NewVolumeManager("test-node", ds, util.NewAtomicCounter(), nil)
+	m := NewVolumeManager("test-node", ds, util.NewAtomicCounter(), nil, record.NewFakeRecorder(10))
 	blocked, err := m.isV2VolumeExpansionBlockedByLiveUpgrade(volume)
 	if err != nil {
 		t.Fatalf("unexpected error checking live upgrade: %v", err)
