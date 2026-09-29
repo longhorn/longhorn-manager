@@ -7,11 +7,14 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/longhorn/longhorn-manager/constant"
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/engineapi"
+	"github.com/longhorn/longhorn-manager/hookexecutor/snapshothook"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -139,7 +142,29 @@ func (m *VolumeManager) CreateSnapshot(snapshotName string, labels map[string]st
 	}
 
 	logrus.Infof("Created snapshot %v with labels %+v for volume %v", snapshotName, labels, volumeName)
+	m.warnIfHookPolicyBypassed(vol, snapshotName, labels)
 	return snap, nil
+}
+
+// warnIfHookPolicyBypassed records a Warning on the volume when a
+// VolumeHookPolicy covers it but the snapshot was taken through the engine
+// directly, outside a SnapshotGroup. The snapshot controller warns for
+// snapshots created through a Snapshot CR; a snapshot created here reaches
+// the controller only as an import, which it cannot tell from Longhorn's
+// own snapshots, so the warning has to come from this path.
+func (m *VolumeManager) warnIfHookPolicyBypassed(volume *longhorn.Volume, snapshotName string, labels map[string]string) {
+	if snapshothook.IsSnapshotGroupMember(labels) {
+		return
+	}
+	policy, resolveErr := m.ds.ResolveVolumeHookPolicyForVolume(volume)
+	message, err := snapshothook.BypassWarning(policy, resolveErr, volume.Name, longhorn.HookOperationSnapshot)
+	if err != nil {
+		logrus.WithError(err).Warnf("Failed to check whether snapshot %v bypassed a volume hook policy", snapshotName)
+		return
+	}
+	if message != "" {
+		m.eventRecorder.Eventf(volume, corev1.EventTypeWarning, constant.EventReasonHookPolicyBypassed, "Snapshot %s: %s", snapshotName, message)
+	}
 }
 
 func (m *VolumeManager) DeleteSnapshot(snapshotName, volumeName string) error {
