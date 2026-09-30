@@ -39,6 +39,9 @@ var (
 
 	// BackingImageBackupTimeout is the timeout for backing image backups
 	BackingImageBackupTimeout = 24 * time.Hour
+
+	// ErrNoReadyNodeDisk indicates no eligible ready and schedulable node disk was found.
+	ErrNoReadyNodeDisk = errors.New("unable to get a ready node disk")
 )
 
 // DataStore object
