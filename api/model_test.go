@@ -185,6 +185,29 @@ func TestRecurringJobSchemaAllowsSettingRetainAge(t *testing.T) {
 	}
 }
 
+// TestHookStatusSchemaPublishesPVCRef guards the hand-restored pointer field:
+// the schema reflector drops pointer fields, so without the explicit entry
+// hookStatuses[].pvcRef would be in every response but absent from the
+// published schema, and a schema-generated client could not represent it.
+func TestHookStatusSchemaPublishesPVCRef(t *testing.T) {
+	schemas := NewSchema()
+	hook, ok := schemas.CheckSchema("hookStatus")
+	if !ok {
+		t.Fatalf("expected hookStatus schema to be registered")
+	}
+
+	pvcRef, ok := hook.CheckField("pvcRef")
+	if !ok {
+		t.Fatalf("expected hookStatus schema to have a pvcRef field")
+	}
+	if pvcRef.Type != "pvcRef" {
+		t.Fatalf("expected pvcRef schema type to be pvcRef, got %q", pvcRef.Type)
+	}
+	if !pvcRef.Nullable {
+		t.Fatalf("expected pvcRef to be nullable: a member has no PVC recorded until its claim")
+	}
+}
+
 // Clients that build requests from the schema drop the fields that are not creatable.
 func TestVolumeSchemaAllowsSettingVolumeAntiAffinity(t *testing.T) {
 	schemas := NewSchema()
