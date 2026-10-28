@@ -176,6 +176,50 @@ func TestValidateTopologyZonePin(t *testing.T) {
 	assert.NoError(t, validateTopologyZonePin(newVolume(nil, longhorn.ReplicaZoneSoftAntiAffinityDisabled)))
 }
 
+func TestValidateVolumeAntiAffinity(t *testing.T) {
+	newVolume := func(value longhorn.VolumeAntiAffinity, replicas int, fromPod *longhorn.InheritedVolumeAntiAffinity) *longhorn.Volume {
+		return &longhorn.Volume{
+			Spec: longhorn.VolumeSpec{
+				NumberOfReplicas:            replicas,
+				VolumeAntiAffinity:          value,
+				InheritedVolumeAntiAffinity: fromPod,
+			},
+		}
+	}
+	fromPod := func(operator metav1.LabelSelectorOperator) *longhorn.InheritedVolumeAntiAffinity {
+		return &longhorn.InheritedVolumeAntiAffinity{
+			Pod: "prod/kafka-0",
+			RequiredTerms: []longhorn.VolumeAntiAffinityTerm{{
+				Namespaces: []string{"prod"},
+				LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: operator, Values: []string{"kafka"}},
+				}},
+			}},
+		}
+	}
+
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume("", 3, nil)))
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityDisabled, 3, nil)))
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 1, fromPod(metav1.LabelSelectorOpIn))))
+
+	err := validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 3, nil))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "replica count should be 1")
+
+	assert.Error(t, validateVolumeAntiAffinity(newVolume("required", 1, nil)))
+	assert.Error(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 1, fromPod("Between"))))
+
+	// A linked-clone replica has to stay on a node of the source volume.
+	linkedClone := newVolume(longhorn.VolumeAntiAffinityEnabled, 1, nil)
+	linkedClone.Spec.CloneMode = longhorn.CloneModeLinkedClone
+	err = validateVolumeAntiAffinity(linkedClone)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "not supported for linked-clone volumes")
+	linkedClone.Spec.VolumeAntiAffinity = longhorn.VolumeAntiAffinityDisabled
+	assert.NoError(t, validateVolumeAntiAffinity(linkedClone))
+
+}
+
 const linkedCloneTestNamespace = "longhorn-system"
 
 // newLinkedCloneTestDataStore returns a datastore whose volume and snapshot
