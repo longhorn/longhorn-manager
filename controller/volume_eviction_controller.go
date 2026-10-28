@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -18,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientset "k8s.io/client-go/kubernetes"
+	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
 
 	"github.com/longhorn/go-common-libs/multierr"
 
@@ -42,6 +44,10 @@ type VolumeEvictionController struct {
 	ds         *datastore.DataStore
 	cacheSyncs []cache.InformerSynced
 	scheduler  *scheduler.ReplicaScheduler
+
+	// blockedEvictions maps a volume name to the message of its last
+	// ReplicaEvictionBlocked event.
+	blockedEvictions sync.Map
 }
 
 func NewVolumeEvictionController(
@@ -54,6 +60,7 @@ func NewVolumeEvictionController(
 ) (*VolumeEvictionController, error) {
 	eventBroadcaster := record.NewBroadcaster()
 	eventBroadcaster.StartLogging(logrus.Infof)
+	eventBroadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: v1core.New(kubeClient.CoreV1().RESTClient()).Events("")})
 
 	vec := &VolumeEvictionController{
 		baseController: newBaseController("longhorn-volume-eviction", logger),
@@ -175,6 +182,13 @@ func (vec *VolumeEvictionController) syncHandler(key string) (err error) {
 }
 
 func (vec *VolumeEvictionController) reconcile(volName string) (err error) {
+	blockedMessage := ""
+	defer func() {
+		if err == nil && blockedMessage == "" {
+			vec.blockedEvictions.Delete(volName)
+		}
+	}()
+
 	vol, err := vec.ds.GetVolume(volName)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -222,8 +236,12 @@ func (vec *VolumeEvictionController) reconcile(volName string) (err error) {
 	evictingAttachmentTicketID := longhorn.GetAttachmentTicketID(longhorn.AttacherTypeVolumeEvictionController, volName)
 
 	if hasReplicaEvictionRequested(replicas) {
-		if vec.hasDiskCandidateForReplicaEviction(replicas, vol) {
+		var found bool
+		found, blockedMessage = vec.hasDiskCandidateForReplicaEviction(replicas, vol)
+		if found {
 			createOrUpdateAttachmentTicket(va, evictingAttachmentTicketID, vol.Status.OwnerID, longhorn.AnyValue, longhorn.AttacherTypeVolumeEvictionController)
+		} else if blockedMessage != "" {
+			vec.recordEvictionBlocked(vol, blockedMessage)
 		}
 	} else if hasShardEvictionRequested(shards) || vec.hasShardRelocationInProgress(volName) {
 		createOrUpdateAttachmentTicket(va, evictingAttachmentTicketID, vol.Status.OwnerID, longhorn.AnyValue, longhorn.AttacherTypeVolumeEvictionController)
@@ -234,7 +252,10 @@ func (vec *VolumeEvictionController) reconcile(volName string) (err error) {
 	return nil
 }
 
-func (vec *VolumeEvictionController) hasDiskCandidateForReplicaEviction(replicas map[string]*longhorn.Replica, volume *longhorn.Volume) bool {
+// hasDiskCandidateForReplicaEviction also returns the ReplicaEvictionBlocked
+// message when volume anti-affinity blocks the eviction of a detached volume,
+// as no condition of a detached volume shows the block.
+func (vec *VolumeEvictionController) hasDiskCandidateForReplicaEviction(replicas map[string]*longhorn.Replica, volume *longhorn.Volume) (bool, string) {
 	for _, replica := range replicas {
 		replicaCopy := replica.DeepCopy()
 		replicaCopy.Spec.HardNodeAffinity = ""
@@ -247,12 +268,26 @@ func (vec *VolumeEvictionController) hasDiskCandidateForReplicaEviction(replicas
 			}
 
 			vec.logger.Warnf("No disk candidates for evicting replica %q: %v", replica.Name, errs.Error())
-			return false
+			aaErr := errs.ErrorByReason(longhorn.ErrorReplicaScheduleVolumeAntiAffinityNotSatisfied)
+			if aaErr != "" && volume.Status.State == longhorn.VolumeStateDetached {
+				return false, fmt.Sprintf("Cannot evict replica %v: %v (%v)", replica.Name, errs.JoinReasons(), aaErr)
+			}
+			return false, ""
 		}
 	}
 
 	vec.logger.Infof("Found disk candidates for evicting replicas of volume %q", volume.Name)
-	return true
+	return true, ""
+}
+
+// recordEvictionBlocked records the ReplicaEvictionBlocked event when the
+// block starts or its message changes, so that a resync does not repeat it.
+func (vec *VolumeEvictionController) recordEvictionBlocked(volume *longhorn.Volume, message string) {
+	if last, ok := vec.blockedEvictions.Load(volume.Name); ok && last == message {
+		return
+	}
+	vec.eventRecorder.Event(volume, corev1.EventTypeWarning, constant.EventReasonReplicaEvictionBlocked, message)
+	vec.blockedEvictions.Store(volume.Name, message)
 }
 
 // hasShardRelocationInProgress returns true when the ShardGroup for the volume has
