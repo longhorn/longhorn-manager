@@ -387,3 +387,81 @@ func (s *TestSuite) TestVolumeAntiAffinityDiskEviction(c *C) {
 	c.Assert(r.Spec.NodeID, Equals, TestNode1)
 	c.Assert(r.Spec.DiskID, Equals, getDiskID(TestNode1, "2"))
 }
+
+// evictDiskOfSharedNode puts kafka-2 on TestNode1 next to the related kafka-3,
+// and requests the eviction of the disk that holds kafka-2.
+func evictDiskOfSharedNode(c *C, f *antiAffinityFixture) (*longhorn.Volume, map[string]*longhorn.Replica) {
+	obj, exists, err := f.nIndexer.GetByKey(TestNamespace + "/" + TestNode1)
+	c.Assert(err, IsNil)
+	c.Assert(exists, Equals, true)
+	node := obj.(*longhorn.Node).DeepCopy()
+	addAntiAffinityTestDisk(node, "2")
+	evictingDisk := node.Spec.Disks[getDiskID(TestNode1, "1")]
+	evictingDisk.EvictionRequested = true
+	node.Spec.Disks[getDiskID(TestNode1, "1")] = evictingDisk
+	c.Assert(f.nIndexer.Update(node), IsNil)
+
+	f.addVolume("kafka-3", requiredFromPod("kafka-3", appTerm("kafka")), TestNode1)
+	v, existing := f.addVolume("kafka-2", requiredFromPod("kafka-2", appTerm("kafka")), TestNode1)
+	for name, r := range existing {
+		r = r.DeepCopy()
+		r.Spec.EvictionRequested = true
+		f.updateReplica(r)
+		existing[name] = r
+	}
+	return v, existing
+}
+
+func (s *TestSuite) TestVolumeAntiAffinityDiskEvictionOnSharedNode(c *C) {
+	f := newAntiAffinityFixture(c)
+	f.addVolume("kafka-0", requiredFromPod("kafka-0", appTerm("kafka")), TestNode2)
+	f.addVolume("kafka-1", requiredFromPod("kafka-1", appTerm("kafka")), TestNode3)
+	v, existing := evictDiskOfSharedNode(c, f)
+
+	// The volume already shares the node with a related volume, so moving to
+	// another disk of the node changes nothing and must not block the eviction.
+	r, errs := f.schedule(v, existing)
+	c.Assert(errs, HasLen, 0)
+	c.Assert(r, NotNil)
+	c.Assert(r.Spec.NodeID, Equals, TestNode1)
+	c.Assert(r.Spec.DiskID, Equals, getDiskID(TestNode1, "2"))
+}
+
+func (s *TestSuite) TestVolumeAntiAffinityDiskEvictionLeavesSharedNode(c *C) {
+	f := newAntiAffinityFixture(c)
+	f.addVolume("kafka-0", requiredFromPod("kafka-0", appTerm("kafka")), TestNode2)
+	v, existing := evictDiskOfSharedNode(c, f)
+
+	// A node without a related replica comes first, which also ends the sharing.
+	r, errs := f.schedule(v, existing)
+	c.Assert(errs, HasLen, 0)
+	c.Assert(r, NotNil)
+	c.Assert(r.Spec.NodeID, Equals, TestNode3)
+}
+
+func (s *TestSuite) TestVolumeAntiAffinityWithinVolumeTopology(c *C) {
+	// The topology requirement narrows the nodes before volume anti-affinity
+	// filters them, so a related replica never moves a volume out of its zone.
+	f := newAntiAffinityFixture(c)
+	obj, exists, err := f.nIndexer.GetByKey(TestNamespace + "/" + TestNode3)
+	c.Assert(err, IsNil)
+	c.Assert(exists, Equals, true)
+	node := obj.(*longhorn.Node).DeepCopy()
+	node.Status.Zone = TestZone2
+	c.Assert(f.nIndexer.Update(node), IsNil)
+	zonal := []longhorn.VolumeTopologyTerm{{Zone: TestZone1}}
+
+	f.addVolume("kafka-0", requiredFromPod("kafka-0", appTerm("kafka")), TestNode1)
+	v, _ := f.addVolume("kafka-1", requiredFromPod("kafka-1", appTerm("kafka")))
+	v.Spec.TopologyRequirement = zonal
+	c.Assert(f.scheduledNode(v), Equals, TestNode2)
+
+	// Related volumes occupy every node of the zone, and the node of the other
+	// zone is not a candidate.
+	f.addVolume("kafka-1-placed", requiredFromPod("kafka-1", appTerm("kafka")), TestNode2)
+	v, _ = f.addVolume("kafka-2", requiredFromPod("kafka-2", appTerm("kafka")))
+	v.Spec.TopologyRequirement = zonal
+	r, errs := f.schedule(v, nil)
+	c.Assert(r, IsNil)
+	c.Assert(errs.ErrorByReason(longhorn.ErrorReplicaScheduleVolumeAntiAffinityNotSatisfied), Not(Equals), "")
+}
