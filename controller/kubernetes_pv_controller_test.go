@@ -787,6 +787,16 @@ func (s *TestSuite) TestSyncInheritedVolumeAntiAffinity(c *C) {
 	tc.expectSpecUpdates = 1
 	testCases["the inherited rules are kept and the others are reported"] = tc
 
+	zoneRule := podAntiAffinityTerm(types.KubernetesTopologyZoneLabelKey, "kafka")
+	tc = newVolumeAntiAffinityTestCase(kafkaFromPod(TestPod1, false), newSpreadingPodWithPVC(TestPod1, spread, zoneRule))
+	tc.expectEvents = []string{constant.EventReasonVolumeAntiAffinityNotInherited}
+	testCases["a rule added to a recreated pod is reported although the terms stay"] = tc
+
+	recreated := newSpreadingPodWithPVC(TestPod1, spread, zoneRule)
+	tc = newVolumeAntiAffinityTestCase(kafkaFromPod(TestPod1, false), recreated)
+	tc.volume.Status.KubernetesStatus = boundKubernetesStatus(recreated)
+	testCases["a resync with the same pods reports nothing again"] = tc
+
 	tc = newVolumeAntiAffinityTestCase(pending.DeepCopy())
 	testCases["the hold stays until the pod is visible"] = tc
 
@@ -801,6 +811,11 @@ func (s *TestSuite) TestSyncInheritedVolumeAntiAffinity(c *C) {
 		newSpreadingPodWithPVC(TestPod1), newSpreadingPodWithPVC(TestPod2))
 	tc.expectEvents = []string{constant.EventReasonVolumeAntiAffinityMultiplePods}
 	testCases["the terms are kept when several pods use the PVC"] = tc
+
+	tc = newVolumeAntiAffinityTestCase(kafkaFromPod(TestPod1, false),
+		newSpreadingPodWithPVC(TestPod1), newSpreadingPodWithPVC(TestPod2))
+	tc.volume.Status.KubernetesStatus = boundKubernetesStatus(tc.pods...)
+	testCases["a resync with the same several pods reports nothing again"] = tc
 
 	deleting := newSpreadingPodWithPVC(TestPod1)
 	now := metav1.Now()
@@ -933,6 +948,71 @@ func (s *TestSuite) TestSyncKubernetesStatusRequeuesOnConflict(c *C) {
 		item, _ := kc.queue.Get()
 		c.Assert(item, Equals, key)
 		kc.queue.Done(item)
+	}
+}
+
+// TestSyncKubernetesStatusRecordsEventsAfterWrites verifies that a sync whose
+// status update conflicts records no volume anti-affinity event, so that the
+// retry, which sees the pods as changed again, records it once.
+func (s *TestSuite) TestSyncKubernetesStatusRecordsEventsAfterWrites(c *C) {
+	spread := podAntiAffinityTerm(corev1.LabelHostname, "kafka")
+	zoneRule := podAntiAffinityTerm(types.KubernetesTopologyZoneLabelKey, "kafka")
+	testCases := map[string]struct {
+		tc          *KubernetesTestCase
+		expectEvent string
+	}{
+		"a rule that is not inherited": {
+			newVolumeAntiAffinityTestCase(kafkaFromPod(TestPod1, false), newSpreadingPodWithPVC(TestPod1, spread, zoneRule)),
+			constant.EventReasonVolumeAntiAffinityNotInherited,
+		},
+		"several pods using the PVC": {
+			newVolumeAntiAffinityTestCase(kafkaFromPod(TestPod1, false), newSpreadingPodWithPVC(TestPod1), newSpreadingPodWithPVC(TestPod2)),
+			constant.EventReasonVolumeAntiAffinityMultiplePods,
+		},
+	}
+	for name, test := range testCases {
+		c.Logf("testing %v", name)
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		kc, err := newTestKubernetesPVController(lhClient, kubeClient, extensionsClient, informerFactories)
+		c.Assert(err, IsNil)
+
+		tc := test.tc
+		v, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), tc.volume, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Add(v), IsNil)
+		pv, err := kubeClient.CoreV1().PersistentVolumes().Create(context.TODO(), tc.pv, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().PersistentVolumes().Informer().GetIndexer().Add(pv), IsNil)
+		pvc, err := kubeClient.CoreV1().PersistentVolumeClaims(TestNamespace).Create(context.TODO(), tc.pvc, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().PersistentVolumeClaims().Informer().GetIndexer().Add(pvc), IsNil)
+		for _, p := range tc.pods {
+			pod, err := kubeClient.CoreV1().Pods(TestNamespace).Create(context.TODO(), p, metav1.CreateOptions{})
+			c.Assert(err, IsNil)
+			c.Assert(informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod), IsNil)
+		}
+
+		conflict := true
+		lhClient.PrependReactor("update", "volumes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if !conflict || action.GetSubresource() != "status" {
+				return false, nil, nil
+			}
+			return true, nil, apierrors.NewConflict(longhorn.Resource("volumes"), v.Name, fmt.Errorf("the object has been modified"))
+		})
+
+		events := kc.eventRecorder.(*record.FakeRecorder).Events
+		key := getKey(pv, c)
+		c.Assert(kc.syncKubernetesStatus(key), IsNil)
+		c.Assert(events, HasLen, 0, Commentf("case %v", name))
+
+		conflict = false
+		c.Assert(kc.syncKubernetesStatus(key), IsNil)
+		c.Assert(events, HasLen, 1, Commentf("case %v", name))
+		c.Assert(strings.Contains(<-events, test.expectEvent), Equals, true, Commentf("case %v", name))
 	}
 }
 

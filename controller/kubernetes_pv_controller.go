@@ -193,15 +193,14 @@ func (kc *KubernetesPVController) syncKubernetesStatus(key string) (err error) {
 	}
 
 	existingVolume := volume.DeepCopy()
-	notInheritedMessage := ""
+	// Recorded after the writes, because a sync that is retried on a conflict
+	// sees the pods as changed again and would repeat the event.
+	eventReason, eventMessage := "", ""
 	defer func() {
 		// The inherited volume anti-affinity terms are in the spec.
 		if err == nil && !reflect.DeepEqual(existingVolume.Spec, volume.Spec) {
 			var updated *longhorn.Volume
 			if updated, err = kc.ds.UpdateVolume(volume); err == nil {
-				if notInheritedMessage != "" {
-					kc.eventRecorder.Event(updated, corev1.EventTypeNormal, constant.EventReasonVolumeAntiAffinityNotInherited, notInheritedMessage)
-				}
 				updated.Status = volume.Status
 				volume = updated
 			}
@@ -209,6 +208,9 @@ func (kc *KubernetesPVController) syncKubernetesStatus(key string) (err error) {
 		// we're going to update volume assume things changes
 		if err == nil && !reflect.DeepEqual(existingVolume.Status, volume.Status) {
 			_, err = kc.ds.UpdateVolumeStatus(volume)
+		}
+		if err == nil && eventReason != "" {
+			kc.eventRecorder.Event(volume, corev1.EventTypeNormal, eventReason, eventMessage)
 		}
 		// requeue if it's conflict
 		if apierrors.IsConflict(errors.Cause(err)) {
@@ -271,23 +273,29 @@ func (kc *KubernetesPVController) syncKubernetesStatus(key string) (err error) {
 	}
 	kc.setWorkloads(ks, pods)
 
-	notInheritedMessage = kc.syncInheritedVolumeAntiAffinity(volume, pods)
+	// The phase is compared too, as a pod that a StatefulSet recreates with the
+	// same name is Pending again. A pod recreated with the same phase looks
+	// unchanged; tracking the pod UID would add state only for an event.
+	podsChanged := !reflect.DeepEqual(existingVolume.Status.KubernetesStatus.WorkloadsStatus, ks.WorkloadsStatus)
+	eventReason, eventMessage = kc.syncInheritedVolumeAntiAffinity(volume, pods, podsChanged)
 
 	return nil
 }
 
 // syncInheritedVolumeAntiAffinity inherits the volume anti-affinity terms from
 // the pod that uses the volume, which also releases the hold on the first
-// replica placement. When the inherited terms change, it returns the event
-// message for the rules of the pod that are not inherited.
-func (kc *KubernetesPVController) syncInheritedVolumeAntiAffinity(volume *longhorn.Volume, pods []*corev1.Pod) string {
+// replica placement. When the inherited terms or the pods change, it returns
+// the reason and the message of the event to record: the rules of the pod that
+// are not inherited, or several pods using the PVC. A rule added to a
+// recreated pod is thus reported, but a resync repeats nothing.
+func (kc *KubernetesPVController) syncInheritedVolumeAntiAffinity(volume *longhorn.Volume, pods []*corev1.Pod, podsChanged bool) (string, string) {
 	if !types.IsVolumeAntiAffinityEnabled(volume) {
 		volume.Spec.InheritedVolumeAntiAffinity = nil
-		return ""
+		return "", ""
 	}
 	ks := volume.Status.KubernetesStatus
 	if ks.PVStatus != string(corev1.VolumeBound) {
-		return ""
+		return "", ""
 	}
 
 	pods = filterPods(pods, func(pod *corev1.Pod) bool {
@@ -298,28 +306,32 @@ func (kc *KubernetesPVController) syncInheritedVolumeAntiAffinity(volume *longho
 		// The terms stay while no pod uses the volume, because its data stays
 		// on the node. The hold stays until the pod is visible, which takes a
 		// moment as the PV and pod informers are not ordered.
-		return ""
+		return "", ""
 	case len(pods) > 1:
-		kc.eventRecorder.Eventf(volume, corev1.EventTypeNormal, constant.EventReasonVolumeAntiAffinityMultiplePods,
-			"Volume anti-affinity terms are not updated because %d pods use PVC %v/%v", len(pods), ks.Namespace, ks.PVCName)
+		report := podsChanged || types.IsVolumeAntiAffinityPending(volume)
 		if types.IsVolumeAntiAffinityPending(volume) {
 			volume.Spec.InheritedVolumeAntiAffinity = nil
 		}
-		return ""
+		if !report {
+			return "", ""
+		}
+		return constant.EventReasonVolumeAntiAffinityMultiplePods,
+			fmt.Sprintf("Volume anti-affinity terms are not updated because %d pods use PVC %v/%v", len(pods), ks.Namespace, ks.PVCName)
 	}
 
 	pod := pods[0]
 	fromPod, notInherited := types.InheritVolumeAntiAffinityFromPod(pod, volume.Spec.TopologyRequirement)
-	if types.InheritedVolumeAntiAffinityEqual(volume.Spec.InheritedVolumeAntiAffinity, fromPod) {
-		return ""
+	termsChanged := !types.InheritedVolumeAntiAffinityEqual(volume.Spec.InheritedVolumeAntiAffinity, fromPod)
+	if termsChanged {
+		// Writing the terms also clears the hold, so that the first placement
+		// cannot happen between the two.
+		volume.Spec.InheritedVolumeAntiAffinity = fromPod
 	}
-	// Writing the terms also clears the hold, so that the first placement
-	// cannot happen between the two.
-	volume.Spec.InheritedVolumeAntiAffinity = fromPod
-	if len(notInherited) == 0 {
-		return ""
+	if len(notInherited) == 0 || (!termsChanged && !podsChanged) {
+		return "", ""
 	}
-	return fmt.Sprintf("Spreading rules of pod %v/%v not inherited: %v", pod.Namespace, pod.Name, strings.Join(notInherited, "; "))
+	return constant.EventReasonVolumeAntiAffinityNotInherited,
+		fmt.Sprintf("Spreading rules of pod %v/%v not inherited: %v", pod.Namespace, pod.Name, strings.Join(notInherited, "; "))
 }
 
 func (kc *KubernetesPVController) getCSIVolumeHandleFromPV(pv *corev1.PersistentVolume) string {
