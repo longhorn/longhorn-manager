@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"reflect"
+	"sort"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -370,6 +371,8 @@ func (vac *VolumeAttachmentController) reconcile(vaName string) (err error) {
 
 	vac.handleVolumeDetachment(va, vol)
 
+	vac.handleSharedBlockPrimaryHandover(va, vol)
+
 	vac.handleVolumeAttachment(va, vol)
 
 	vac.handleVolumeMigration(va, vol)
@@ -629,8 +632,73 @@ func (vac *VolumeAttachmentController) handleVolumeDetachment(va *longhorn.Volum
 	// There is no attachment ticket that request the current vol.Spec.NodeID.
 	// Therefore, set desire state of volume to empty
 	vol.Spec.NodeID = ""
+	// The engine of a shared block volume is pinned only while it is attached.
+	if util.IsSharedBlockVolume(vol) {
+		vol.Spec.EngineNodeID = ""
+	}
 	// reset the attachment parameter for vol
 	setAttachmentParameter(map[string]string{}, vol)
+}
+
+// handleSharedBlockPrimaryHandover moves vol.Spec.NodeID of an attached shared
+// block volume to another requesting node once its node is no longer
+// requested, so the engine frontend there takes over as the current one. The
+// engine is pinned to its node by vol.Spec.EngineNodeID, so the IO on the
+// other nodes is not interrupted. The volume controller completes the handover.
+func (vac *VolumeAttachmentController) handleSharedBlockPrimaryHandover(va *longhorn.VolumeAttachment, vol *longhorn.Volume) {
+	if !util.IsSharedBlockVolume(vol) || vol.Spec.NodeID == "" ||
+		vol.Status.State != longhorn.VolumeStateAttached || vol.Status.CurrentNodeID == "" {
+		return
+	}
+
+	requestedNodes := map[string]bool{}
+	for _, ticket := range va.Spec.AttachmentTickets {
+		if isWorkloadTicketOfSharedBlockVolume(ticket, vol) && verifyAttachmentParameters(ticket.Parameters, vol) {
+			requestedNodes[ticket.NodeID] = true
+		}
+	}
+	if len(requestedNodes) == 0 || requestedNodes[vol.Spec.NodeID] {
+		return
+	}
+
+	log := getLoggerForLHVolumeAttachment(vac.logger, va).WithFields(logrus.Fields{
+		"nodeID":        vol.Spec.NodeID,
+		"currentNodeID": vol.Status.CurrentNodeID,
+	})
+	if vol.Status.ExpansionRequired {
+		log.Debug("Waiting for the expansion to complete before handing over the shared block volume")
+		return
+	}
+
+	// Cancel a pending handover if the current node is requested again.
+	// Otherwise, hand over to a node the volume is already available on.
+	nodeID := ""
+	if requestedNodes[vol.Status.CurrentNodeID] {
+		nodeID = vol.Status.CurrentNodeID
+	} else {
+		candidates := make([]string, 0, len(requestedNodes))
+		for node := range requestedNodes {
+			candidates = append(candidates, node)
+		}
+		sort.Strings(candidates)
+		for _, node := range candidates {
+			if vac.isVolumeAvailableOnNode(vol.Name, node) {
+				nodeID = node
+				break
+			}
+		}
+	}
+	if nodeID == "" {
+		return
+	}
+
+	// Until the first handover, the engine runs on the current node.
+	if vol.Spec.EngineNodeID == "" {
+		vol.Spec.EngineNodeID = vol.Status.CurrentNodeID
+	}
+	log.Infof("Handing over shared block volume %v from node %v to node %v, keeping the engine on node %v",
+		vol.Name, vol.Spec.NodeID, nodeID, vol.Spec.EngineNodeID)
+	vol.Spec.NodeID = nodeID
 }
 
 func (vac *VolumeAttachmentController) shouldDoDetach(va *longhorn.VolumeAttachment, vol *longhorn.Volume) bool {
@@ -656,7 +724,13 @@ func (vac *VolumeAttachmentController) shouldDoDetach(va *longhorn.VolumeAttachm
 		if isCSIAttacherTicketOfRegularRWXVolume(attachmentTicket, vol) {
 			continue
 		}
-		if attachmentTicket.NodeID == vol.Spec.NodeID && verifyAttachmentParameters(attachmentTicket.Parameters, vol) {
+		// A shared block volume stays attached, with its engine on vol.Spec.NodeID,
+		// as long as any node still requests it with the current frontend setting.
+		// The engine frontends on the requesting nodes are managed by the volume
+		// controller. Without the frontend, there is no engine frontend on the
+		// other nodes, so the volume is detached and reattached like a regular one.
+		if (attachmentTicket.NodeID == vol.Spec.NodeID || (util.IsSharedBlockVolume(vol) && !vol.Spec.DisableFrontend)) &&
+			verifyAttachmentParameters(attachmentTicket.Parameters, vol) {
 			currentAttachmentTickets[attachmentTicket.ID] = attachmentTicket
 		}
 		if attachmentTicket.NodeID != vol.Spec.NodeID {
@@ -887,6 +961,33 @@ func (vac *VolumeAttachmentController) updateStatusForDesiredAttachingAttachment
 		return
 	}
 
+	if isWorkloadTicketOfSharedBlockVolume(attachmentTicket, vol) {
+		if vol.Status.State == longhorn.VolumeStateAttached && !verifyAttachmentParameters(attachmentTicket.Parameters, vol) {
+			setAttachedWithIncompatibleParametersCondition(log, attachmentTicketStatus, vol)
+			return
+		}
+		if vol.Status.State == longhorn.VolumeStateAttached && vac.isVolumeAvailableOnNode(vol.Name, attachmentTicket.NodeID) {
+			attachmentTicketStatus.Satisfied = true
+			attachmentTicketStatus.Conditions = types.SetCondition(
+				attachmentTicketStatus.Conditions,
+				longhorn.AttachmentStatusConditionTypeSatisfied,
+				longhorn.ConditionStatusTrue,
+				"",
+				"",
+			)
+			return
+		}
+		attachmentTicketStatus.Satisfied = false
+		attachmentTicketStatus.Conditions = types.SetCondition(
+			attachmentTicketStatus.Conditions,
+			longhorn.AttachmentStatusConditionTypeSatisfied,
+			longhorn.ConditionStatusFalse,
+			"",
+			fmt.Sprintf("waiting for the shared block volume to be available on node %v", attachmentTicket.NodeID),
+		)
+		return
+	}
+
 	if vol.Status.CurrentNodeID == "" || vol.Status.State != longhorn.VolumeStateAttached {
 		attachmentTicketStatus.Satisfied = false
 		attachmentTicketStatus.Conditions = types.SetCondition(
@@ -926,18 +1027,7 @@ func (vac *VolumeAttachmentController) updateStatusForDesiredAttachingAttachment
 
 	if vol.Status.CurrentNodeID == attachmentTicket.NodeID && vol.Status.State == longhorn.VolumeStateAttached {
 		if !verifyAttachmentParameters(attachmentTicket.Parameters, vol) {
-			attachmentTicketStatus.Satisfied = false
-			cond := types.GetCondition(attachmentTicketStatus.Conditions, longhorn.AttachmentStatusConditionTypeSatisfied)
-			if cond.Reason != longhorn.AttachmentStatusConditionReasonAttachedWithIncompatibleParameters {
-				log.Warnf("Volume %v has already attached to node %v with incompatible parameters", vol.Name, vol.Status.CurrentNodeID)
-			}
-			attachmentTicketStatus.Conditions = types.SetCondition(
-				attachmentTicketStatus.Conditions,
-				longhorn.AttachmentStatusConditionTypeSatisfied,
-				longhorn.ConditionStatusFalse,
-				longhorn.AttachmentStatusConditionReasonAttachedWithIncompatibleParameters,
-				fmt.Sprintf("volume %v has already attached to node %v with incompatible parameters", vol.Name, vol.Status.CurrentNodeID),
-			)
+			setAttachedWithIncompatibleParametersCondition(log, attachmentTicketStatus, vol)
 			return
 		}
 		attachmentTicketStatus.Satisfied = true
@@ -949,6 +1039,21 @@ func (vac *VolumeAttachmentController) updateStatusForDesiredAttachingAttachment
 			"",
 		)
 	}
+}
+
+func setAttachedWithIncompatibleParametersCondition(log logrus.FieldLogger, attachmentTicketStatus *longhorn.AttachmentTicketStatus, vol *longhorn.Volume) {
+	attachmentTicketStatus.Satisfied = false
+	cond := types.GetCondition(attachmentTicketStatus.Conditions, longhorn.AttachmentStatusConditionTypeSatisfied)
+	if cond.Reason != longhorn.AttachmentStatusConditionReasonAttachedWithIncompatibleParameters {
+		log.Warnf("Volume %v has already attached to node %v with incompatible parameters", vol.Name, vol.Status.CurrentNodeID)
+	}
+	attachmentTicketStatus.Conditions = types.SetCondition(
+		attachmentTicketStatus.Conditions,
+		longhorn.AttachmentStatusConditionTypeSatisfied,
+		longhorn.ConditionStatusFalse,
+		longhorn.AttachmentStatusConditionReasonAttachedWithIncompatibleParameters,
+		fmt.Sprintf("volume %v has already attached to node %v with incompatible parameters", vol.Name, vol.Status.CurrentNodeID),
+	)
 }
 
 func verifyAttachmentParameters(parameters map[string]string, vol *longhorn.Volume) bool {
@@ -1025,6 +1130,13 @@ func isMigratingCSIAttacherTicket(attachmentTicket *longhorn.AttachmentTicket, v
 	isCSIAttacherTicket := attachmentTicket.Type == longhorn.AttacherTypeCSIAttacher
 	isMigratingTicket := attachmentTicket.NodeID == vol.Status.CurrentMigrationNodeID
 	return util.IsMigratableVolume(vol) && util.IsVolumeMigrating(vol) && isCSIAttacherTicket && isMigratingTicket
+}
+
+// isWorkloadTicketOfSharedBlockVolume returns true if the ticket requests a
+// shared block volume to be available on its node.
+func isWorkloadTicketOfSharedBlockVolume(attachmentTicket *longhorn.AttachmentTicket, vol *longhorn.Volume) bool {
+	return util.IsSharedBlockVolume(vol) &&
+		(attachmentTicket.Type == longhorn.AttacherTypeCSIAttacher || attachmentTicket.Type == longhorn.AttacherTypeLonghornAPI)
 }
 
 func isVolumeShareAvailable(vol *longhorn.Volume) bool {

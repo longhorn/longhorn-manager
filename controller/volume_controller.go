@@ -175,6 +175,7 @@ func NewVolumeController(
 				oldEF.Status.TargetIP == curEF.Status.TargetIP &&
 				oldEF.Status.TargetPort == curEF.Status.TargetPort &&
 				oldEF.Status.CurrentImage == curEF.Status.CurrentImage &&
+				oldEF.Status.CurrentSize == curEF.Status.CurrentSize &&
 				reflect.DeepEqual(oldEF.Spec, curEF.Spec) {
 				return
 			}
@@ -197,6 +198,16 @@ func NewVolumeController(
 		return nil, err
 	}
 	c.cacheSyncs = append(c.cacheSyncs, ds.InstanceManagerUpgradeInformer.HasSynced)
+
+	// A shared block volume creates and deletes the engine frontends of the
+	// nodes other than the engine node by their attachment tickets, which do
+	// not update the volume.
+	if _, err = ds.LHVolumeAttachmentInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: c.enqueueVolumeForAttachmentTicketsChange,
+	}, 0); err != nil {
+		return nil, err
+	}
+	c.cacheSyncs = append(c.cacheSyncs, ds.LHVolumeAttachmentInformer.HasSynced)
 
 	if _, err = ds.ShareManagerInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.enqueueVolumesForShareManager,
@@ -417,7 +428,7 @@ func (c *VolumeController) syncVolume(key string) (err error) {
 			c.eventRecorder.Eventf(volume, corev1.EventTypeNormal, constant.EventReasonDelete, "Deleting volume %v", volume.Name)
 		}
 
-		if volume.Spec.AccessMode == longhorn.AccessModeReadWriteMany && !volume.Spec.Migratable {
+		if util.IsRegularRWXVolume(volume) {
 			log.Info("Removing share manager for deleted volume")
 			if err := c.ds.DeleteShareManager(volume.Name); err != nil && !datastore.ErrorIsNotFound(err) {
 				return err
@@ -678,6 +689,10 @@ func (c *VolumeController) syncVolume(key string) (err error) {
 		return err
 	}
 
+	if err := c.processSharedBlockPrimaryHandover(volume, engineFrontends); err != nil {
+		return err
+	}
+
 	if err := c.ReconcilePersistentVolume(volume); err != nil {
 		return err
 	}
@@ -691,6 +706,10 @@ func (c *VolumeController) syncVolume(key string) (err error) {
 	}
 
 	if err := c.ReconcileVolumeState(volume, engines, replicas, engineFrontends); err != nil {
+		return err
+	}
+
+	if err := c.reconcileSharedBlockEngineFrontends(volume, engines, engineFrontends); err != nil {
 		return err
 	}
 
@@ -2343,13 +2362,11 @@ func (c *VolumeController) ReconcileVolumeState(v *longhorn.Volume, es map[strin
 			// is actually serving the new size. EF.Status.CurrentSize is 0
 			// while the frontend is not yet running.
 			if expansionComplete {
-				ef, err := pickCurrentEngineFrontend(v, efs)
+				served, err := isEngineFrontendServingVolumeSize(v, efs)
 				if err != nil {
 					return err
 				}
-				if ef == nil || ef.Status.CurrentSize != v.Spec.Size {
-					expansionComplete = false
-				}
+				expansionComplete = served
 			}
 		}
 		if expansionComplete {
@@ -2535,13 +2552,17 @@ func (c *VolumeController) reconcileAttachDetachStateMachine(v *longhorn.Volume,
 						c.eventRecorder.Eventf(v, corev1.EventTypeNormal, constant.EventReasonDetached, "volume %v has been detached", v.Name)
 					}
 				case longhorn.VolumeStateAttached:
-					if v.Spec.Migratable && v.Spec.AccessMode == longhorn.AccessModeReadWriteMany && v.Status.CurrentMigrationNodeID != "" {
+					if util.IsMigratableVolume(v) && v.Status.CurrentMigrationNodeID != "" {
 						if err := c.openVolumeDependentResources(v, e, rs, efs, log); err != nil {
 							return err
 						}
 						if !c.areVolumeDependentResourcesOpened(v, e, rs, efs) {
 							log.Warnf("Volume is attached but dependent resources are not opened")
 						}
+					} else if isSharedBlockPrimaryHandoverPending(v) {
+						// processSharedBlockPrimaryHandover completes it without
+						// touching the engine.
+						log.Debugf("Waiting for the shared block volume to be handed over to node %v", v.Spec.NodeID)
 					} else {
 						c.closeVolumeDependentResources(v, e, rs, efs)
 						v.Status.State = longhorn.VolumeStateDetaching
@@ -3676,13 +3697,11 @@ func (c *VolumeController) reconcileVolumeSize(v *longhorn.Volume, e *longhorn.E
 		// which prevents prematurely clearing ExpansionRequired before
 		// the frontend device is actually serving the new size.
 		if expansionCanceledOrNotStarted {
-			ef, err := pickCurrentEngineFrontend(v, efs)
+			served, err := isEngineFrontendServingVolumeSize(v, efs)
 			if err != nil {
 				return err
 			}
-			if ef == nil || ef.Status.CurrentSize != v.Spec.Size {
-				expansionCanceledOrNotStarted = false
-			}
+			expansionCanceledOrNotStarted = served
 		}
 	}
 	if expansionCanceledOrNotStarted {
@@ -6049,6 +6068,30 @@ func isEngineFrontendReady(ef *longhorn.EngineFrontend) bool {
 	return ef.Status.Endpoint != ""
 }
 
+// isEngineFrontendServingVolumeSize reports whether the current engine frontend
+// serves the volume size. For a shared block volume, the other engine frontends
+// desired to run must serve it as well, since each one reloads its own device
+// and stops expanding once the volume no longer requires expansion. This
+// includes the ones still starting at the old size, and the suspended ones,
+// e.g., during a snapshot, which resize their devices after they resume.
+func isEngineFrontendServingVolumeSize(v *longhorn.Volume, efs map[string]*longhorn.EngineFrontend) (bool, error) {
+	ef, err := pickCurrentEngineFrontend(v, efs)
+	if err != nil {
+		return false, err
+	}
+	if ef == nil || ef.Status.CurrentSize != v.Spec.Size {
+		return false, nil
+	}
+	if util.IsSharedBlockVolume(v) {
+		for _, ef := range efs {
+			if ef.DeletionTimestamp == nil && ef.Spec.DesireState == longhorn.InstanceStateRunning && ef.Status.CurrentSize != v.Spec.Size {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 // createEngineFrontend creates an EngineFrontend CR for v2 data engine
 // The EngineFrontend is created in stopped state and will be started when
 // the Engine is running.
@@ -6060,6 +6103,11 @@ func isEngineFrontendReady(ef *longhorn.EngineFrontend) bool {
 // expansion gate in the volume controller would pass before the frontend
 // device is actually resized, causing premature auto-detach.
 func (c *VolumeController) createEngineFrontend(v *longhorn.Volume, e *longhorn.Engine, currentEngineFrontendName, engineName, nodeID string) (*longhorn.EngineFrontend, error) {
+	name := types.GenerateEngineFrontendNameForVolume(v.Name, currentEngineFrontendName)
+	return c.createEngineFrontendWithName(v, e, name, engineName, nodeID, currentEngineFrontendName == "")
+}
+
+func (c *VolumeController) createEngineFrontendWithName(v *longhorn.Volume, e *longhorn.Engine, name, engineName, nodeID string, active bool) (*longhorn.EngineFrontend, error) {
 	log := getLoggerForVolume(c.logger, v)
 
 	// Determine the initial EF size.  During an active expansion the engine
@@ -6073,7 +6121,7 @@ func (c *VolumeController) createEngineFrontend(v *longhorn.Volume, e *longhorn.
 
 	ef := &longhorn.EngineFrontend{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            types.GenerateEngineFrontendNameForVolume(v.Name, currentEngineFrontendName),
+			Name:            name,
 			OwnerReferences: datastore.GetOwnerReferencesForVolume(v),
 		},
 		Spec: longhorn.EngineFrontendSpec{
@@ -6095,13 +6143,195 @@ func (c *VolumeController) createEngineFrontend(v *longhorn.Volume, e *longhorn.
 		},
 	}
 
-	if currentEngineFrontendName == "" {
-		ef.Spec.Active = true
-	}
+	ef.Spec.Active = active
 
 	log.WithField("engineFrontend", ef.Name).Info("Creating EngineFrontend CR for v2 data engine")
 
 	return c.ds.CreateEngineFrontend(ef)
+}
+
+// reconcileSharedBlockEngineFrontends keeps an engine frontend running on every
+// node that requests a shared block volume. The current engine frontend runs on
+// v.Status.CurrentNodeID, which is the engine node until the first handover,
+// and is managed by the attach/detach state machine like the one of any v2
+// volume. This function manages the secondary engine frontends on the other
+// requesting nodes, which connect to the same engine target, and reports the
+// nodes the volume is available on.
+func (c *VolumeController) reconcileSharedBlockEngineFrontends(v *longhorn.Volume, es map[string]*longhorn.Engine, efs map[string]*longhorn.EngineFrontend) error {
+	if !util.IsSharedBlockVolume(v) {
+		return nil
+	}
+
+	log := getLoggerForVolume(c.logger, v)
+
+	secondaryNodes, err := c.getSharedBlockSecondaryFrontendNodes(v)
+	if err != nil {
+		return err
+	}
+
+	var e *longhorn.Engine
+	if len(es) > 0 {
+		if e, err = c.ds.PickVolumeCurrentEngine(v, es); err != nil {
+			return err
+		}
+	}
+	// Secondary engine frontends only connect to an attached volume whose
+	// engine target is exposed.
+	engineReady := v.Status.State == longhorn.VolumeStateAttached && !v.Status.FrontendDisabled &&
+		e != nil && e.Status.CurrentState == longhorn.InstanceStateRunning && e.Status.StorageIP != "" && e.Status.Port != 0
+
+	existing := map[string]*longhorn.EngineFrontend{}
+	// A new secondary engine frontend on a node is only created after the old
+	// one there is removed, since both would expose the same device.
+	removing := map[string]bool{}
+	for _, ef := range efs {
+		if ef.Spec.Active {
+			continue
+		}
+		nodeID := ef.Spec.NodeID
+		if ef.DeletionTimestamp != nil {
+			removing[nodeID] = true
+			continue
+		}
+		// A failed engine frontend is recreated after it is removed.
+		if !engineReady || !secondaryNodes[nodeID] || existing[nodeID] != nil || ef.Status.CurrentState == longhorn.InstanceStateError {
+			log.WithField("engineFrontend", ef.Name).Infof("Deleting secondary engine frontend on node %v", nodeID)
+			ef.Spec.DesireState = longhorn.InstanceStateStopped
+			if err := c.deleteEngineFrontend(ef, efs); err != nil {
+				return err
+			}
+			removing[nodeID] = true
+			continue
+		}
+		existing[nodeID] = ef
+	}
+
+	if engineReady {
+		for nodeID := range secondaryNodes {
+			ef := existing[nodeID]
+			if ef == nil {
+				// A new engine frontend waits for the expansion to complete, so
+				// the expansion does not have to catch up with a joining node.
+				if removing[nodeID] || v.Status.ExpansionRequired {
+					continue
+				}
+				// An engine frontend handed over as the current one keeps its
+				// name, so pick the first free name for the node.
+				baseName := types.GenerateSharedBlockEngineFrontendNameForVolume(v.Name, nodeID)
+				name := baseName
+				for i := 1; efs[name] != nil; i++ {
+					name = fmt.Sprintf("%v-%d", baseName, i)
+				}
+				if ef, err = c.createEngineFrontendWithName(v, e, name, e.Name, nodeID, false); err != nil {
+					return err
+				}
+				efs[ef.Name] = ef
+			}
+			ef.Spec.NodeID = nodeID
+			ef.Spec.VolumeSize = v.Spec.Size
+			ef.Spec.Size = v.Spec.Size
+			ef.Spec.Frontend = v.Spec.Frontend
+			ef.Spec.NvmeTcpNrIoQueues = v.Spec.NvmeTcpNrIoQueues
+			ef.Spec.DisableFrontend = false
+			ef.Spec.TargetIP = e.Status.StorageIP
+			ef.Spec.TargetPort = e.Status.Port
+			ef.Spec.EngineName = e.Name
+			ef.Spec.DesireState = longhorn.InstanceStateRunning
+		}
+	}
+
+	var frontendNodeIDs []string
+	for _, ef := range efs {
+		if ef.DeletionTimestamp == nil && ef.Spec.NodeID != "" && isEngineFrontendReady(ef) {
+			frontendNodeIDs = append(frontendNodeIDs, ef.Spec.NodeID)
+		}
+	}
+	sort.Strings(frontendNodeIDs)
+	v.Status.FrontendNodeIDs = frontendNodeIDs
+
+	return nil
+}
+
+// isSharedBlockPrimaryHandoverPending returns true if the volume attachment
+// controller has moved v.Spec.NodeID of an attached shared block volume to
+// another node, with the engine pinned to its node by v.Spec.EngineNodeID.
+func isSharedBlockPrimaryHandoverPending(v *longhorn.Volume) bool {
+	return util.IsSharedBlockVolume(v) && v.Status.State == longhorn.VolumeStateAttached &&
+		v.Spec.EngineNodeID != "" && v.Spec.NodeID != "" &&
+		v.Status.CurrentNodeID != "" && v.Spec.NodeID != v.Status.CurrentNodeID
+}
+
+// processSharedBlockPrimaryHandover makes the secondary engine frontend on
+// v.Spec.NodeID the current one once it is ready. Only the Active flags and
+// v.Status.CurrentNodeID change, so the engine and the engine frontends keep
+// serving IO. It runs before anything picks the current engine frontend and
+// always aligns the Active flags with v.Status.CurrentNodeID, so a partially
+// persisted handover is completed or reverted on the next sync, even if the
+// handover is canceled in between.
+func (c *VolumeController) processSharedBlockPrimaryHandover(v *longhorn.Volume, efs map[string]*longhorn.EngineFrontend) error {
+	if !util.IsSharedBlockVolume(v) || v.Status.State != longhorn.VolumeStateAttached || v.Status.CurrentNodeID == "" {
+		return nil
+	}
+
+	if isSharedBlockPrimaryHandoverPending(v) {
+		newEF, err := getEngineFrontendForNode(efs, v.Spec.NodeID)
+		if err != nil {
+			return err
+		}
+		// An expansion in progress expands the current engine frontend.
+		if !v.Status.ExpansionRequired && isEngineFrontendReady(newEF) {
+			log := getLoggerForVolume(c.logger, v).WithField("engineFrontend", newEF.Name)
+			log.Infof("Handing over shared block volume from node %v to node %v", v.Status.CurrentNodeID, v.Spec.NodeID)
+			c.eventRecorder.Eventf(v, corev1.EventTypeNormal, constant.EventReasonSwitchover,
+				"shared block volume %v has been handed over from node %v to node %v", v.Name, v.Status.CurrentNodeID, v.Spec.NodeID)
+			v.Status.CurrentNodeID = v.Spec.NodeID
+		}
+	}
+
+	currentEF, err := getEngineFrontendForNode(efs, v.Status.CurrentNodeID)
+	if err != nil || currentEF == nil {
+		return err
+	}
+	for _, ef := range efs {
+		if ef.DeletionTimestamp == nil {
+			ef.Spec.Active = ef == currentEF
+		}
+	}
+	return nil
+}
+
+// getSharedBlockSecondaryFrontendNodes returns the nodes other than the node
+// of the current engine frontend that request a shared block volume with its
+// frontend enabled. The node a pending handover moves to keeps its secondary
+// engine frontend until it takes over.
+func (c *VolumeController) getSharedBlockSecondaryFrontendNodes(v *longhorn.Volume) (map[string]bool, error) {
+	nodes := map[string]bool{}
+	if v.Spec.NodeID == "" {
+		return nodes, nil
+	}
+	currentNodeID := v.Status.CurrentNodeID
+	if currentNodeID == "" {
+		currentNodeID = v.Spec.NodeID
+	}
+
+	va, err := c.ds.GetLHVolumeAttachmentByVolumeName(v.Name)
+	if err != nil {
+		if datastore.ErrorIsNotFound(err) {
+			return nodes, nil
+		}
+		return nil, err
+	}
+
+	for _, ticket := range va.Spec.AttachmentTickets {
+		if !isWorkloadTicketOfSharedBlockVolume(ticket, v) || ticket.NodeID == "" || ticket.NodeID == currentNodeID {
+			continue
+		}
+		if ticket.Parameters[longhorn.AttachmentParameterDisableFrontend] == longhorn.TrueValue {
+			continue
+		}
+		nodes[ticket.NodeID] = true
+	}
+	return nodes, nil
 }
 
 func (c *VolumeController) getBackupVolumeInfo(v *longhorn.Volume) (string, string, string, error) {
@@ -7048,6 +7278,23 @@ func (c *VolumeController) processEngineSwitchover(v *longhorn.Volume, es map[st
 		return nil
 	}
 
+	// A shared block volume keeps its single engine on the node it was first
+	// attached to: the engine frontends on the other nodes would all have to
+	// switch over together, which is not supported yet. The engine node is
+	// still recorded, since v.Status.CurrentNodeID moves away from it on a
+	// primary frontend handover.
+	if util.IsSharedBlockVolume(v) {
+		v.Status.SwitchoverState = longhorn.VolumeSwitchoverStateEmpty
+		currentEngine, err := c.ds.PickVolumeCurrentEngine(v, es)
+		if err != nil {
+			return err
+		}
+		if currentEngine != nil && currentEngine.Spec.NodeID != "" {
+			v.Status.CurrentEngineNodeID = currentEngine.Spec.NodeID
+		}
+		return nil
+	}
+
 	// Skip engine switchover when a migration is in progress.
 	// processMigration manages the extra (migration) engine in that case;
 	// processEngineSwitchover's cleanup branch would incorrectly delete it.
@@ -7590,6 +7837,23 @@ func (c *VolumeController) deleteEngineFrontend(ef *longhorn.EngineFrontend, efs
 	return nil
 }
 
+// enqueueVolumeForAttachmentTicketsChange enqueues the volume of the volume
+// attachment if its attachment tickets change.
+func (c *VolumeController) enqueueVolumeForAttachmentTicketsChange(old, cur interface{}) {
+	oldVA, oldOK := old.(*longhorn.VolumeAttachment)
+	curVA, curOK := cur.(*longhorn.VolumeAttachment)
+	if !oldOK || !curOK {
+		utilruntime.HandleError(fmt.Errorf("received unexpected obj: %#v", cur))
+		return
+	}
+	if reflect.DeepEqual(oldVA.Spec.AttachmentTickets, curVA.Spec.AttachmentTickets) {
+		return
+	}
+
+	// The volume attachment is in the namespace of its volume.
+	c.queue.Add(curVA.Namespace + "/" + curVA.Spec.Volume)
+}
+
 // enqueueVolumesForShareManager enqueues all volumes that are currently claimed by this share manager
 func (c *VolumeController) enqueueVolumesForShareManager(obj interface{}) {
 	sm, isShareManager := obj.(*longhorn.ShareManager)
@@ -7622,7 +7886,7 @@ func (c *VolumeController) ReconcileShareManagerState(volume *longhorn.Volume) e
 		return errors.Wrapf(err, "failed to get share manager for volume %v", volume.Name)
 	}
 
-	if volume.Spec.AccessMode != longhorn.AccessModeReadWriteMany || volume.Spec.Migratable {
+	if !util.IsRegularRWXVolume(volume) {
 		if sm != nil {
 			log.Info("Removing share manager for non shared volume")
 			if err := c.ds.DeleteShareManager(volume.Name); err != nil && !datastore.ErrorIsNotFound(err) {
