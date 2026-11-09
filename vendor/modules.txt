@@ -289,7 +289,7 @@ github.com/longhorn/backing-image-manager/pkg/client
 github.com/longhorn/backing-image-manager/pkg/meta
 github.com/longhorn/backing-image-manager/pkg/types
 github.com/longhorn/backing-image-manager/pkg/util
-# github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9
+# github.com/longhorn/backupstore v0.0.0-20261222033042-beceb3f441c6
 ## explicit; go 1.26.0
 github.com/longhorn/backupstore
 github.com/longhorn/backupstore/backupbackingimage
@@ -322,7 +322,7 @@ github.com/longhorn/go-iscsi-helper/iscsidev
 github.com/longhorn/go-iscsi-helper/longhorndev
 github.com/longhorn/go-iscsi-helper/types
 github.com/longhorn/go-iscsi-helper/util
-# github.com/longhorn/go-spdk-helper v0.16.0
+# github.com/longhorn/go-spdk-helper v0.16.0 => ../go-spdk-helper
 ## explicit; go 1.26.0
 github.com/longhorn/go-spdk-helper/pkg/initiator
 github.com/longhorn/go-spdk-helper/pkg/jsonrpc
@@ -338,7 +338,7 @@ github.com/longhorn/longhorn-engine/pkg/meta
 github.com/longhorn/longhorn-engine/pkg/replica/client
 github.com/longhorn/longhorn-engine/pkg/types
 github.com/longhorn/longhorn-engine/pkg/util
-# github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261129.0.20261204063402-ac870f0cdb62
+# github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261129.0.20261204063402-ac870f0cdb62 => ../longhorn-instance-manager
 ## explicit; go 1.26.0
 github.com/longhorn/longhorn-instance-manager/pkg/api
 github.com/longhorn/longhorn-instance-manager/pkg/client
@@ -349,7 +349,7 @@ github.com/longhorn/longhorn-instance-manager/pkg/util
 ## explicit; go 1.26.0
 github.com/longhorn/longhorn-share-manager/pkg/client
 github.com/longhorn/longhorn-share-manager/pkg/types
-# github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261129
+# github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261129.0.20261207074109-99bb18ab38e7 => ../longhorn-spdk-engine
 ## explicit; go 1.26.0
 github.com/longhorn/longhorn-spdk-engine/pkg/api
 github.com/longhorn/longhorn-spdk-engine/pkg/client
@@ -363,7 +363,7 @@ github.com/longhorn/longhorn-spdk-engine/pkg/spdk/disk/virtio-scsi
 github.com/longhorn/longhorn-spdk-engine/pkg/types
 github.com/longhorn/longhorn-spdk-engine/pkg/util
 github.com/longhorn/longhorn-spdk-engine/pkg/util/broadcaster
-# github.com/longhorn/types v0.0.0-20261204020559-88ed1dde3045
+# github.com/longhorn/types v0.0.0-20261204020559-88ed1dde3045 => ../types
 ## explicit; go 1.26.0
 github.com/longhorn/types/pkg/generated/bimrpc
 github.com/longhorn/types/pkg/generated/enginerpc
@@ -390,6 +390,9 @@ github.com/mdlayher/socket
 # github.com/mdlayher/wifi v0.10.0
 ## explicit; go 1.26.0
 github.com/mdlayher/wifi
+# github.com/minio/sio v0.5.1
+## explicit; go 1.24.0
+github.com/minio/sio
 # github.com/mitchellh/copystructure v1.2.0
 ## explicit; go 1.15
 github.com/mitchellh/copystructure
@@ -425,7 +428,7 @@ github.com/munnerz/goautoneg
 # github.com/opencontainers/go-digest v1.0.0
 ## explicit; go 1.13
 github.com/opencontainers/go-digest
-# github.com/pierrec/lz4/v4 v4.1.33
+# github.com/pierrec/lz4/v4 v4.1.34
 ## explicit; go 1.22
 github.com/pierrec/lz4/v4
 github.com/pierrec/lz4/v4/internal/lz4block
@@ -610,6 +613,7 @@ golang.org/x/crypto/acme
 golang.org/x/crypto/acme/autocert
 golang.org/x/crypto/blowfish
 golang.org/x/crypto/chacha20
+golang.org/x/crypto/chacha20poly1305
 golang.org/x/crypto/cryptobyte
 golang.org/x/crypto/cryptobyte/asn1
 golang.org/x/crypto/curve25519
@@ -1474,3 +1478,7 @@ sigs.k8s.io/yaml/kyaml
 # k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.37.3
 # k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.37.3
 # k8s.io/sample-controller => k8s.io/sample-controller v0.37.3
+# github.com/longhorn/longhorn-instance-manager => ../longhorn-instance-manager
+# github.com/longhorn/types => ../types
+# github.com/longhorn/longhorn-spdk-engine => ../longhorn-spdk-engine
+# github.com/longhorn/go-spdk-helper => ../go-spdk-helper

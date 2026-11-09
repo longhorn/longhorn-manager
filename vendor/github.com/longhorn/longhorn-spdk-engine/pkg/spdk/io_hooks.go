@@ -52,12 +52,12 @@ var (
 	}
 	backupExposeSnapshotLvolBdev = exposeSnapshotLvolBdev
 	backupStopExposeBdev         = func(cli *spdkclient.Client, nqn string) error { return cli.StopExposeBdev(nqn) }
+	backupGetIPForPod            = commonnet.GetIPForPodByNetworkAndFamily
 
 	restoreExposeSnapshotLvolBdev = exposeSnapshotLvolBdev
 	restoreStopExposeBdev         = func(cli *spdkclient.Client, nqn string) error { return cli.StopExposeBdev(nqn) }
 
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	backingImageGetIPForPod = commonnet.GetIPForPod
+	backingImageGetIPForPod = commonnet.GetPreferredPodIP
 	backingImageNewExecutor = func(hostProc string) (*commonns.Executor, error) {
 		return helperutil.NewExecutor(hostProc)
 	}
@@ -89,6 +89,17 @@ var (
 	}
 	expansionBdevRaidResize = func(cli *spdkclient.Client, name string, expectedSizeInMib uint64) (spdktypes.BdevRaidResizeResponse, error) {
 		return cli.BdevRaidResize(name, expectedSizeInMib)
+	}
+
+	serverBdevLvolGetLvstore = func(cli *spdkclient.Client, lvsName, uuid string) ([]spdktypes.LvstoreInfo, error) {
+		return cli.BdevLvolGetLvstore(lvsName, uuid)
+	}
+
+	sharedBlockNvmfSubsystemGetControllers = func(cli *spdkclient.Client, nqn string) ([]spdktypes.NvmfSubsystemController, error) {
+		return cli.NvmfSubsystemGetControllers(nqn, "")
+	}
+	sharedBlockNvmfSubsystemAllowAnyHost = func(cli *spdkclient.Client, nqn string, allowAnyHost bool) (bool, error) {
+		return cli.NvmfSubsystemAllowAnyHost(nqn, allowAnyHost)
 	}
 )
 
