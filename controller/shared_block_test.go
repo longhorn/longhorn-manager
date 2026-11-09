@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -9,6 +10,7 @@ import (
 	. "gopkg.in/check.v1"
 
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/kubernetes/pkg/controller"
 
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
@@ -52,6 +54,17 @@ func setEngineFrontendReady(ef *longhorn.EngineFrontend) {
 	ef.Status.Endpoint = "/dev/longhorn/" + ef.Spec.VolumeName
 }
 
+func newSharedBlockTestVolumeController(c *C) (*VolumeController, *lhfake.Clientset, *util.InformerFactories) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+	return vc, lhClient, informerFactories
+}
+
 func (s *TestSuite) TestReconcileSharedBlockEngineFrontends(c *C) {
 	skipListerCheck := datastore.SkipListerCheck
 	datastore.SkipListerCheck = true
@@ -59,14 +72,8 @@ func (s *TestSuite) TestReconcileSharedBlockEngineFrontends(c *C) {
 		datastore.SkipListerCheck = skipListerCheck
 	}()
 
-	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
-	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
-	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
-	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	vc, _, informerFactories := newSharedBlockTestVolumeController(c)
 	vaIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().VolumeAttachments().Informer().GetIndexer()
-
-	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
-	c.Assert(err, IsNil)
 
 	v := newSharedBlockVolume()
 
@@ -275,6 +282,165 @@ func (s *TestSuite) TestSharedBlockTicketWithIncompatibleParameters(c *C) {
 	c.Assert(cond.Reason, Equals, longhorn.AttachmentStatusConditionReasonAttachedWithIncompatibleParameters)
 }
 
+func newTestVolumeReservation(epoch int64, nodeID string, keys ...string) *longhorn.VolumeReservation {
+	r := &longhorn.VolumeReservation{
+		Epoch:       epoch,
+		NodeID:      nodeID,
+		Registrants: []longhorn.VolumeReservationRegistrant{},
+	}
+	for i, key := range keys {
+		r.Registrants = append(r.Registrants, longhorn.VolumeReservationRegistrant{
+			Key:    key,
+			HostID: fmt.Sprintf("00000000-0000-0000-0000-00000000000%d", i),
+		})
+	}
+	if len(keys) > 0 {
+		r.Type = 3
+		r.HolderKey = keys[0]
+		r.HolderHostID = r.Registrants[0].HostID
+	}
+	return r
+}
+
+func (s *TestSuite) TestGetEngineReservationToRestore(c *C) {
+	v := newSharedBlockVolume()
+	e := newEngineForVolume(v)
+	e.Spec.NodeID = TestNode1
+
+	// The first engine starts the first epoch on its node.
+	c.Assert(getEngineReservationToRestore(v, e), DeepEquals, &longhorn.VolumeReservation{Epoch: 1, NodeID: TestNode1})
+
+	// An engine on the node of the latest state keeps the epoch, so it keeps a
+	// newer local state if any.
+	v.Status.Reservation = newTestVolumeReservation(2, TestNode1, "0xa")
+	r := getEngineReservationToRestore(v, e)
+	c.Assert(r.Epoch, Equals, int64(2))
+	c.Assert(r.NodeID, Equals, TestNode1)
+	c.Assert(r.Registrants, DeepEquals, v.Status.Reservation.Registrants)
+
+	// An engine on another node starts a new epoch with the latest state.
+	e.Spec.NodeID = TestNode2
+	r = getEngineReservationToRestore(v, e)
+	c.Assert(r.Epoch, Equals, int64(3))
+	c.Assert(r.NodeID, Equals, TestNode2)
+	c.Assert(r.Registrants, DeepEquals, v.Status.Reservation.Registrants)
+	c.Assert(v.Status.Reservation.Epoch, Equals, int64(2))
+
+	// The engine status may hold a newer state of the latest epoch.
+	e.Status.Reservation = newTestVolumeReservation(2, TestNode1, "0xa", "0xb")
+	r = getEngineReservationToRestore(v, e)
+	c.Assert(r.Epoch, Equals, int64(3))
+	c.Assert(r.Registrants, HasLen, 2)
+
+	// But not a state of an older epoch.
+	e.Status.Reservation = newTestVolumeReservation(1, TestNode2)
+	r = getEngineReservationToRestore(v, e)
+	c.Assert(r.Epoch, Equals, int64(3))
+	c.Assert(r.Registrants, HasLen, 1)
+}
+
+func (s *TestSuite) TestSyncSharedBlockReservation(c *C) {
+	vc, _, _ := newSharedBlockTestVolumeController(c)
+
+	v := newSharedBlockVolume()
+	e := newEngineForVolume(v)
+	es := map[string]*longhorn.Engine{e.Name: e}
+
+	// Nothing to sync before the engine reports.
+	c.Assert(vc.syncSharedBlockReservation(v, es), IsNil)
+	c.Assert(v.Status.Reservation, IsNil)
+
+	e.Status.Reservation = newTestVolumeReservation(1, TestNode1, "0xa")
+	c.Assert(vc.syncSharedBlockReservation(v, es), IsNil)
+	c.Assert(v.Status.Reservation, DeepEquals, e.Status.Reservation)
+
+	// A state of an older epoch is from a stale engine.
+	v.Status.Reservation = newTestVolumeReservation(2, TestNode2, "0xa", "0xb")
+	c.Assert(vc.syncSharedBlockReservation(v, es), IsNil)
+	c.Assert(v.Status.Reservation.Epoch, Equals, int64(2))
+	c.Assert(v.Status.Reservation.Registrants, HasLen, 2)
+
+	// A state of a newer epoch is from the engine on another node.
+	e.Status.Reservation = newTestVolumeReservation(3, TestNode1, "0xa", "0xb")
+	c.Assert(vc.syncSharedBlockReservation(v, es), IsNil)
+	c.Assert(v.Status.Reservation, DeepEquals, e.Status.Reservation)
+
+	// Newer states of the same epoch are recorded.
+	e.Status.Reservation = newTestVolumeReservation(3, TestNode1, "0xb")
+	c.Assert(vc.syncSharedBlockReservation(v, es), IsNil)
+	c.Assert(v.Status.Reservation.Registrants, HasLen, 1)
+}
+
+func (s *TestSuite) TestRefreshReservation(c *C) {
+	vc, _, informerFactories := newSharedBlockTestVolumeController(c)
+	imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+	m := &EngineMonitor{ds: vc.ds, logger: logrus.StandardLogger()}
+
+	v := newSharedBlockVolume()
+	e := newEngineForVolume(v)
+	e.Spec.DesireState = longhorn.InstanceStateRunning
+	e.Status.InstanceManagerName = TestInstanceManagerName
+	im := &longhorn.InstanceManager{
+		ObjectMeta: metav1.ObjectMeta{Name: TestInstanceManagerName, Namespace: TestNamespace},
+		Spec:       longhorn.InstanceManagerSpec{NodeID: TestNode1},
+	}
+	c.Assert(imIndexer.Add(im), IsNil)
+
+	// An unknown state keeps the previous one.
+	previous := newTestVolumeReservation(1, TestNode1, "0xa")
+	e.Status.Reservation = previous
+	m.refreshReservation(e)
+	c.Assert(e.Status.Reservation, Equals, previous)
+
+	// The state the instance manager reports is recorded with its node.
+	im.Status.InstanceEngines = map[string]longhorn.InstanceProcess{
+		e.Name: {Status: longhorn.InstanceProcessStatus{Reservation: newTestVolumeReservation(1, "", "0xa", "0xb")}},
+	}
+	c.Assert(imIndexer.Update(im), IsNil)
+	m.refreshReservation(e)
+	c.Assert(e.Status.Reservation, DeepEquals, newTestVolumeReservation(1, TestNode1, "0xa", "0xb"))
+	c.Assert(im.Status.InstanceEngines[e.Name].Status.Reservation.NodeID, Equals, "")
+
+	// A stopping engine keeps the final state read before its deletion.
+	final := newTestVolumeReservation(1, TestNode1, "0xa")
+	e.Status.Reservation = final
+	e.Spec.DesireState = longhorn.InstanceStateStopped
+	m.refreshReservation(e)
+	c.Assert(e.Status.Reservation, Equals, final)
+}
+
+func (s *TestSuite) TestSyncUnreservedSharedAccessCondition(c *C) {
+	vc, _, _ := newSharedBlockTestVolumeController(c)
+	recorder := record.NewFakeRecorder(10)
+	vc.eventRecorder = recorder
+
+	conditionStatus := func(v *longhorn.Volume) longhorn.ConditionStatus {
+		return types.GetCondition(v.Status.Conditions, longhorn.VolumeConditionTypeUnreservedSharedAccess).Status
+	}
+
+	v := newSharedBlockVolume()
+
+	// A single node is not shared access.
+	v.Status.FrontendNodeIDs = []string{TestNode1}
+	vc.syncUnreservedSharedAccessCondition(v)
+	c.Assert(conditionStatus(v), Equals, longhorn.ConditionStatusFalse)
+
+	// Multiple nodes without a reservation held, even with registrants, warn once.
+	v.Status.FrontendNodeIDs = []string{TestNode1, TestNode2}
+	v.Status.Reservation = newTestVolumeReservation(1, TestNode1, "0xa", "0xb")
+	v.Status.Reservation.Type = longhorn.VolumeReservationTypeNone
+	vc.syncUnreservedSharedAccessCondition(v)
+	vc.syncUnreservedSharedAccessCondition(v)
+	c.Assert(conditionStatus(v), Equals, longhorn.ConditionStatusTrue)
+	c.Assert(recorder.Events, HasLen, 1)
+	c.Assert(<-recorder.Events, Matches, "Warning "+longhorn.VolumeConditionTypeUnreservedSharedAccess+" .*")
+
+	// A reservation held clears the warning.
+	v.Status.Reservation.Type = longhorn.VolumeReservationTypeWriteExclusiveAllRegistrants
+	vc.syncUnreservedSharedAccessCondition(v)
+	c.Assert(conditionStatus(v), Equals, longhorn.ConditionStatusFalse)
+}
+
 func newSharedBlockSecondaryEngineFrontend(v *longhorn.Volume, engineName, nodeID string) *longhorn.EngineFrontend {
 	ef := newEngineFrontendForVolume(v, engineName, nodeID, "")
 	ef.Name = types.GenerateSharedBlockEngineFrontendNameForVolume(v.Name, nodeID)
@@ -289,14 +455,8 @@ func (s *TestSuite) TestHandleSharedBlockPrimaryHandover(c *C) {
 		datastore.SkipListerCheck = skipListerCheck
 	}()
 
-	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
-	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
-	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
-	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	vc, _, informerFactories := newSharedBlockTestVolumeController(c)
 	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
-
-	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
-	c.Assert(err, IsNil)
 	vac := &VolumeAttachmentController{baseController: newBaseController("test-va-controller", logrus.StandardLogger()), ds: vc.ds}
 
 	v := newSharedBlockVolume()
@@ -363,13 +523,7 @@ func (s *TestSuite) TestHandleSharedBlockPrimaryHandover(c *C) {
 }
 
 func (s *TestSuite) TestProcessSharedBlockPrimaryHandover(c *C) {
-	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
-	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
-	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
-	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
-
-	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
-	c.Assert(err, IsNil)
+	vc, _, _ := newSharedBlockTestVolumeController(c)
 
 	v := newSharedBlockVolume()
 	v.Spec.NodeID = TestNode2
@@ -442,14 +596,8 @@ func (s *TestSuite) TestReconcileSharedBlockEngineFrontendsAfterHandover(c *C) {
 		datastore.SkipListerCheck = skipListerCheck
 	}()
 
-	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
-	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
-	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
-	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	vc, lhClient, informerFactories := newSharedBlockTestVolumeController(c)
 	vaIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().VolumeAttachments().Informer().GetIndexer()
-
-	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
-	c.Assert(err, IsNil)
 
 	v := newSharedBlockVolume()
 	v.Spec.NodeID = TestNode2
@@ -469,7 +617,7 @@ func (s *TestSuite) TestReconcileSharedBlockEngineFrontendsAfterHandover(c *C) {
 	setEngineFrontendReady(secondary)
 	efs := map[string]*longhorn.EngineFrontend{primary.Name: primary, secondary.Name: secondary}
 	for _, ef := range efs {
-		_, err = lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Create(context.TODO(), ef, metav1.CreateOptions{})
+		_, err := lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Create(context.TODO(), ef, metav1.CreateOptions{})
 		c.Assert(err, IsNil)
 	}
 
@@ -503,4 +651,24 @@ func (s *TestSuite) TestReconcileSharedBlockEngineFrontendsAfterHandover(c *C) {
 	c.Assert(efs[newName], NotNil)
 	c.Assert(efs[newName].Spec.NodeID, Equals, TestNode2)
 	c.Assert(efs[newName].Spec.Active, Equals, false)
+}
+
+func (s *TestSuite) TestProcessEngineSwitchoverRecordsSharedBlockEngineNode(c *C) {
+	vc, _, _ := newSharedBlockTestVolumeController(c)
+
+	// After a handover, v.Status.CurrentNodeID no longer points to the engine
+	// node, which the instance manager live upgrade check relies on.
+	v := newSharedBlockVolume()
+	v.Spec.NodeID = TestNode2
+	v.Spec.EngineNodeID = TestNode1
+	v.Status.CurrentNodeID = TestNode2
+
+	e := newEngineForVolume(v)
+	e.Spec.NodeID = TestNode1
+	e.Spec.Active = true
+	es := map[string]*longhorn.Engine{e.Name: e}
+
+	c.Assert(vc.processEngineSwitchover(v, es, nil, nil), IsNil)
+	c.Assert(v.Status.CurrentEngineNodeID, Equals, TestNode1)
+	c.Assert(v.Status.SwitchoverState, Equals, longhorn.VolumeSwitchoverStateEmpty)
 }
