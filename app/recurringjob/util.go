@@ -142,12 +142,12 @@ func filterVolumesForJob(allowDetached bool, volumes []longhorn.Volume, filterNa
 }
 
 // isVolumeEligibleForJob reports whether a recurring job can run on the volume: it must
-// not be restoring from a backup or faulted, and must be attached unless allowDetached
-// is set. It logs the reason when the volume is skipped.
+// not be restoring from a backup, on standby or faulted, and must be attached unless
+// allowDetached is set. It logs the reason when the volume is skipped.
 func isVolumeEligibleForJob(allowDetached bool, volume *longhorn.Volume) bool {
 	logger := logrus.StandardLogger()
-	if volume.Status.RestoreRequired {
-		logger.Infof("Bypassed to create job for %v volume during restoring from the backup", volume.Name)
+	if volume.Status.IsStandby || volume.Status.RestoreRequired {
+		logger.Infof("Bypassed to create job for volume %v: it is either standby or restoring from a backup", volume.Name)
 		return false
 	}
 	if volume.Status.Robustness != longhorn.VolumeRobustnessFaulted &&

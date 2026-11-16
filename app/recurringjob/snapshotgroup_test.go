@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -31,6 +32,8 @@ import (
 const (
 	testRecurringJob  = "demo-group-snapshot"          // Job.name: the RecurringJob name, used as the owner label value
 	testSnapshotGroup = "demo-group-snapshot-1315f068" // the SnapshotGroup object name
+	testRunName1      = "demo-group-snapshot-29000000" // Kubernetes Job name of the current run
+	testRunName0      = "demo-group-snapshot-28999940" // an earlier scheduled run
 )
 
 var (
@@ -67,6 +70,9 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 	faulted := func(v *longhorn.Volume) { v.Status.Robustness = longhorn.VolumeRobustnessFaulted }
 	restoring := func(v *longhorn.Volume) { v.Status.RestoreRequired = true }
 	detached := func(v *longhorn.Volume) { v.Status.State = longhorn.VolumeStateDetached }
+	legacyLinkedClone := func(v *longhorn.Volume) {
+		v.Labels[types.GetLonghornLabelKey(types.LonghornLabelLegacyLinkedClone)] = "true"
+	}
 	snapshotMaxCount := func(count int) func(v *longhorn.Volume) {
 		return func(v *longhorn.Volume) {
 			v.Spec.SnapshotMaxCount = count
@@ -142,11 +148,11 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 			name:    "snapshot labels do not select volumes",
 			labels:  map[string]string{"app-group": "demo"},
 			volumes: []*longhorn.Volume{assigned("vol-labeled", []map[string]string{{"app-group": "demo"}})},
-			wantErr: "no volumes are assigned",
+			wantErr: "resolves to 0 volumes",
 		},
 		{
 			name:    "no assigned volumes",
-			wantErr: "no volumes are assigned",
+			wantErr: "resolves to 0 volumes",
 		},
 		{
 			name: "one assigned volume is faulted",
@@ -154,7 +160,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}),
 				assigned("vol-b", []map[string]string{jobLabel}, faulted),
 			},
-			wantErr: "skipping snapshotGroup",
+			wantErr: "are either faulted, restoring from backup or detached is disabled",
 		},
 		{
 			name: "one assigned volume is restoring",
@@ -162,7 +168,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}),
 				assigned("vol-b", []map[string]string{jobLabel}, restoring),
 			},
-			wantErr: "skipping snapshotGroup",
+			wantErr: "restoring from backup",
 		},
 		{
 			name: "detached volume while detached jobs are disabled",
@@ -170,7 +176,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}),
 				assigned("vol-b", []map[string]string{jobLabel}, detached),
 			},
-			wantErr: "skipping snapshotGroup",
+			wantErr: "are either faulted, restoring from backup or detached is disabled",
 		},
 		{
 			name:          "detached volume while detached jobs are allowed",
@@ -188,7 +194,20 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}, faulted),
 				assigned("vol-b", []map[string]string{jobLabel}, restoring),
 			},
-			wantErr: "skipping snapshotGroup",
+			wantErr: "are either faulted, restoring from backup or detached is disabled",
+		},
+		{
+			name: "one assigned volume is a legacy linked clone",
+			volumes: []*longhorn.Volume{
+				assigned("vol-a", []map[string]string{jobLabel}),
+				assigned("vol-b", []map[string]string{jobLabel}, legacyLinkedClone),
+			},
+			wantErr: "1 volumes of recurring job",
+		},
+		{
+			name:    "a lone legacy linked clone is reported as ineligible, not as no volumes",
+			volumes: []*longhorn.Volume{assigned("vol-a", []map[string]string{jobLabel}, legacyLinkedClone)},
+			wantErr: "1 volumes of recurring job",
 		},
 		{
 			name:   "volume with both labels does not hide a faulted member",
@@ -197,7 +216,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}, faulted),
 				assigned("vol-b", []map[string]string{jobLabel, groupLabel("g1")}),
 			},
-			wantErr: "skipping snapshotGroup",
+			wantErr: "are either faulted",
 		},
 		{
 			name: "retain count of job equals snapshotMaxCount of all volumes",
@@ -322,7 +341,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				env.retainCount = tc.retainCount
 			}
 
-			sgJob, err := newSnapshotGroupJob(env.Job, newRecurringJob(tc.labels, tc.groups...))
+			sgJob, err := newSnapshotGroupJob(env.Job, newRecurringJob(tc.labels, tc.groups...), testRunName1)
 
 			if tc.wantErr != "" {
 				require.Error(t, err)
@@ -331,6 +350,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			assert.Equal(t, testRunName1, sgJob.runName)
 			assert.Equal(t, tc.wantVolumes, sgJob.volumes)
 			assert.Equal(t, tc.labels, sgJob.labels)
 			assert.NotEmpty(t, sgJob.snapshotGroup)
@@ -339,11 +359,15 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 }
 
 func TestStartSnapshotGroupJob(t *testing.T) {
-	activeSG := func(vols []string, phase longhorn.SnapshotGroupPhase) longhorn.SnapshotGroup {
+	activeSG := func(vols []string, phase longhorn.SnapshotGroupPhase, runName string) longhorn.SnapshotGroup {
+		labels := map[string]string{testOwnerLabelKey: testRecurringJob}
+		if runName != "" {
+			labels[types.GetRecurringJobRunNameLabelKey()] = runName
+		}
 		return longhorn.SnapshotGroup{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "test-sg-1", Namespace: testNamespace,
-				Labels: map[string]string{testOwnerLabelKey: testRecurringJob},
+				Labels: labels,
 			},
 			Spec: longhorn.SnapshotGroupSpec{
 				Volumes: vols,
@@ -352,7 +376,7 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 		}
 	}
 	deletingSG := func(vols []string, phase longhorn.SnapshotGroupPhase) longhorn.SnapshotGroup {
-		sg := activeSG(vols, phase)
+		sg := activeSG(vols, phase, "")
 		now := metav1.Now()
 		sg.DeletionTimestamp = &now
 		sg.Finalizers = []string{"longhorn.io"}
@@ -360,6 +384,7 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 	}
 	tests := []struct {
 		name                string
+		runName             string // Kubernetes Job name of this run
 		labels              map[string]string
 		volumes             []string
 		existingSGs         []longhorn.SnapshotGroup
@@ -375,32 +400,27 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 		expectedEventReason string
 	}{
 		{
-			name:    "resume previous snapshot group that is in progress and wait",
+			name:    "run name unknown: wait on unfinished group that may be this run's, ends Ready",
 			labels:  testVolumeLabels,
 			volumes: []string{"vol-a", "vol-b", "vol-c"},
 			existingSGs: []longhorn.SnapshotGroup{
-				activeSG([]string{"vol-a", "vol-b", "vol-c"}, longhorn.SnapshotGroupPhaseInProgress)},
+				activeSG([]string{"vol-a", "vol-b", "vol-c"}, longhorn.SnapshotGroupPhaseInProgress, "")},
 			getPhases: []longhorn.SnapshotGroupPhase{
 				longhorn.SnapshotGroupPhaseInProgress, longhorn.SnapshotGroupPhaseReady},
 			wantPolled:          "test-sg-1",
-			wantErr:             false,
 			expectedEventReason: "CompletedSnapshotGroup",
 		},
 		{
-			name:                "resume previous snapshot group that is pending (phase not yet set), ends Failed",
+			name:                "run name unknown: wait on pending group (phase not yet set), ends Failed",
 			labels:              testVolumeLabels,
 			volumes:             []string{"vol-a"},
-			existingSGs:         []longhorn.SnapshotGroup{activeSG([]string{"vol-a"}, "")},
+			existingSGs:         []longhorn.SnapshotGroup{activeSG([]string{"vol-a"}, "", "")},
 			getPhases:           []longhorn.SnapshotGroupPhase{longhorn.SnapshotGroupPhaseFailed},
 			wantPolled:          "test-sg-1",
-			wantErr:             true,
-			expectedErrStr:      "ended in phase",
 			expectedEventReason: "FailedSnapshotGroup",
 		},
 		{
-			name:                "fail when no volumes are assigned",
-			wantErr:             true,
-			expectedErrStr:      "no volumes are assigned",
+			name:                "no volumes assigned records a warning and ends the run",
 			expectedEventReason: "FailedSnapshotGroup",
 		},
 		{
@@ -414,22 +434,20 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 		},
 		{
 			name:    "successful run to Ready phase",
+			runName: testRunName1, // also checks the new group carries the run label
 			labels:  testVolumeLabels,
 			volumes: []string{"vol-a", "vol-b"},
 			getPhases: []longhorn.SnapshotGroupPhase{
 				longhorn.SnapshotGroupPhaseInProgress, longhorn.SnapshotGroupPhaseReady},
 			wantCreate:          true,
-			wantErr:             false,
 			expectedEventReason: "CompletedSnapshotGroup",
 		},
 		{
-			name:                "job finishes in Failed phase",
+			name:                "job finishes in Failed phase, records a warning and ends the run",
 			labels:              testVolumeLabels,
 			volumes:             []string{"vol-a"},
 			getPhases:           []longhorn.SnapshotGroupPhase{longhorn.SnapshotGroupPhaseFailed},
 			wantCreate:          true,
-			wantErr:             true,
-			expectedErrStr:      "ended in phase",
 			expectedEventReason: "FailedSnapshotGroup",
 		},
 		{
@@ -438,6 +456,36 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 			volumes:             []string{"vol-a"},
 			createErr:           errors.New("create boom"),
 			wantCreate:          true, // create request is sent, then rejected
+			wantErr:             true,
+			expectedErrStr:      "failed to create SnapshotGroup",
+			expectedEventReason: "FailedSnapshotGroup",
+		},
+		{
+			name:    "create rejected by admission (Invalid) records a warning and ends the run",
+			labels:  testVolumeLabels,
+			volumes: []string{"vol-a"},
+			createErr: apierrors.NewInvalid(
+				schema.GroupKind{Group: "longhorn.io", Kind: "SnapshotGroup"}, testSnapshotGroup,
+				field.ErrorList{field.Invalid(field.NewPath("spec", "volumes"), "vol-a", "rejected by webhook")}),
+			wantCreate:          true,
+			wantErr:             false,
+			expectedEventReason: "FailedSnapshotGroup",
+		},
+		{
+			name:                "create rejected as BadRequest records a warning and ends the run",
+			labels:              testVolumeLabels,
+			volumes:             []string{"vol-a"},
+			createErr:           apierrors.NewBadRequest("rejected by webhook"),
+			wantCreate:          true,
+			wantErr:             false,
+			expectedEventReason: "FailedSnapshotGroup",
+		},
+		{
+			name:                "create failing with an internal error fails the run so the Job retries",
+			labels:              testVolumeLabels,
+			volumes:             []string{"vol-a"},
+			createErr:           apierrors.NewInternalError(errors.New("datastore unavailable")),
+			wantCreate:          true,
 			wantErr:             true,
 			expectedErrStr:      "failed to create SnapshotGroup",
 			expectedEventReason: "FailedSnapshotGroup",
@@ -452,7 +500,7 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 			expectedEventReason: "CompletedSnapshotGroup",
 		},
 		{
-			name:    "group deleted while waiting is terminal",
+			name:    "group deleted while waiting fails the run so the Job retries",
 			labels:  testVolumeLabels,
 			volumes: []string{"vol-a"},
 			getErrs: []error{apierrors.NewNotFound(
@@ -468,7 +516,7 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 			labels:  testVolumeLabels,
 			volumes: []string{"vol-a"},
 			existingSGs: []longhorn.SnapshotGroup{
-				activeSG([]string{"vol-a"}, longhorn.SnapshotGroupPhaseReady)},
+				activeSG([]string{"vol-a"}, longhorn.SnapshotGroupPhaseReady, "")},
 			getPhases:           []longhorn.SnapshotGroupPhase{longhorn.SnapshotGroupPhaseReady},
 			wantCreate:          true,
 			expectedEventReason: "CompletedSnapshotGroup",
@@ -484,7 +532,7 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 			expectedEventReason: "CompletedSnapshotGroup",
 		},
 		{
-			name:      "Ready but a member became unusable fails the run",
+			name:      "Ready but a member became unusable, records a warning and ends the run",
 			labels:    testVolumeLabels,
 			volumes:   []string{"vol-a", "vol-b"},
 			getPhases: []longhorn.SnapshotGroupPhase{longhorn.SnapshotGroupPhaseReady},
@@ -493,9 +541,35 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 				{VolumeName: "vol-b", SnapshotName: "snap-b", ReadyToUse: false, Error: "member snapshot deleted"},
 			},
 			wantCreate:          true,
-			wantErr:             true,
-			expectedErrStr:      "not ready to use",
 			expectedEventReason: "FailedSnapshotGroup",
+		},
+		{
+			name:                "own group in progress is resumed, ends Ready",
+			runName:             testRunName1,
+			labels:              testVolumeLabels,
+			volumes:             []string{"vol-a"},
+			existingSGs:         []longhorn.SnapshotGroup{activeSG([]string{"vol-a"}, longhorn.SnapshotGroupPhaseInProgress, testRunName1)},
+			getPhases:           []longhorn.SnapshotGroupPhase{longhorn.SnapshotGroupPhaseInProgress, longhorn.SnapshotGroupPhaseReady},
+			wantPolled:          "test-sg-1",
+			expectedEventReason: "CompletedSnapshotGroup",
+		},
+		{
+			name:                "own group in progress is resumed, records a warning and ends the run",
+			runName:             testRunName1,
+			labels:              testVolumeLabels,
+			volumes:             []string{"vol-a"},
+			existingSGs:         []longhorn.SnapshotGroup{activeSG([]string{"vol-a"}, longhorn.SnapshotGroupPhaseInProgress, testRunName1)},
+			getPhases:           []longhorn.SnapshotGroupPhase{longhorn.SnapshotGroupPhaseFailed},
+			wantPolled:          "test-sg-1",
+			expectedEventReason: "FailedSnapshotGroup",
+		},
+		{
+			name:                "another run's group in progress skips this run",
+			runName:             testRunName1,
+			labels:              testVolumeLabels,
+			volumes:             []string{"vol-a"},
+			existingSGs:         []longhorn.SnapshotGroup{activeSG([]string{"vol-a"}, longhorn.SnapshotGroupPhaseInProgress, testRunName0)},
+			expectedEventReason: "SkippedSnapshotGroup",
 		},
 	}
 	for _, tc := range tests {
@@ -555,7 +629,7 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 					})
 			}
 
-			err := StartSnapshotGroupJob(job, recurringJob)
+			err := StartSnapshotGroupJob(job, recurringJob, tc.runName)
 
 			if tc.wantErr {
 				require.Error(t, err)
@@ -581,17 +655,16 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 			created := createdSnapshotGroups(fakeClient)
 			if !tc.wantCreate {
 				assert.Empty(t, created, "this run must not send a create request")
-				// a resumed run must wait on the unfinished group, not some other name
-				if tc.wantPolled != "" {
-					polled := false
-					for _, a := range fakeClient.Actions() {
-						if a.Matches("get", "snapshotgroups") {
-							assert.Equal(t, tc.wantPolled, a.(k8stesting.GetAction).GetName())
-							polled = true
-						}
+				// a resumed run must wait on the unfinished group, not some other name;
+				// a skipped or rejected run must not wait on any group
+				polled := false
+				for _, a := range fakeClient.Actions() {
+					if a.Matches("get", "snapshotgroups") {
+						assert.Equal(t, tc.wantPolled, a.(k8stesting.GetAction).GetName())
+						polled = true
 					}
-					assert.True(t, polled, "expected the run to wait on SnapshotGroup %v", tc.wantPolled)
 				}
+				assert.Equal(t, tc.wantPolled != "", polled, "resume must poll; skip and rejections must not")
 				return
 			}
 			require.Len(t, created, 1)
@@ -599,8 +672,11 @@ func TestStartSnapshotGroupJob(t *testing.T) {
 			assert.Equal(t, tc.volumes, sg.Spec.Volumes, "expected volumes: %v, SnapshotGroup got: %v", tc.volumes, sg.Spec.Volumes)
 			assert.Equal(t, tc.labels, sg.Spec.Labels,
 				"expected labels: %v, SnapshotGroup got: %v", tc.labels, sg.Spec.Labels)
-			assert.Equal(t, map[string]string{testOwnerLabelKey: testRecurringJob}, sg.Labels,
-				"SnapshotGroup does not have expected owning-job label: %v", sg.Labels)
+			wantLabels := map[string]string{testOwnerLabelKey: testRecurringJob}
+			if tc.runName != "" {
+				wantLabels[types.GetRecurringJobRunNameLabelKey()] = tc.runName
+			}
+			assert.Equal(t, wantLabels, sg.Labels, "SnapshotGroup does not have expected labels: %v", sg.Labels)
 			assert.EqualValues(t, defaultDeadlineSeconds, sg.Spec.DeadlineSeconds,
 				"expected deadline: %v, SnapshotGroup got: %v", defaultDeadlineSeconds, sg.Spec.DeadlineSeconds)
 			assert.Equal(t, testNamespace, sg.Namespace)
@@ -669,6 +745,7 @@ func TestSnapshotGroupJobCleanup(t *testing.T) {
 		policy      longhorn.RecurringJobRetentionPolicy
 		retainCount int
 		retainAge   time.Duration
+		keep        string
 		groups      []*longhorn.SnapshotGroup // seeded in this order
 		backups     []*longhorn.Backup
 		wantDeleted []string
@@ -914,6 +991,18 @@ func TestSnapshotGroupJobCleanup(t *testing.T) {
 			},
 			wantDeleted: []string{"healthy-old"},
 		},
+		{
+			name:        "kept group is excluded even when it would be deleted first",
+			policy:      longhorn.RecurringJobRetentionPolicyCountBased,
+			retainCount: 1,
+			keep:        "f-1",
+			groups: []*longhorn.SnapshotGroup{
+				sg("f-1", longhorn.SnapshotGroupPhaseFailed, 3*h),
+				sg("r-1", longhorn.SnapshotGroupPhaseReady, 2*h),
+				sg("r-2", longhorn.SnapshotGroupPhaseReady, 1*h),
+			},
+			wantDeleted: []string{"r-1"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -930,12 +1019,38 @@ func TestSnapshotGroupJobCleanup(t *testing.T) {
 			env.retainCount = tc.retainCount
 			env.retainAge = tc.retainAge
 
-			env.cleanup()
+			env.cleanup(tc.keep)
 
 			fakeClient := env.lhClient.(*lhfake.Clientset)
 			assert.ElementsMatch(t, tc.wantDeleted, deletedSnapshotGroups(fakeClient))
 		})
 	}
+}
+
+// A retryable failure must keep this run's group, so the Job's next attempt
+// (same run name) resumes it instead of creating a second group.
+func TestStartSnapshotGroupJobRetryResumesKeptGroup(t *testing.T) {
+	own := snapshotGroupWithPhase("own-sg", longhorn.SnapshotGroupPhaseFailed)
+	own.Labels[types.GetRecurringJobRunNameLabelKey()] = testRunName1
+	own.CreationTimestamp = metav1.NewTime(time.Now())
+	old := snapshotGroupWithPhase("old-sg", longhorn.SnapshotGroupPhaseFailed)
+	old.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+
+	job := newJob(&longhornclient.RancherClient{}, newSetting("false"), own, old)
+	job.retentionPolicy = longhorn.RecurringJobRetentionPolicyCountBased
+	job.retainCount = 0 // every eligible group is expired: only keep can save own-sg
+	recurringJob := newRecurringJob(testVolumeLabels)
+	fakeClient := job.lhClient.(*lhfake.Clientset)
+
+	// Attempt 1: the wait failed (retryable), and the group turned Failed before cleanup listed it.
+	attempt1 := &SnapshotGroupJob{Job: job, logger: logrus.NewEntry(job.logger),
+		snapshotGroup: "own-sg", runName: testRunName1, deadlineSeconds: defaultDeadlineSeconds}
+	require.Error(t, attempt1.finish(recurringJob, nil, errors.New("timed out")))
+	require.Equal(t, []string{"old-sg"}, deletedSnapshotGroups(fakeClient), "cleanup must keep this run's group")
+
+	// Attempt 2: the Job retries with the same run name.
+	require.NoError(t, StartSnapshotGroupJob(job, recurringJob, testRunName1))
+	assert.Empty(t, createdSnapshotGroups(fakeClient), "the retry must resume the kept group, not create one")
 }
 
 func TestStartSnapshotGroupJobRetentionOnSnapshotLimit(t *testing.T) {
@@ -964,20 +1079,20 @@ func TestStartSnapshotGroupJobRetentionOnSnapshotLimit(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		volumeLabel map[string]string // labels of vol-a; nil leaves it unassigned
-		wantErr     string
-		wantDeleted []string
+		name         string
+		volumeLabel  map[string]string // labels of vol-a; nil leaves it unassigned
+		wantEventStr string
+		wantDeleted  []string
 	}{
 		{
-			name:        "volume at its snapshot limit runs retention for the job's expired groups",
-			volumeLabel: jobLabel,
-			wantErr:     "member volumes have reached their snapshot limits: vol-a (2/2 snapshots)",
-			wantDeleted: []string{"sg-1", "sg-2"},
+			name:         "volume at its snapshot limit runs retention for the job's expired groups",
+			volumeLabel:  jobLabel,
+			wantEventStr: "member volumes have reached their snapshot limits: vol-a (2/2 snapshots)",
+			wantDeleted:  []string{"sg-1", "sg-2"},
 		},
 		{
-			name:    "a rejection for another reason does not run retention",
-			wantErr: "no volumes are assigned",
+			name:         "a rejection for another reason does not run retention",
+			wantEventStr: "resolves to 0 volumes",
 		},
 	}
 
@@ -994,10 +1109,15 @@ func TestStartSnapshotGroupJobRetentionOnSnapshotLimit(t *testing.T) {
 			job.retentionPolicy = longhorn.RecurringJobRetentionPolicyCountBased
 			job.retainCount = 1
 
-			err := StartSnapshotGroupJob(job, newRecurringJob(nil))
+			err := StartSnapshotGroupJob(job, newRecurringJob(nil), "")
 
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tc.wantErr)
+			require.NoError(t, err, "a rejected run must not fail the process")
+			fakeRecorder := job.eventRecorder.(*record.FakeRecorder)
+			require.Len(t, fakeRecorder.Events, 1, "expected a single event per run")
+			event := <-fakeRecorder.Events
+			assert.Contains(t, event, "FailedSnapshotGroup")
+			assert.Contains(t, event, tc.wantEventStr)
+
 			fakeClient := job.lhClient.(*lhfake.Clientset)
 			assert.Empty(t, createdSnapshotGroups(fakeClient), "no group should be created when the run is rejected")
 			assert.ElementsMatch(t, tc.wantDeleted, deletedSnapshotGroups(fakeClient))
