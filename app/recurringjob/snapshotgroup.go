@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pkg/errors"
+	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
 	"k8s.io/apimachinery/pkg/labels"
@@ -34,60 +34,124 @@ const (
 	snapshotGroupWaitGracePeriod = 30 * time.Second
 )
 
-var errSnapshotLimitReached = errors.New("member volumes have reached their snapshot limits")
+var (
+	// errRunRejected marks a run rejected by validation of the data it read. A retry
+	// in the same schedule slot would read the same data and be rejected again.
+	errRunRejected          = errors.New("snapshot group run rejected")
+	errSnapshotLimitReached = errors.New("member volumes have reached their snapshot limits")
+)
 
-// StartSnapshotGroupJob runs one scheduled snapshot-group recurring job. If a group
-// of this job is still unfinished (for example, a retry after the wait timed out),
-// it waits for that group and reports its outcome instead of creating a new one.
-// Otherwise it creates a SnapshotGroup of the assigned volumes and waits for it.
-func StartSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob) error {
+// StartSnapshotGroupJob runs one scheduled snapshot-group recurring job.
+//   - If this run (runName) already created a group, as on a
+//     container restart, it waits for that group and reports its outcome.
+//   - If another run's group is still unfinished, it skips this run.
+//   - If runName is unknown (CronJob spec predates it), it waits on any unfinished group,
+//     since that group may be this run's own.
+//
+// Otherwise, it creates a SnapshotGroup of the assigned volumes and waits for it.
+func StartSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob, runName string) error {
 	sgExists, err := job.ListSnapshotGroup()
 	if err != nil {
 		job.eventRecorder.Event(recurringJob, corev1.EventTypeWarning,
 			constant.EventReasonFailedSnapshotGroup, fmt.Sprintf("Failed to list SnapshotGroups for recurring job: %v", err))
 		return fmt.Errorf("failed to list SnapshotGroups for recurring job %s: %w", recurringJob.Name, err)
 	}
-	if pendingName, ok := anyInProgress(sgExists.Items); ok {
-		resumeJob := &SnapshotGroupJob{
-			Job:             job,
-			logger:          job.logger.WithFields(logrus.Fields{"job": job.name, "snapshotGroup": pendingName}),
-			snapshotGroup:   pendingName,
-			deadlineSeconds: defaultDeadlineSeconds,
-		}
-		resumeJob.logger.Infof("Waiting for unfinished SnapshotGroup %v to finish", pendingName)
-		sg, err := resumeJob.waitForTerminalPhase()
-		defer resumeJob.cleanup()
-		return resumeJob.recordResult(recurringJob, sg, err)
+
+	if sgName, found := findRunGroup(sgExists.Items, runName); found {
+		return resumeSnapshotGroup(job, recurringJob, sgName)
 	}
 
-	snapshotGroupJob, err := newSnapshotGroupJob(job, recurringJob)
+	if pendingName, ok := anyInProgress(sgExists.Items); ok {
+		if runName == "" {
+			// CronJob spec predates the run identity: the group may be this run's own.
+			job.logger.Infof(
+				"%v is not set, so SnapshotGroup %v may belong to this run; waiting for it",
+				types.EnvRecurringJobRunName, pendingName,
+			)
+			return resumeSnapshotGroup(job, recurringJob, pendingName)
+		}
+		job.logger.Infof("Skipping this run: SnapshotGroup %v of a previous run is still in progress", pendingName)
+		job.eventRecorder.Event(recurringJob, corev1.EventTypeNormal, constant.EventReasonSkippedSnapshotGroup,
+			fmt.Sprintf("previous group %s is still InProgress; skipping this run", pendingName))
+		return nil
+	}
+
+	snapshotGroupJob, err := newSnapshotGroupJob(job, recurringJob, runName)
 	if err != nil {
 		job.logger.WithError(err).Errorf("Failed to initialize snapshotGroup job")
 		job.eventRecorder.Event(recurringJob, corev1.EventTypeWarning,
 			constant.EventReasonFailedSnapshotGroup, err.Error())
-		// Retention normally runs after a group is created. A volume at its limit may be
-		// full of this job's own expired groups, so run it here too; otherwise every later
-		// run is rejected the same way. It deletes only groups beyond retainCount, e.g. with
-		// retainCount 2 and SnapshotMaxCount 3:
-		//   - 2 groups of this job + 1 other snapshot: nothing is expired, so nothing is
-		//     deleted; the volume stays full until the user frees a snapshot.
-		//   - 3 groups of this job (one kept earlier for an active backup that has since
-		//     finished): the oldest is deleted, and the next run has room once it is purged.
-		if errors.Is(err, errSnapshotLimitReached) {
+
+		switch {
+		case errors.Is(err, errSnapshotLimitReached):
+			// Retention normally runs after a group is created. A volume at its limit may be
+			// full of this job's own expired groups, so run it here too; otherwise every later
+			// run is rejected the same way. It deletes only groups beyond retainCount, e.g. with
+			// retainCount 2 and SnapshotMaxCount 3:
+			// - 2 groups of this job + 1 other snapshot: nothing is expired, so nothing is
+			// deleted; the volume stays full until the user frees a snapshot.
+			// - 3 groups of this job (one kept earlier for an active backup that has since
+			// finished): the oldest is deleted, and the next run has room once it is purged.
 			retentionJob := &SnapshotGroupJob{Job: job, logger: logrus.NewEntry(job.logger).WithField("job", job.name)}
-			retentionJob.cleanup()
+			retentionJob.cleanup("")
+			return nil
+
+		case errors.Is(err, errRunRejected):
+			// The event is already recorded; the outcome cannot change in this slot.
+			return nil
+
+		default:
+			return err
 		}
-		return err
 	}
 
 	sg, err := snapshotGroupJob.run()
-	defer snapshotGroupJob.cleanup()
+	return snapshotGroupJob.finish(recurringJob, sg, err)
+}
 
-	return snapshotGroupJob.recordResult(recurringJob, sg, err)
+// findRunGroup returns this run's own group in any phase, so a retry of the same
+// Kubernetes Job reports that group's outcome instead of skipping or creating another.
+func findRunGroup(groups []longhorn.SnapshotGroup, runName string) (string, bool) {
+	if runName == "" {
+		return "", false
+	}
+	for _, group := range groups {
+		if group.DeletionTimestamp == nil && group.Labels[types.GetRecurringJobRunNameLabelKey()] == runName {
+			return group.Name, true
+		}
+	}
+	return "", false
+}
+
+// anyInProgress reports a group that is created but not yet finished: an empty phase
+// (not yet reconciled by the controller) or InProgress. Only Ready and Failed are terminal.
+func anyInProgress(groups []longhorn.SnapshotGroup) (string, bool) {
+	for _, group := range groups {
+		if group.DeletionTimestamp != nil {
+			continue
+		}
+		if group.Status.Phase == longhorn.SnapshotGroupPhaseInProgress || group.Status.Phase == "" {
+			return group.Name, true
+		}
+	}
+	return "", false
+}
+
+// resumeSnapshotGroup waits for an existing group if needed and reports its outcome.
+func resumeSnapshotGroup(job *Job, recurringJob *longhorn.RecurringJob, name string) error {
+	resumeJob := &SnapshotGroupJob{
+		Job:             job,
+		logger:          job.logger.WithFields(logrus.Fields{"job": job.name, "snapshotGroup": name}),
+		snapshotGroup:   name,
+		deadlineSeconds: defaultDeadlineSeconds,
+	}
+	resumeJob.logger.Infof("Resuming SnapshotGroup %v", name)
+	sg, err := resumeJob.waitForTerminalPhase()
+	return resumeJob.finish(recurringJob, sg, err)
 }
 
 // newSnapshotGroupJob resolves the volumes assigned to the recurring job and builds the job.
-func newSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob) (*SnapshotGroupJob, error) {
+func newSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob, runName string) (*SnapshotGroupJob, error) {
 	allowDetached, err := getSettingAsBoolean(types.SettingNameAllowRecurringJobWhileVolumeDetached, job.namespace, job.lhClient)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameAllowRecurringJobWhileVolumeDetached)
@@ -95,16 +159,16 @@ func newSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob) (*Snapsh
 
 	volumes, foundIneligibleVols, err := resolveSnapshotGroupVolumes(job, recurringJob, allowDetached)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve volumes assigned to recurring job %v: %v", job.name, err)
+		return nil, fmt.Errorf("failed to resolve volumes assigned to recurring job %v: %w", job.name, err)
 	}
 	// A snapshot group is meant to be a consistent set. If any assigned volume is left out by
 	// filterVolumesForJob (restoring, faulted, or detached while that is not allowed), skip the
 	// run instead of creating a smaller group that would still report Ready.
 	if foundIneligibleVols != 0 {
-		return nil, fmt.Errorf("skipping snapshotGroup for job %v: %d volumes are either faulted, restoring from backup or detached is disabled", job.name, foundIneligibleVols)
+		return nil, fmt.Errorf("%w: %d volumes of recurring job %v are either faulted, restoring from backup or detached is disabled", errRunRejected, foundIneligibleVols, job.name)
 	}
 	if len(volumes) == 0 {
-		return nil, fmt.Errorf("no volumes are assigned to recurring job %v", job.name)
+		return nil, fmt.Errorf("%w: no volumes are assigned to recurring job %v", errRunRejected, job.name)
 	}
 
 	// Under count-based retention, a member volume must be able to hold retainCount
@@ -122,8 +186,8 @@ func newSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob) (*Snapsh
 	}
 
 	if len(invalidVolumes) > 0 {
-		err := fmt.Errorf("invalid retainCount: retainCount %d of recurring job %v must be less than SnapshotMaxCount of every member volume: %v",
-			job.retainCount, job.name, strings.Join(invalidVolumes, ", "))
+		err := fmt.Errorf("%w: invalid retainCount: retainCount %d of recurring job %v must be less than SnapshotMaxCount of every member volume: %v",
+			errRunRejected, job.retainCount, job.name, strings.Join(invalidVolumes, ", "))
 		return nil, err
 	}
 
@@ -142,13 +206,14 @@ func newSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob) (*Snapsh
 		"executionCount": job.executionCount,
 		// snapshotGroup-specific fields
 		"snapshotGroup": snapshotGroupName,
-		"volumes":       volumes,
+		"volumes":       volumeNames,
 	})
 
 	newJob := &SnapshotGroupJob{
 		Job:             job,
 		logger:          logger,
 		snapshotGroup:   snapshotGroupName,
+		runName:         runName,
 		volumes:         volumeNames,
 		labels:          recurringJob.Spec.Labels,
 		deadlineSeconds: defaultDeadlineSeconds,
@@ -263,13 +328,18 @@ func checkSnapshotLimits(job *Job, volumes []*longhorn.Volume, volumeNames []str
 func (job *SnapshotGroupJob) run() (*longhorn.SnapshotGroup, error) {
 	job.logger.Info("Starting SnapshotGroup job")
 
+	sgLabels := map[string]string{
+		types.GetRecurringJobLabelKey(types.LonghornLabelRecurringJob, string(longhorn.RecurringJobTypeSnapshotGroup)): job.name,
+	}
+	if job.runName != "" {
+		sgLabels[types.GetRecurringJobRunNameLabelKey()] = job.runName
+	}
+
 	newSnapshotGroup := &longhorn.SnapshotGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      job.snapshotGroup,
 			Namespace: job.namespace,
-			Labels: map[string]string{
-				types.GetRecurringJobLabelKey(types.LonghornLabelRecurringJob, string(longhorn.RecurringJobTypeSnapshotGroup)): job.name,
-			},
+			Labels:    sgLabels,
 		},
 		Spec: longhorn.SnapshotGroupSpec{
 			Volumes:         job.volumes,
@@ -281,7 +351,7 @@ func (job *SnapshotGroupJob) run() (*longhorn.SnapshotGroup, error) {
 	_, err := job.CreateSnapshotGroup(newSnapshotGroup)
 	if err != nil {
 		job.logger.WithError(err).Error("Failed to run snapshotGroup job")
-		return nil, fmt.Errorf("failed to create SnapshotGroup: %v", err)
+		return nil, fmt.Errorf("failed to create SnapshotGroup: %w", err)
 	}
 	job.logger.Infof("Created SnapshotGroup %v, waiting for it to finish", job.snapshotGroup)
 
@@ -304,7 +374,7 @@ func (job *SnapshotGroupJob) waitForTerminalPhase() (*longhorn.SnapshotGroup, er
 		sg, err := job.GetSnapshotGroup(ctx, job.snapshotGroup)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				// retrying cannot help: the group was deleted
+				// polling cannot recover a deleted group; fail so the Job retries and creates a new one
 				return false, fmt.Errorf("failed to get SnapshotGroup: %w", err)
 			}
 			lastGetErr = err
@@ -325,15 +395,30 @@ func (job *SnapshotGroupJob) waitForTerminalPhase() (*longhorn.SnapshotGroup, er
 		if lastGetErr != nil {
 			err = fmt.Errorf("%w (last GET error: %v)", err, lastGetErr)
 		}
-		return final, fmt.Errorf("failed waiting for SnapshotGroup %v to finish: %v", job.snapshotGroup, err)
+		return final, fmt.Errorf("failed waiting for SnapshotGroup %v to finish: %w", job.snapshotGroup, err)
 	}
 	return final, nil
+}
+
+// finish reports the run's outcome, then applies retention. When the result is an
+// error, the Job retries with the same run name and resumes this run's group. That
+// group is normally still InProgress, so retention ignores it anyway. It is excluded
+// explicitly in case it turned terminal between the wait timing out and the cleanup
+// listing groups.
+func (job *SnapshotGroupJob) finish(recurringJob *longhorn.RecurringJob, sg *longhorn.SnapshotGroup, err error) error {
+	result := job.recordResult(recurringJob, sg, err)
+	keep := ""
+	if result != nil {
+		keep = job.snapshotGroup
+	}
+	job.cleanup(keep)
+	return result
 }
 
 // cleanup removes expired SnapshotGroups based on the configured retention policy.
 // Only Ready and Failed SnapshotGroups are considered for retention;
 // Groups containing snapshots used by active backups are skipped.
-func (job *SnapshotGroupJob) cleanup() {
+func (job *SnapshotGroupJob) cleanup(keep string) {
 	job.logger.Info("Cleaning up expired snapshot groups")
 	defer job.logger.Info("Finished cleaning up expired snapshot groups")
 
@@ -346,6 +431,9 @@ func (job *SnapshotGroupJob) cleanup() {
 	// Ready and Failed only; InProgress and Degraded are never counted or deleted.
 	eligible := make([]longhorn.SnapshotGroup, 0, len(snapshotGroupList.Items))
 	for _, snapshotGroup := range snapshotGroupList.Items {
+		if snapshotGroup.Name == keep {
+			continue
+		}
 		if snapshotGroup.DeletionTimestamp == nil && isSnapshotGroupEligibleForRetention(snapshotGroup.Status.Phase) {
 			eligible = append(eligible, snapshotGroup)
 		}
@@ -377,43 +465,6 @@ func (job *SnapshotGroupJob) cleanup() {
 		if err != nil && !apierrors.IsNotFound(err) {
 			job.logger.WithError(err).Warnf("Failed to delete snapshot group %v", name)
 		}
-	}
-}
-
-// recordResult logs and emits one event for the group's final state on the RecurringJob,
-// and returns the Job's result: nil only when the group is Ready.
-func (job *SnapshotGroupJob) recordResult(recurringJob *longhorn.RecurringJob, sg *longhorn.SnapshotGroup, err error) error {
-	recordFailure := func(err error) error {
-		job.logger.WithError(err).Error("snapshotGroup job failed")
-		job.eventRecorder.Event(recurringJob, corev1.EventTypeWarning,
-			constant.EventReasonFailedSnapshotGroup, err.Error())
-		return err
-	}
-	recordCompleted := func(msg string) error {
-		job.logger.Info(msg)
-		job.eventRecorder.Event(recurringJob, corev1.EventTypeNormal,
-			constant.EventReasonCompletedSnapshotGroup, msg)
-		return nil
-	}
-
-	switch {
-	case err != nil:
-		return recordFailure(err)
-
-	case sg == nil:
-		return recordFailure(fmt.Errorf("SnapshotGroup %v was not observed for recurring job %v", job.snapshotGroup, job.name))
-
-	case sg.Status.Phase == longhorn.SnapshotGroupPhaseFailed:
-		return recordFailure(fmt.Errorf("SnapshotGroup %s ended in phase %v: %s", sg.Name, sg.Status.Phase, sg.Status.Error))
-
-	case sg.Status.Phase == longhorn.SnapshotGroupPhaseReady:
-		if !sg.Status.ReadyToUse {
-			return recordFailure(fmt.Errorf("SnapshotGroup %s reached Ready phase but is not ready to use", sg.Name))
-		}
-		return recordCompleted(fmt.Sprintf("SnapshotGroup %s is ready", sg.Name))
-
-	default:
-		return recordFailure(fmt.Errorf("SnapshotGroup %s ended in unexpected phase %q", sg.Name, sg.Status.Phase))
 	}
 }
 
@@ -475,16 +526,48 @@ func filterExpiredSnapshotGroupItems(groups []longhorn.SnapshotGroup, retainCoun
 	return filtered
 }
 
-// anyInProgress reports a group that is created but not yet finished: an empty phase
-// (not yet reconciled by the controller) or InProgress. Only Ready and Failed are terminal.
-func anyInProgress(snapshotGroups []longhorn.SnapshotGroup) (string, bool) {
-	for _, snapshotGroup := range snapshotGroups {
-		if snapshotGroup.DeletionTimestamp != nil {
-			continue
-		}
-		if snapshotGroup.Status.Phase == longhorn.SnapshotGroupPhaseInProgress || snapshotGroup.Status.Phase == "" {
-			return snapshotGroup.Name, true
-		}
+// recordResult logs and emits one event for the run's outcome on the RecurringJob.
+// It returns an error only when a retry of the Job can change the outcome: waiting
+// failed, the group was not observed, or its phase is unexpected. A group that reached
+// a terminal phase (Failed, or Ready but not ready to use) is reported with a Warning
+// event and returns nil, so the Job is not retried.
+func (job *SnapshotGroupJob) recordResult(recurringJob *longhorn.RecurringJob, sg *longhorn.SnapshotGroup, err error) error {
+	recordError := func(err error) error {
+		job.logger.WithError(err).Error("snapshotGroup job failed")
+		job.eventRecorder.Event(recurringJob, corev1.EventTypeWarning,
+			constant.EventReasonFailedSnapshotGroup, err.Error())
+		return err
 	}
-	return "", false
+	recordTerminated := func(err error) error {
+		job.logger.WithError(err).Warn("snapshotGroup is not usable")
+		job.eventRecorder.Event(recurringJob, corev1.EventTypeWarning,
+			constant.EventReasonFailedSnapshotGroup, err.Error())
+		return nil
+	}
+	recordCompleted := func(msg string) error {
+		job.logger.Info(msg)
+		job.eventRecorder.Event(recurringJob, corev1.EventTypeNormal,
+			constant.EventReasonCompletedSnapshotGroup, msg)
+		return nil
+	}
+
+	switch {
+	case err != nil:
+		return recordError(err)
+
+	case sg == nil:
+		return recordError(fmt.Errorf("SnapshotGroup %v was not observed for recurring job %v", job.snapshotGroup, job.name))
+
+	case sg.Status.Phase == longhorn.SnapshotGroupPhaseFailed:
+		return recordTerminated(fmt.Errorf("SnapshotGroup %s reached %v phase: %s", sg.Name, sg.Status.Phase, sg.Status.Error))
+
+	case sg.Status.Phase == longhorn.SnapshotGroupPhaseReady:
+		if !sg.Status.ReadyToUse {
+			return recordTerminated(fmt.Errorf("SnapshotGroup %s reached %v phase but not ready to use", sg.Name, sg.Status.Phase))
+		}
+		return recordCompleted(fmt.Sprintf("SnapshotGroup %s is ready", sg.Name))
+
+	default:
+		return recordError(fmt.Errorf("SnapshotGroup %s reached an unexpected phase: %v", sg.Name, sg.Status.Phase))
+	}
 }
