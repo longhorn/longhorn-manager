@@ -80,7 +80,11 @@ type sgReconcileCtx struct {
 	shards     map[string]*longhorn.Shard // re-fetched after scheduling so the loop sees fresh placements
 	engine     *longhorn.Engine           // nil when detached or engine not yet started
 	spdkClient spdkrpc.SPDKServiceClient  // nil when engine is nil or SPDK unreachable
-	log        *logrus.Entry
+	// failedSlots holds the EC slots SPDK reported as failed in this pass. It is
+	// nil when syncECHealth did not get slot states, for example before the
+	// ShardGroup process exists.
+	failedSlots map[int]struct{}
+	log         *logrus.Entry
 }
 
 func NewShardGroupController(
@@ -813,9 +817,9 @@ func (c *ShardGroupController) syncShardInstance(rctx *sgReconcileCtx, shard *lo
 		fresh.Status.Port = livePort
 		needsUpdate = true
 	}
-	if ipErr == nil && fresh.Status.State != longhorn.ShardStateNormal && fresh.Status.State != longhorn.ShardStateReplacing {
-		// First Running observation, or recovery from a prior Failed state.
-		fresh.Status.State = longhorn.ShardStateNormal
+	_, slotFailed := rctx.failedSlots[shard.Spec.SlotIndex]
+	if state := shardStateForRunningInstance(fresh.Status.State, slotFailed); ipErr == nil && state != fresh.Status.State {
+		fresh.Status.State = state
 		needsUpdate = true
 	}
 	if !needsUpdate {
@@ -872,6 +876,17 @@ func (c *ShardGroupController) markShardInstanceNotRunning(rctx *sgReconcileCtx,
 	// instead of a tick later.
 	*shard = *updated
 	return nil
+}
+
+// shardStateForRunningInstance returns the state for a shard whose instance is
+// Running. The shard becomes Normal unless SPDK reports its slot as failed or a
+// replace is in progress. Marking a shard Normal while its slot is failed would
+// delay the replace.
+func shardStateForRunningInstance(current longhorn.ShardState, slotFailed bool) longhorn.ShardState {
+	if slotFailed || current == longhorn.ShardStateReplacing {
+		return current
+	}
+	return longhorn.ShardStateNormal
 }
 
 // reconcileFailedShard runs the two-step recovery (replace, then rebuild) for a
@@ -1596,8 +1611,14 @@ func (c *ShardGroupController) syncECHealth(rctx *sgReconcileCtx) error {
 	ecStatus := protoShardGroup.GetEcStatus()
 
 	slotMap := make(map[uint32]*spdkrpc.EcSlot, len(ecStatus.GetSlots()))
+	if len(ecStatus.GetSlots()) > 0 {
+		rctx.failedSlots = make(map[int]struct{})
+	}
 	for _, slot := range ecStatus.GetSlots() {
 		slotMap[slot.GetSlotIndex()] = slot
+		if ecSlotStateToShardState(slot.GetState()) == longhorn.ShardStateFailed {
+			rctx.failedSlots[int(slot.GetSlotIndex())] = struct{}{}
+		}
 	}
 
 	shards, err := c.ds.ListShardsByShardGroup(shardGroup.Name)
@@ -1720,6 +1741,12 @@ func (c *ShardGroupController) reconcileEvictedShards(rctx *sgReconcileCtx) erro
 	log := rctx.log
 	shards := rctx.shards
 
+	// Without slot states, a Normal shard may be a replacement that is not rebuilt
+	// yet. Evicting another shard now could lose data.
+	if rctx.failedSlots == nil {
+		return nil
+	}
+
 	// Phase 1: clear slots whose replacement is Normal. Runs even while another shard
 	// is failed or rebuilding, so a finished eviction is not stuck reported in-progress.
 	remaining := shardGroup.Status.EvictingSlots[:0:0]
@@ -1789,6 +1816,11 @@ func (c *ShardGroupController) reconcileEvictedShards(rctx *sgReconcileCtx) erro
 func (c *ShardGroupController) clearCompletedIntentionalDeleteSlots(rctx *sgReconcileCtx) error {
 	shardGroup := rctx.shardGroup
 	if len(shardGroup.Status.IntentionalDeleteSlots) == 0 {
+		return nil
+	}
+	// Without slot states, a Normal shard may be a replacement that is not rebuilt
+	// yet. Keep its slot so that the replace is not delayed.
+	if rctx.failedSlots == nil {
 		return nil
 	}
 

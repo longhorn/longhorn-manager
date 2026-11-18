@@ -486,12 +486,145 @@ func (s *ShardGroupControllerSuite) TestClearCompletedIntentionalDeleteSlotsDrop
 			healthy.Name:      healthy,
 			stillFailing.Name: stillFailing,
 		},
-		log: logrus.NewEntry(logrus.StandardLogger()),
+		failedSlots: map[int]struct{}{1: {}},
+		log:         logrus.NewEntry(logrus.StandardLogger()),
 	}
 
 	c.Assert(s.controller.clearCompletedIntentionalDeleteSlots(rctx), IsNil)
 
 	c.Assert(created.Status.IntentionalDeleteSlots, DeepEquals, []int{1, 2})
+}
+
+// TestClearCompletedIntentionalDeleteSlotsKeepsSlotsWithoutSlotStates verifies
+// that a slot stays tracked while SPDK slot states are unknown, even when its
+// replacement is Normal.
+func (s *ShardGroupControllerSuite) TestClearCompletedIntentionalDeleteSlotsKeepsSlotsWithoutSlotStates(c *C) {
+	sg := newTestShardGroup("vol-clear-unknown", 2, 1, TestNode1)
+	sg.Status.IntentionalDeleteSlots = []int{0}
+	replacement := newTestShard(sg, 0, longhorn.ShardStateNormal)
+	replacement.Status.StorageIP = "192.0.2.10"
+
+	rctx := &sgReconcileCtx{
+		shardGroup: sg,
+		shards:     map[string]*longhorn.Shard{replacement.Name: replacement},
+		log:        logrus.NewEntry(logrus.StandardLogger()),
+	}
+	c.Assert(s.controller.clearCompletedIntentionalDeleteSlots(rctx), IsNil)
+	c.Assert(sg.Status.IntentionalDeleteSlots, DeepEquals, []int{0})
+
+	rctx.failedSlots = map[int]struct{}{}
+	c.Assert(s.controller.clearCompletedIntentionalDeleteSlots(rctx), IsNil)
+	c.Assert(len(sg.Status.IntentionalDeleteSlots), Equals, 0)
+}
+
+// TestShardStateForRunningInstance verifies that a shard with a Running
+// instance becomes Normal unless SPDK reports its slot as failed.
+func (s *ShardGroupControllerSuite) TestShardStateForRunningInstance(c *C) {
+	testCases := []struct {
+		name       string
+		current    longhorn.ShardState
+		slotFailed bool
+		expected   longhorn.ShardState
+	}{
+		{"new shard", "", false, longhorn.ShardStateNormal},
+		{"instance was slow to start", longhorn.ShardStateFailed, false, longhorn.ShardStateNormal},
+		{"replacement for a failed slot", longhorn.ShardStateFailed, true, longhorn.ShardStateFailed},
+		{"new replacement not yet marked failed", "", true, longhorn.ShardState("")},
+		{"replace in flight", longhorn.ShardStateReplacing, false, longhorn.ShardStateReplacing},
+		{"already normal", longhorn.ShardStateNormal, false, longhorn.ShardStateNormal},
+	}
+	for _, tc := range testCases {
+		c.Assert(shardStateForRunningInstance(tc.current, tc.slotFailed), Equals, tc.expected, Commentf(tc.name))
+	}
+}
+
+// TestSyncECHealthRecordsFailedSlots verifies that syncECHealth records the
+// slots SPDK reports as failed, and leaves failedSlots nil when it does not get
+// slot states.
+func (s *ShardGroupControllerSuite) TestSyncECHealthRecordsFailedSlots(c *C) {
+	sg := newTestShardGroup("vol-failed-slots", 2, 1, TestNode1)
+	created, err := s.lhClient.LonghornV1beta2().ShardGroups(TestNamespace).Create(
+		context.TODO(), sg, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+
+	rctx := &sgReconcileCtx{
+		shardGroup: created,
+		engine:     &longhorn.Engine{},
+		spdkClient: &fakeECHealthClient{
+			shardGroupResp: &spdkrpc.ShardGroup{
+				EcStatus: &spdkrpc.EcStatus{
+					Slots: []*spdkrpc.EcSlot{
+						{SlotIndex: 0, State: spdkrpc.EcSlotState_EC_SLOT_STATE_NORMAL},
+						{SlotIndex: 1, State: spdkrpc.EcSlotState_EC_SLOT_STATE_REPLACING},
+						{SlotIndex: 2, State: spdkrpc.EcSlotState_EC_SLOT_STATE_FAILED},
+					},
+				},
+			},
+		},
+		log: logrus.NewEntry(logrus.StandardLogger()),
+	}
+	c.Assert(s.controller.syncECHealth(rctx), IsNil)
+	c.Assert(rctx.failedSlots, DeepEquals, map[int]struct{}{2: {}})
+
+	noSlotStates := map[string]*fakeECHealthClient{
+		"ShardGroupGet fails":               {err: fmt.Errorf("shard group not found")},
+		"ShardGroup process is not running": {shardGroupResp: &spdkrpc.ShardGroup{}},
+		"EcStatus has no slots":             {shardGroupResp: &spdkrpc.ShardGroup{EcStatus: &spdkrpc.EcStatus{}}},
+	}
+	for name, client := range noSlotStates {
+		rctx := &sgReconcileCtx{
+			shardGroup: created,
+			engine:     &longhorn.Engine{},
+			spdkClient: client,
+			log:        logrus.NewEntry(logrus.StandardLogger()),
+		}
+		c.Assert(s.controller.syncECHealth(rctx), IsNil, Commentf(name))
+		c.Assert(rctx.failedSlots, IsNil, Commentf(name))
+	}
+}
+
+// TestReconcileEvictedShardsWaitsForReplacement verifies that the next shard is
+// evicted only when SPDK slot states are available and the previous replacement
+// is Normal.
+func (s *ShardGroupControllerSuite) TestReconcileEvictedShardsWaitsForReplacement(c *C) {
+	testCases := []struct {
+		name             string
+		replacementState longhorn.ShardState
+		failedSlots      map[int]struct{}
+		expectedEvicting []int
+	}{
+		{"replacement slot is failed", longhorn.ShardStateFailed, map[int]struct{}{0: {}}, []int{0}},
+		{"slot states are unknown", longhorn.ShardStateNormal, nil, []int{0}},
+		{"replacement is rebuilt", longhorn.ShardStateNormal, map[int]struct{}{}, []int{1}},
+	}
+	for i, tc := range testCases {
+		comment := Commentf(tc.name)
+		sg := newTestShardGroup(fmt.Sprintf("vol-evict-%d", i), 2, 1, TestNode1)
+		sg.Status.EvictingSlots = []int{0}
+		sg, err := s.lhClient.LonghornV1beta2().ShardGroups(TestNamespace).Create(context.TODO(), sg, metav1.CreateOptions{})
+		c.Assert(err, IsNil, comment)
+		c.Assert(s.lhShardGroupIndexer.Add(sg), IsNil, comment)
+
+		replacement := newTestShard(sg, 0, tc.replacementState)
+		replacement.Status.StorageIP = "192.0.2.10"
+		nextToEvict := newTestShard(sg, 1, longhorn.ShardStateNormal)
+		nextToEvict.Spec.EvictionRequested = true
+		_, err = s.lhClient.LonghornV1beta2().Shards(TestNamespace).Create(context.TODO(), nextToEvict, metav1.CreateOptions{})
+		c.Assert(err, IsNil, comment)
+
+		rctx := &sgReconcileCtx{
+			shardGroup:  sg,
+			shards:      map[string]*longhorn.Shard{replacement.Name: replacement, nextToEvict.Name: nextToEvict},
+			failedSlots: tc.failedSlots,
+			log:         logrus.NewEntry(logrus.StandardLogger()),
+		}
+		c.Assert(s.controller.reconcileEvictedShards(rctx), IsNil, comment)
+		c.Assert(rctx.shardGroup.Status.EvictingSlots, DeepEquals, tc.expectedEvicting, comment)
+
+		_, err = s.lhClient.LonghornV1beta2().Shards(TestNamespace).Get(context.TODO(), nextToEvict.Name, metav1.GetOptions{})
+		evicted := tc.expectedEvicting[0] == nextToEvict.Spec.SlotIndex
+		c.Assert(datastore.ErrorIsNotFound(err), Equals, evicted, comment)
+	}
 }
 
 // fakeECHealthClient is a minimal SPDKServiceClient stub for syncECHealth tests.
@@ -959,6 +1092,75 @@ func (s *ShardGroupControllerSuite) TestTriggerShardReplaceAddress(c *C) {
 		c.Assert(s.controller.triggerShardReplace(rctx, shard), IsNil)
 		c.Assert(spdkClient.lastReq, NotNil)
 		c.Assert(spdkClient.lastReq.ShardAddress, Equals, expectedHost+":20001")
+	}
+}
+
+// TestSyncShardInstanceState verifies that syncShardInstance marks a shard
+// with a Running instance Normal only when the shard has a storage IP and SPDK
+// does not report its slot as failed.
+func (s *ShardGroupControllerSuite) TestSyncShardInstanceState(c *C) {
+	// The instance manager client dials the fixed instance service port, so serve a fake one on loopback.
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", engineapi.InstanceManagerInstanceServiceDefaultPort))
+	if err != nil {
+		c.Skip(fmt.Sprintf("instance service port is unavailable: %v", err))
+	}
+	server := grpc.NewServer()
+	instanceServer := &fakeShardInstanceServer{port: 20001}
+	imrpc.RegisterInstanceServiceServer(server, instanceServer)
+	healthpb.RegisterHealthServer(server, instanceServer)
+	go func() {
+		_ = server.Serve(listener)
+	}()
+	defer server.Stop()
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, "127.0.0.1",
+		nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+	im.Status.IPFamily = types.DataPlaneIPFamilyIPv6
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	lhInformers := s.informerFactories.LhInformerFactory.Longhorn().V1beta2()
+	c.Assert(lhInformers.InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+	c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(node), IsNil)
+	podIndexer := s.informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+
+	ipv4Only := []corev1.PodIP{{IP: "192.0.2.10"}}
+	dualStack := []corev1.PodIP{{IP: "192.0.2.10"}, {IP: "2001:db8::10"}}
+	testCases := []struct {
+		name              string
+		podIPs            []corev1.PodIP
+		failedSlots       map[int]struct{}
+		expectedState     longhorn.ShardState
+		expectedStorageIP string
+	}{
+		{"storage IP and healthy slot", dualStack, map[int]struct{}{}, longhorn.ShardStateNormal, "2001:db8::10"},
+		{"storage IP and failed slot", dualStack, map[int]struct{}{1: {}}, longhorn.ShardStateFailed, "2001:db8::10"},
+		{"no storage IP and healthy slot", ipv4Only, map[int]struct{}{}, longhorn.ShardStateFailed, ""},
+	}
+	for i, tc := range testCases {
+		comment := Commentf(tc.name)
+		pod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10", PodIPs: tc.podIPs}, im.Name, im.Namespace, TestNode1)
+		c.Assert(podIndexer.Add(pod), IsNil, comment)
+
+		sg := newTestShardGroup(fmt.Sprintf("vol-instance-state-%d", i), 2, 1, TestNode1)
+		shard := newTestShard(sg, 1, longhorn.ShardStateFailed)
+		shard.Spec.NodeID = TestNode1
+		shard.Spec.DiskUUID = TestDiskID1
+		shard.Status.StorageIP = "2001:db8::99"
+		shard, err = s.lhClient.LonghornV1beta2().Shards(TestNamespace).Create(context.TODO(), shard, metav1.CreateOptions{})
+		c.Assert(err, IsNil, comment)
+		c.Assert(s.lhShardIndexer.Add(shard), IsNil, comment)
+
+		rctx := &sgReconcileCtx{
+			shardGroup:  sg,
+			failedSlots: tc.failedSlots,
+			log:         logrus.NewEntry(logrus.StandardLogger()),
+		}
+		c.Assert(s.controller.syncShardInstance(rctx, shard.DeepCopy()), IsNil, comment)
+
+		updated, err := s.lhClient.LonghornV1beta2().Shards(TestNamespace).Get(context.TODO(), shard.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil, comment)
+		c.Assert(updated.Status.State, Equals, tc.expectedState, comment)
+		c.Assert(updated.Status.StorageIP, Equals, tc.expectedStorageIP, comment)
+		c.Assert(updated.Status.Port, Equals, int32(20001), comment)
 	}
 }
 
