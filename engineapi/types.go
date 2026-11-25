@@ -234,6 +234,7 @@ type Backup struct {
 	NewlyUploadedDataSize  string               `json:"newlyUploadedDataSize"`
 	ReUploadedDataSize     string               `json:"reUploadedDataSize"`
 	BackupTargetName       string               `json:"backupTargetName"`
+	BackupEncryptionSecret string               `json:"backupEncryptionSecret"`
 }
 
 type ConfigMetadata struct {

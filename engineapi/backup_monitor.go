@@ -104,9 +104,23 @@ func NewBackupMonitor(logger logrus.FieldLogger, ds *datastore.DataStore, backup
 				backup.Spec.Labels[types.LonghornLabelVolumeEncrypted] = types.LonghornLabelValueEnabled
 			}
 		}
+
+		credential := backupTargetClient.Credential
+		if backup.Spec.BackupEncryptionSecret != "" {
+			cliAPIVersion, err := ds.GetDataEngineImageCLIAPIVersion(volume.Spec.Image, volume.Spec.DataEngine)
+			if err != nil {
+				return nil, err
+			}
+			if err := CheckEngineSupportsBackupEncryption(cliAPIVersion, volume.Spec.DataEngine, volume.Spec.Image); err != nil {
+				return nil, err
+			}
+			if credential, err = WithBackupEncryptionCredential(ds, backupTargetClient.Credential, backup.Spec.BackupEncryptionSecret); err != nil {
+				return nil, err
+			}
+		}
 		_, replicaAddress, err := engineClientProxy.SnapshotBackup(engine, backup.Spec.SnapshotName, backup.Name,
 			backupTargetClient.URL, volume.Spec.BackingImage, biChecksum, string(compressionMethod), concurrentLimit, storageClassName,
-			backup.Spec.Labels, backupTargetClient.Credential, backupParameters)
+			backup.Spec.Labels, credential, backupParameters)
 		if err != nil {
 			if !strings.Contains(err.Error(), "DeadlineExceeded") {
 				m.logger.WithError(err).Warn("Cannot take snapshot backup")

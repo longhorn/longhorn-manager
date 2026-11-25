@@ -19,6 +19,10 @@ func (m *VolumeManager) GetSetting(sName types.SettingName) (*longhorn.Setting, 
 	return m.ds.GetSetting(sName)
 }
 
+func (m *VolumeManager) GetGlobalBackupEncryptionSecret() (string, error) {
+	return m.ds.GetGlobalBackupEncryptionSecret()
+}
+
 func (m *VolumeManager) ListSettings() (map[types.SettingName]*longhorn.Setting, error) {
 	return m.ds.ListSettings()
 }

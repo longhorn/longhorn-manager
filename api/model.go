@@ -57,6 +57,7 @@ type Volume struct {
 	UnmapMarkSnapChainRemoved       longhorn.UnmapMarkSnapChainRemoved     `json:"unmapMarkSnapChainRemoved"`
 	BackupCompressionMethod         longhorn.BackupCompressionMethod       `json:"backupCompressionMethod"`
 	BackupBlockSize                 string                                 `json:"backupBlockSize"`
+	BackupEncryptionSecret          string                                 `json:"backupEncryptionSecret"`
 	ReplicaSoftAntiAffinity         longhorn.ReplicaSoftAntiAffinity       `json:"replicaSoftAntiAffinity"`
 	ReplicaZoneSoftAntiAffinity     longhorn.ReplicaZoneSoftAntiAffinity   `json:"replicaZoneSoftAntiAffinity"`
 	ReplicaDiskSoftAntiAffinity     longhorn.ReplicaDiskSoftAntiAffinity   `json:"replicaDiskSoftAntiAffinity"`
@@ -102,6 +103,11 @@ type Volume struct {
 	PurgeStatus      []PurgeStatus    `json:"purgeStatus"`
 	RebuildStatus    []RebuildStatus  `json:"rebuildStatus"`
 	VolumeAttachment VolumeAttachment `json:"volumeAttachment"`
+
+	// EffectiveBackupEncryptionSecret and its source ("volume" or "global") show which Secret new
+	// backups would use. They hold Secret names only, never key material.
+	EffectiveBackupEncryptionSecret       string `json:"effectiveBackupEncryptionSecret"`
+	EffectiveBackupEncryptionSecretSource string `json:"effectiveBackupEncryptionSecretSource"`
 }
 
 // Snapshot struct is used for the snapshot* actions
@@ -201,6 +207,7 @@ type Backup struct {
 	ReUploadedDataSize     string               `json:"reUploadedDataSize"`
 	BackupTargetName       string               `json:"backupTargetName"`
 	BlockSize              string               `json:"blockSize"`
+	BackupEncryptionSecret string               `json:"backupEncryptionSecret"`
 }
 
 type BackupBackingImage struct {
@@ -414,6 +421,10 @@ type UpdateUblkNumberOfQueueInput struct {
 
 type UpdateBackupCompressionMethodInput struct {
 	BackupCompressionMethod string `json:"backupCompressionMethod"`
+}
+
+type UpdateBackupEncryptionSecretInput struct {
+	BackupEncryptionSecret string `json:"backupEncryptionSecret"`
 }
 
 type UpdateUnmapMarkSnapChainRemovedInput struct {
@@ -811,6 +822,7 @@ func NewSchema() *client.Schemas {
 	schemas.AddType("UpdateUblkQueueDepthInput", UpdateUblkQueueDepthInput{})
 	schemas.AddType("UpdateUblkNumberOfQueueInput", UpdateUblkNumberOfQueueInput{})
 	schemas.AddType("UpdateBackupCompressionInput", UpdateBackupCompressionMethodInput{})
+	schemas.AddType("UpdateBackupEncryptionSecretInput", UpdateBackupEncryptionSecretInput{})
 	schemas.AddType("UpdateUnmapMarkSnapChainRemovedInput", UpdateUnmapMarkSnapChainRemovedInput{})
 	schemas.AddType("UpdateReplicaSoftAntiAffinityInput", UpdateReplicaSoftAntiAffinityInput{})
 	schemas.AddType("UpdateReplicaZoneSoftAntiAffinityInput", UpdateReplicaZoneSoftAntiAffinityInput{})
@@ -1358,6 +1370,10 @@ func volumeSchema(volume *client.Schema) {
 
 		"updateBackupCompressionMethod": {
 			Input: "UpdateBackupCompressionMethodInput",
+		},
+
+		"updateBackupEncryptionSecret": {
+			Input: "UpdateBackupEncryptionSecretInput",
 		},
 
 		"updateUnmapMarkSnapChainRemoved": {
@@ -1917,6 +1933,7 @@ func toVolumeResource(v *longhorn.Volume, vefs []*longhorn.EngineFrontend, ves [
 		NvmeTcpNrIoQueues:               v.Spec.NvmeTcpNrIoQueues,
 		BackupCompressionMethod:         v.Spec.BackupCompressionMethod,
 		BackupBlockSize:                 strconv.FormatInt(v.Spec.BackupBlockSize, 10),
+		BackupEncryptionSecret:          v.Spec.BackupEncryptionSecret,
 		StaleReplicaTimeout:             v.Spec.StaleReplicaTimeout,
 		Created:                         v.CreationTimestamp.String(),
 		Image:                           v.Spec.Image,
@@ -2007,6 +2024,7 @@ func toVolumeResource(v *longhorn.Volume, vefs []*longhorn.EngineFrontend, ves [
 			actions["updateUblkQueueDepth"] = struct{}{}
 			actions["updateUblkNumberOfQueue"] = struct{}{}
 			actions["updateBackupCompressionMethod"] = struct{}{}
+			actions["updateBackupEncryptionSecret"] = struct{}{}
 			actions["updateReplicaSoftAntiAffinity"] = struct{}{}
 			actions["updateReplicaZoneSoftAntiAffinity"] = struct{}{}
 			actions["updateReplicaDiskSoftAntiAffinity"] = struct{}{}
@@ -2043,6 +2061,7 @@ func toVolumeResource(v *longhorn.Volume, vefs []*longhorn.EngineFrontend, ves [
 			actions["updateSnapshotMaxSize"] = struct{}{}
 			actions["updateReplicaRebuildingBandwidthLimit"] = struct{}{}
 			actions["updateBackupCompressionMethod"] = struct{}{}
+			actions["updateBackupEncryptionSecret"] = struct{}{}
 			actions["updateReplicaSoftAntiAffinity"] = struct{}{}
 			actions["updateReplicaZoneSoftAntiAffinity"] = struct{}{}
 			actions["updateReplicaDiskSoftAntiAffinity"] = struct{}{}
@@ -2341,6 +2360,7 @@ func toBackupResource(b *longhorn.Backup) *Backup {
 		ReUploadedDataSize:     b.Status.ReUploadedDataSize,
 		BackupTargetName:       backupTargetName,
 		BlockSize:              strconv.FormatInt(b.Spec.BackupBlockSize, 10),
+		BackupEncryptionSecret: b.Status.BackupEncryptionSecret,
 	}
 	// Set the volume name from backup CR's label if it's empty.
 	// This field is empty probably because the backup state is not Ready

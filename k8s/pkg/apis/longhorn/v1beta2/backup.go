@@ -34,7 +34,12 @@ const (
 	BackupModeIncremental = BackupMode("incremental")
 )
 
+// The field-level immutability rule on backupEncryptionSecret only runs when the field is
+// present in both the old and new object, so the rule below also forbids adding or clearing
+// it after creation.
+
 // BackupSpec defines the desired state of the Longhorn backup
+// +kubebuilder:validation:XValidation:rule="has(self.backupEncryptionSecret) == has(oldSelf.backupEncryptionSecret)",message="BackupEncryptionSecret is immutable"
 type BackupSpec struct {
 	// The time to request run sync the remote backup.
 	// +optional
@@ -55,6 +60,12 @@ type BackupSpec struct {
 	// +kubebuilder:validation:Enum="-1";"2097152";"16777216"
 	// +optional
 	BackupBlockSize int64 `json:"backupBlockSize,string"`
+	// BackupEncryptionSecret is the Secret name resolved from the volume and global configuration when this
+	// backup was requested. An empty value means the backup is not encrypted. It is immutable, and it holds
+	// a Secret name only, never key material.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="BackupEncryptionSecret is immutable"
+	// +optional
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty"`
 }
 
 // BackupStatus defines the observed state of the Longhorn backup
@@ -117,6 +128,10 @@ type BackupStatus struct {
 	// Compression method
 	// +optional
 	CompressionMethod BackupCompressionMethod `json:"compressionMethod"`
+	// BackupEncryptionSecret is the Secret name recorded in the backup's metadata in the backup target.
+	// It is populated during backup synchronization and is the authoritative value for restore.
+	// +optional
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty"`
 	// Size in bytes of newly uploaded data
 	// +optional
 	NewlyUploadedDataSize string `json:"newlyUploadDataSize"`

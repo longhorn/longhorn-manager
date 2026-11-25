@@ -214,6 +214,7 @@ func (m *VolumeManager) Create(name string, spec *longhorn.VolumeSpec, recurring
 			SnapshotMaxSize:                 spec.SnapshotMaxSize,
 			BackupCompressionMethod:         spec.BackupCompressionMethod,
 			BackupBlockSize:                 spec.BackupBlockSize,
+			BackupEncryptionSecret:          spec.BackupEncryptionSecret,
 			UnmapMarkSnapChainRemoved:       spec.UnmapMarkSnapChainRemoved,
 			ReplicaSoftAntiAffinity:         spec.ReplicaSoftAntiAffinity,
 			ReplicaZoneSoftAntiAffinity:     spec.ReplicaZoneSoftAntiAffinity,
@@ -1088,6 +1089,32 @@ func (m *VolumeManager) UpdateBackupCompressionMethod(name string, value string)
 		return nil, err
 	}
 	logrus.Infof("Updated volume %v backup compression method from %v to %v", v.Name, oldValue, v.Spec.BackupCompressionMethod)
+	return v, nil
+}
+
+func (m *VolumeManager) UpdateBackupEncryptionSecret(name string, value string) (v *longhorn.Volume, err error) {
+	defer func() {
+		err = errors.Wrapf(err, "unable to update backup encryption secret for volume %v", name)
+	}()
+
+	v, err = m.ds.GetVolume(name)
+	if err != nil {
+		return nil, err
+	}
+
+	if v.Spec.BackupEncryptionSecret == value {
+		logrus.Debugf("Volume %v already has backup encryption secret set to %q", v.Name, value)
+		return v, nil
+	}
+
+	oldValue := v.Spec.BackupEncryptionSecret
+	v.Spec.BackupEncryptionSecret = value
+
+	v, err = m.ds.UpdateVolume(v)
+	if err != nil {
+		return nil, err
+	}
+	logrus.Infof("Updated volume %v backup encryption secret from %q to %q", v.Name, oldValue, v.Spec.BackupEncryptionSecret)
 	return v, nil
 }
 

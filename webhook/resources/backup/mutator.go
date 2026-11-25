@@ -130,6 +130,33 @@ func (b *backupMutator) Create(request *admission.Request, newObj runtime.Object
 
 	metaLabels[types.LonghornLabelBackupTarget] = backupTargetName
 
+	// Resolve the backup encryption Secret once, at creation, so a later configuration change
+	// cannot affect this backup. Only backups created in this cluster carry a snapshot name.
+	if backup.Spec.SnapshotName != "" {
+		volume, err := b.ds.GetVolumeRO(volumeName)
+		if err != nil {
+			err := errors.Wrapf(err, "failed to get the volume %v of backup %v", volumeName, backup.Name)
+			return nil, werror.NewInvalidError(err.Error(), "")
+		}
+		secretName, err := b.ds.GetEffectiveBackupEncryptionSecret(volume, backupTargetName)
+		if err != nil {
+			return nil, werror.NewInvalidError(err.Error(), "")
+		}
+		if backup.Spec.BackupEncryptionSecret != "" && backup.Spec.BackupEncryptionSecret != secretName {
+			message := fmt.Sprintf("backup encryption secret %q does not match the effective secret %q of volume %v",
+				backup.Spec.BackupEncryptionSecret, secretName, volumeName)
+			return nil, werror.NewInvalidError(message, "spec.backupEncryptionSecret")
+		}
+		if secretName != "" {
+			value, err := json.Marshal(secretName)
+			if err != nil {
+				return nil, werror.NewInvalidError(err.Error(), "")
+			}
+			// "add" because the field is omitted from the object when empty.
+			patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/backupEncryptionSecret", "value": %s}`, value))
+		}
+	}
+
 	patchOp, err := common.GetLonghornLabelsPatchOp(backup, metaLabels, nil)
 	if err != nil {
 		err := errors.Wrapf(err, "failed to get label patch for backup %v", backup.Name)

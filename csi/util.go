@@ -268,6 +268,10 @@ func getVolumeOptions(volumeID string, volOptions map[string]string) (*longhornc
 		vol.BackupBlockSize = strconv.FormatInt(blockSize, 10)
 	}
 
+	if backupEncryptionSecret, ok := volOptions["backupEncryptionSecret"]; ok {
+		vol.BackupEncryptionSecret = backupEncryptionSecret
+	}
+
 	if dataSource, ok := volOptions["dataSource"]; ok {
 		vol.DataSource = dataSource
 		vol.CloneMode = volOptions["cloneMode"]
