@@ -6412,15 +6412,6 @@ func (s *DataStore) DeleteSnapshotWithUIDPrecondition(snapshotName string, uid k
 	})
 }
 
-// DeleteSnapshotWithResourceVersionPrecondition deletes the snapshot only while
-// it still has the given resource version: the API server rejects the deletion
-// with a Conflict once the snapshot has been updated.
-func (s *DataStore) DeleteSnapshotWithResourceVersionPrecondition(snapshotName, resourceVersion string) error {
-	return s.lhClient.LonghornV1beta2().Snapshots(s.namespace).Delete(context.TODO(), snapshotName, metav1.DeleteOptions{
-		Preconditions: &metav1.Preconditions{ResourceVersion: &resourceVersion},
-	})
-}
-
 // CreateSnapshotGroup creates a Longhorn SnapshotGroup resource and verifies
 // creation
 func (s *DataStore) CreateSnapshotGroup(snapshotGroup *longhorn.SnapshotGroup) (*longhorn.SnapshotGroup, error) {

@@ -339,9 +339,12 @@ const (
 	SnapshotGroupAnnotationCSIParameters = "longhorn.io/snapshot-group-csi-parameters"
 
 	// SystemBackupAnnotationCreator records the SystemBackup that created a
-	// Snapshot or Backup CR. Status cannot be set on creation, so this is the
-	// owner until the creator is written to Status.Owners.
+	// Snapshot. Deletion uses it to find a probe snapshot that has no Backup.
 	SystemBackupAnnotationCreator = "longhorn.io/system-backup-creator"
+
+	// SystemBackupAnnotationOwners is the comma-separated list of SystemBackups
+	// that reference a Backup. It is the only owner record.
+	SystemBackupAnnotationOwners = "longhorn.io/system-backup-owners"
 
 	// SnapshotGroupMaxMemberCount caps the members of one SnapshotGroup, which
 	// also keeps the auto-attach of detached member volumes bounded.
@@ -911,8 +914,9 @@ func GetSystemBackupLabelKey() string {
 }
 
 // GetSystemBackupLabels returns the label of Snapshot and Backup CRs created by
-// a SystemBackup. The owning SystemBackups are tracked in Status.Owners instead
-// of the label value, which is limited to 63 characters.
+// a SystemBackup. The owning SystemBackups are tracked in the Backup annotation
+// longhorn.io/system-backup-owners instead of the label value, which is limited
+// to 63 characters.
 func GetSystemBackupLabels() map[string]string {
 	return map[string]string{
 		GetSystemBackupLabelKey(): "true",

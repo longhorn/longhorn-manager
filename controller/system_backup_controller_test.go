@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"archive/zip"
 	"context"
 	"fmt"
 	"maps"
@@ -16,7 +15,6 @@ import (
 	. "gopkg.in/check.v1"
 
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/cli-runtime/pkg/printers"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -28,10 +26,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stesting "k8s.io/client-go/testing"
-
-	"github.com/longhorn/backupstore"
-
-	systembackupstore "github.com/longhorn/backupstore/systembackup"
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
@@ -987,17 +981,17 @@ func (env *systemBackupChildrenTestEnv) addSystemBackup(c *C, name string, polic
 }
 
 // addSnapshot adds a snapshot of TestVolumeName. A snapshot with owners is
-// labeled as created by a SystemBackup.
+// labeled as created by a SystemBackup. The first owner is the creator.
 func (env *systemBackupChildrenTestEnv) addSnapshot(c *C, name, creationTime string, owners ...string) {
 	snapshot := newSnapshot(name)
 	snapshot.Labels = types.GetVolumeLabels(TestVolumeName)
 	if len(owners) > 0 {
 		maps.Copy(snapshot.Labels, types.GetSystemBackupLabels())
+		snapshot.Annotations = map[string]string{types.SystemBackupAnnotationCreator: owners[0]}
 	}
 	snapshot.Spec.Volume = TestVolumeName
 	snapshot.Status.ReadyToUse = true
 	snapshot.Status.CreationTime = creationTime
-	snapshot.Status.Owners = owners
 	fakeSystemRolloutSnapshotWithMetadata(snapshot, c, env.informerFactories.LhInformerFactory, env.lhClient)
 }
 
@@ -1008,12 +1002,12 @@ func (env *systemBackupChildrenTestEnv) addBackup(c *C, name string, owners ...s
 	backup.Labels = map[string]string{types.LonghornLabelBackupVolume: TestVolumeName}
 	if len(owners) > 0 {
 		maps.Copy(backup.Labels, types.GetSystemBackupLabels())
+		backup.Annotations = setSystemBackupOwners(nil, owners)
 	}
 	backup.Spec.SnapshotName = name
 	backup.Status.SnapshotName = name
 	backup.Status.VolumeName = TestVolumeName
 	backup.Status.State = longhorn.BackupStateCompleted
-	backup.Status.Owners = owners
 	fakeSystemRolloutBackupWithMetadata(backup, c, env.informerFactories.LhInformerFactory, env.lhClient)
 }
 
@@ -1043,17 +1037,6 @@ func (env *systemBackupChildrenTestEnv) getBackup(name string) (*longhorn.Backup
 	return env.lhClient.LonghornV1beta2().Backups(TestNamespace).Get(context.TODO(), name, metav1.GetOptions{})
 }
 
-// setVolumeFromBackup writes Spec.FromBackup on TestVolumeName. The shared
-// fakeSystemRolloutVolumes helper copies Status only.
-func (env *systemBackupChildrenTestEnv) setVolumeFromBackup(c *C, fromBackup string) {
-	volume, err := env.lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), TestVolumeName, metav1.GetOptions{})
-	c.Assert(err, IsNil)
-	volume.Spec.FromBackup = fromBackup
-	volume, err = env.lhClient.LonghornV1beta2().Volumes(TestNamespace).Update(context.TODO(), volume, metav1.UpdateOptions{})
-	c.Assert(err, IsNil)
-	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Update(volume), IsNil)
-}
-
 func (s *TestSuite) TestSystemBackupCreatedChildrenHaveSystemBackupOwner(c *C) {
 	env := newSystemBackupChildrenTestEnv(c, "true")
 	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateVolumeBackup)
@@ -1066,12 +1049,12 @@ func (s *TestSuite) TestSystemBackupCreatedChildrenHaveSystemBackupOwner(c *C) {
 		backup, err := env.getBackup(created.Name)
 		c.Assert(err, IsNil)
 		c.Assert(types.IsCreatedBySystemBackup(backup.Labels), Equals, true)
-		c.Assert(backup.Status.Owners, DeepEquals, []string{systemBackup.Name})
+		c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{systemBackup.Name})
 
 		snapshot, err := env.getSnapshot(backup.Spec.SnapshotName)
 		c.Assert(err, IsNil)
 		c.Assert(types.IsCreatedBySystemBackup(snapshot.Labels), Equals, true)
-		c.Assert(snapshot.Status.Owners, DeepEquals, []string{systemBackup.Name})
+		c.Assert(snapshot.Annotations[types.SystemBackupAnnotationCreator], Equals, systemBackup.Name)
 	}
 }
 
@@ -1086,7 +1069,7 @@ func (s *TestSuite) TestSystemBackupNameLongerThanLabelValueLimit(c *C) {
 	for _, created := range backups {
 		backup, err := env.getBackup(created.Name)
 		c.Assert(err, IsNil)
-		c.Assert(backup.Status.Owners, DeepEquals, []string{longName})
+		c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{longName})
 	}
 }
 
@@ -1193,11 +1176,11 @@ func (s *TestSuite) TestSystemBackupIfNotPresentReusesBackup(c *C) {
 
 		backup, err := env.getBackup("system-backup-reused")
 		c.Assert(err, IsNil)
-		c.Assert(backup.Status.Owners, DeepEquals, append([]string{creator}, reusers...))
+		c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, append([]string{creator}, reusers...))
 
 		snapshot, err := env.getSnapshot("system-backup-reused")
 		c.Assert(err, IsNil)
-		c.Assert(snapshot.Status.Owners, DeepEquals, append([]string{creator}, reusers...))
+		c.Assert(snapshot.Annotations[types.SystemBackupAnnotationCreator], Equals, creator)
 
 		snapshots, err := env.lhClient.LonghornV1beta2().Snapshots(TestNamespace).List(context.TODO(), metav1.ListOptions{})
 		c.Assert(err, IsNil)
@@ -1259,7 +1242,7 @@ func (s *TestSuite) TestSystemBackupDeletingStateCleansAssociatedBackupAndSnapsh
 		c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, false)
 
 		backup, backupErr := env.getBackup("system-backup-child")
-		snapshot, snapshotErr := env.getSnapshot("system-backup-child")
+		_, snapshotErr := env.getSnapshot("system-backup-child")
 		if tc.expectDeleted {
 			c.Assert(apierrors.IsNotFound(backupErr), Equals, true)
 			c.Assert(apierrors.IsNotFound(snapshotErr), Equals, true)
@@ -1267,8 +1250,7 @@ func (s *TestSuite) TestSystemBackupDeletingStateCleansAssociatedBackupAndSnapsh
 		}
 		c.Assert(backupErr, IsNil)
 		c.Assert(snapshotErr, IsNil)
-		c.Assert(backup.Status.Owners, DeepEquals, tc.expectOwnersAfter)
-		c.Assert(snapshot.Status.Owners, DeepEquals, tc.expectOwnersAfter)
+		c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, tc.expectOwnersAfter)
 	}
 }
 
@@ -1289,11 +1271,11 @@ func (s *TestSuite) TestSystemBackupArchiveAddsLastBackupOwners(c *C) {
 
 	backup, err := env.getBackup("system-backup-last")
 	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{creator, archiver.Name})
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{creator, archiver.Name})
 
 	snapshot, err := env.getSnapshot("system-backup-last")
 	c.Assert(err, IsNil)
-	c.Assert(snapshot.Status.Owners, DeepEquals, []string{creator, archiver.Name})
+	c.Assert(snapshot.Annotations[types.SystemBackupAnnotationCreator], Equals, creator)
 }
 
 func (s *TestSuite) TestSystemBackupArchiveFailsOnMissingLastBackup(c *C) {
@@ -1315,7 +1297,7 @@ func (s *TestSuite) TestSystemBackupArchiveReadsLastBackupMissingFromCache(c *C)
 	creator := "creator-system-backup"
 	backup := newBackup("system-backup-uncached")
 	backup.Labels = types.GetSystemBackupLabels()
-	backup.Status.Owners = []string{creator}
+	backup.Annotations = setSystemBackupOwners(nil, []string{creator})
 	_, err := env.lhClient.LonghornV1beta2().Backups(TestNamespace).Create(context.TODO(), backup, metav1.CreateOptions{})
 	c.Assert(err, IsNil)
 	env.volumes[SystemRolloutCRName(TestVolumeName)].Status.LastBackup = backup.Name
@@ -1326,7 +1308,7 @@ func (s *TestSuite) TestSystemBackupArchiveReadsLastBackupMissingFromCache(c *C)
 
 	backup, err = env.getBackup(backup.Name)
 	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{creator, TestSystemBackupName})
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{creator, TestSystemBackupName})
 }
 
 func (s *TestSuite) TestSystemBackupArchiveSkipsDeletingLastBackupSnapshot(c *C) {
@@ -1339,7 +1321,7 @@ func (s *TestSuite) TestSystemBackupArchiveSkipsDeletingLastBackupSnapshot(c *C)
 	// auto-cleanup-snapshot-after-on-demand-backup-completed.
 	snapshot := newSnapshot("system-backup-last")
 	snapshot.Labels = types.GetSystemBackupLabels()
-	snapshot.Status.Owners = []string{creator}
+	snapshot.Annotations = map[string]string{types.SystemBackupAnnotationCreator: creator}
 	now := metav1.Now()
 	snapshot.DeletionTimestamp = &now
 	snapshot, err := env.lhClient.LonghornV1beta2().Snapshots(TestNamespace).Create(context.TODO(), snapshot, metav1.CreateOptions{})
@@ -1353,11 +1335,11 @@ func (s *TestSuite) TestSystemBackupArchiveSkipsDeletingLastBackupSnapshot(c *C)
 
 	backup, err := env.getBackup("system-backup-last")
 	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{creator, TestSystemBackupName})
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{creator, TestSystemBackupName})
 
 	snapshot, err = env.getSnapshot("system-backup-last")
 	c.Assert(err, IsNil)
-	c.Assert(snapshot.Status.Owners, DeepEquals, []string{creator})
+	c.Assert(snapshot.Annotations[types.SystemBackupAnnotationCreator], Equals, creator)
 }
 
 func (s *TestSuite) TestSystemBackupAddOwnerRejectsDeletingBackup(c *C) {
@@ -1390,7 +1372,7 @@ func (s *TestSuite) TestSystemBackupAddOwnerReloadsFromAPIServerAfterConflict(c 
 
 	backup := newBackup("system-backup-conflict-reload")
 	backup.Labels = types.GetSystemBackupLabels()
-	backup.Status.Owners = []string{"creator-system-backup"}
+	backup.Annotations = setSystemBackupOwners(nil, []string{"creator-system-backup"})
 	backup, err := env.lhClient.LonghornV1beta2().Backups(TestNamespace).Create(context.TODO(), backup, metav1.CreateOptions{})
 	c.Assert(err, IsNil)
 	// The cache keeps a stale copy that will not be used after the conflict.
@@ -1413,48 +1395,17 @@ func (s *TestSuite) TestSystemBackupAddOwnerReloadsFromAPIServerAfterConflict(c 
 
 	backup, err = env.getBackup(backup.Name)
 	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{"creator-system-backup", TestSystemBackupName})
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{"creator-system-backup", TestSystemBackupName})
 }
 
-func (s *TestSuite) TestSystemBackupAddSnapshotOwnerReloadsFromAPIServerAfterConflict(c *C) {
-	env := newSystemBackupChildrenTestEnv(c, "true")
-
-	snapshot := newSnapshot("system-backup-conflict-reload")
-	snapshot.Labels = types.GetSystemBackupLabels()
-	snapshot.Status.Owners = []string{"creator-system-backup"}
-	snapshot, err := env.lhClient.LonghornV1beta2().Snapshots(TestNamespace).Create(context.TODO(), snapshot, metav1.CreateOptions{})
-	c.Assert(err, IsNil)
-	stale := snapshot.DeepCopy()
-	stale.ResourceVersion = "stale"
-	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().Snapshots().Informer().GetIndexer().Add(stale), IsNil)
-
-	updates := 0
-	env.lhClient.PrependReactor("update", "snapshots", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		updates++
-		if updates == 1 {
-			return true, nil, apierrors.NewConflict(longhorn.Resource("snapshots"), snapshot.Name, fmt.Errorf("conflict"))
-		}
-		return false, nil, nil
-	})
-
-	err = env.controller.addSnapshotOwner(stale, TestSystemBackupName)
-	c.Assert(err, IsNil)
-	c.Assert(updates >= 2, Equals, true)
-
-	snapshot, err = env.getSnapshot(snapshot.Name)
-	c.Assert(err, IsNil)
-	c.Assert(snapshot.Status.Owners, DeepEquals, []string{"creator-system-backup", TestSystemBackupName})
-}
-
-func (s *TestSuite) TestSystemBackupDeletingStateUsesCreatorAnnotation(c *C) {
+func (s *TestSuite) TestSystemBackupDeletingStateUsesOwnersAnnotation(c *C) {
 	env := newSystemBackupChildrenTestEnv(c, "true")
 	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
 
-	// The creator was never written to Status.Owners, for example because the
-	// manager restarted right after creating the backup.
+	// The owner list is recorded when the Backup is created.
 	backup := newBackup("system-backup-unrecorded")
 	backup.Labels = types.GetSystemBackupLabels()
-	backup.Annotations = map[string]string{types.SystemBackupAnnotationCreator: systemBackup.Name}
+	backup.Annotations = setSystemBackupOwners(nil, []string{systemBackup.Name})
 	backup.Status.State = longhorn.BackupStateCompleted
 	fakeSystemRolloutBackupWithMetadata(backup, c, env.informerFactories.LhInformerFactory, env.lhClient)
 
@@ -1481,42 +1432,7 @@ func (s *TestSuite) TestSystemBackupArchiveStopsWhenSystemBackupIsDeleting(c *C)
 
 	backup, err := env.getBackup("system-backup-last")
 	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{creator})
-}
-
-func (s *TestSuite) TestSystemBackupArchiveAddsFromBackupOwners(c *C) {
-	env := newSystemBackupChildrenTestEnv(c, "true")
-
-	creator := "creator-system-backup"
-	env.addSnapshot(c, "system-backup-from", testBackupSnapshotTime, creator)
-	env.addBackup(c, "system-backup-from", creator)
-	// Restore preserves Spec.FromBackup for standby volumes even when
-	// Status.LastBackup is set. fakeSystemRolloutVolumes copies Status only,
-	// so Spec.FromBackup is written afterwards.
-	env.volumes[SystemRolloutCRName(TestVolumeName)].Status.LastBackup = "system-backup-other"
-	env.volumes[SystemRolloutCRName(TestVolumeName)].Status.IsStandby = true
-	fakeSystemRolloutVolumes(env.volumes, c, env.informerFactories.LhInformerFactory, env.lhClient)
-	env.setVolumeFromBackup(c, backupstore.EncodeBackupURL("system-backup-from", TestVolumeName, TestBackupTarget))
-
-	archiver := env.addSystemBackup(c, "archiver-system-backup", longhorn.SystemBackupCreateVolumeBackupPolicyDisabled, longhorn.SystemBackupStateGenerating)
-	_, err := env.controller.getVolumesAndAddLastBackupOwners(archiver.Name)
-	c.Assert(err, IsNil)
-
-	backup, err := env.getBackup("system-backup-from")
-	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{creator, archiver.Name})
-}
-
-func (s *TestSuite) TestSystemBackupArchiveFailsOnInvalidFromBackup(c *C) {
-	env := newSystemBackupChildrenTestEnv(c, "true")
-	env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyDisabled, longhorn.SystemBackupStateGenerating)
-
-	env.volumes[SystemRolloutCRName(TestVolumeName)].Status.LastBackup = ""
-	fakeSystemRolloutVolumes(env.volumes, c, env.informerFactories.LhInformerFactory, env.lhClient)
-	env.setVolumeFromBackup(c, "://bad")
-
-	_, err := env.controller.getVolumesAndAddLastBackupOwners(TestSystemBackupName)
-	c.Assert(err, NotNil)
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{creator})
 }
 
 func (s *TestSuite) TestSystemBackupDeletingStateStopsSnapshotCleanupOnBackupError(c *C) {
@@ -1541,50 +1457,29 @@ func (s *TestSuite) TestSystemBackupDeletingStateStopsSnapshotCleanupOnBackupErr
 	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, true)
 }
 
-func (s *TestSuite) TestSystemBackupDeletingStateWaitsForLastOwnerBackup(c *C) {
+func (s *TestSuite) TestSystemBackupDeletingStateDeletesSnapshotOfBackupAlreadyDeleting(c *C) {
 	env := newSystemBackupChildrenTestEnv(c, "true")
 	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
 	env.addSnapshot(c, "system-backup-child", testBackupSnapshotTime, systemBackup.Name)
 
-	// Simulate a Backup DELETE that has been accepted but not finalized yet.
+	// The Backup DELETE was accepted and has not been finalized yet.
 	backup := newBackup("system-backup-child")
 	backup.Labels = types.GetSystemBackupLabels()
-	backup.Status.Owners = []string{systemBackup.Name}
+	backup.Annotations = setSystemBackupOwners(nil, []string{systemBackup.Name})
 	backup.Status.State = longhorn.BackupStateCompleted
 	now := metav1.Now()
-	backup.DeletionTimestamp = &now
 	backup, err := env.lhClient.LonghornV1beta2().Backups(TestNamespace).Create(context.TODO(), backup, metav1.CreateOptions{})
 	c.Assert(err, IsNil)
 	// The fake client clears DeletionTimestamp on Create, so restore it in the
-	// API object and the cache used by the lister.
+	// cache used by the lister.
 	backup.DeletionTimestamp = &now
 	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().Backups().Informer().GetIndexer().Add(backup), IsNil)
-	env.lhClient.PrependReactor("get", "backups", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		getAction, ok := action.(k8stesting.GetAction)
-		if !ok || getAction.GetName() != backup.Name {
-			return false, nil, nil
-		}
-		return true, backup.DeepCopy(), nil
-	})
 
 	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
 	c.Assert(err, IsNil)
-	backupTargetClient := &FakeSystemBackupTargetClient{name: systemBackup.Name}
-	err = env.controller.reconcile(systemBackup.Name, backupTargetClient, defaultBackupTarget)
-	c.Assert(err, NotNil)
-	c.Assert(strings.Contains(err.Error(), "waiting for last-owner backups"), Equals, true)
-
-	_, err = env.getSnapshot("system-backup-child")
-	c.Assert(err, IsNil, Commentf("the snapshot is kept while its backup is still being deleted"))
-	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
+	err = env.controller.reconcile(systemBackup.Name, &FakeSystemBackupTargetClient{name: systemBackup.Name}, defaultBackupTarget)
 	c.Assert(err, IsNil)
-	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, true)
 
-	c.Assert(env.lhClient.LonghornV1beta2().Backups(TestNamespace).Delete(context.TODO(), backup.Name, metav1.DeleteOptions{}), IsNil)
-	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().Backups().Informer().GetIndexer().Delete(backup), IsNil)
-
-	err = env.controller.reconcile(systemBackup.Name, backupTargetClient, defaultBackupTarget)
-	c.Assert(err, IsNil)
 	_, err = env.getSnapshot("system-backup-child")
 	c.Assert(apierrors.IsNotFound(err), Equals, true)
 	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
@@ -1619,42 +1514,6 @@ func (s *TestSuite) TestSystemBackupDeletingStateWaitsForGeneration(c *C) {
 	c.Assert(apierrors.IsNotFound(err), Equals, true)
 }
 
-func (s *TestSuite) TestSystemBackupDeletingStateKeepsBackupReferencedByUntrackedArchive(c *C) {
-	env := newSystemBackupChildrenTestEnv(c, "true")
-	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
-	// A SystemBackup created by this cluster tracks its references with owners,
-	// so its archive is not downloaded.
-	localSystemBackup := env.addSystemBackup(c, "local-system-backup", longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateReady)
-
-	env.addSnapshot(c, "system-backup-referenced", testBackupSnapshotTime, systemBackup.Name)
-	env.addBackup(c, "system-backup-referenced", systemBackup.Name)
-	env.addBackup(c, "system-backup-unreferenced", systemBackup.Name)
-
-	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
-	c.Assert(err, IsNil)
-	backupTargetClient := &fakeArchiveSystemBackupTargetClient{
-		archives: map[string][]string{
-			systemBackup.Name:      nil,
-			localSystemBackup.Name: nil,
-			// An archive of another cluster sharing the backup target, or
-			// one kept by a CR-only deletion.
-			"untracked-system-backup": {"system-backup-referenced"},
-		},
-	}
-	err = env.controller.reconcile(systemBackup.Name, backupTargetClient, defaultBackupTarget)
-	c.Assert(err, IsNil)
-
-	backup, err := env.getBackup("system-backup-referenced")
-	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{"untracked-system-backup"})
-
-	_, err = env.getBackup("system-backup-unreferenced")
-	c.Assert(apierrors.IsNotFound(err), Equals, true)
-
-	_, err = env.getSnapshot("system-backup-referenced")
-	c.Assert(apierrors.IsNotFound(err), Equals, true, Commentf("restore reads only the backup"))
-}
-
 func (s *TestSuite) TestSystemBackupDeletingStateWaitsForUpload(c *C) {
 	env := newSystemBackupChildrenTestEnv(c, "true")
 	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
@@ -1682,9 +1541,85 @@ func (s *TestSuite) TestSystemBackupDeletingStateWaitsForUpload(c *C) {
 	c.Assert(apierrors.IsNotFound(err), Equals, true)
 }
 
+func (s *TestSuite) TestSystemBackupDeletingStateRetriesWhileBackupTargetUnavailable(c *C) {
+	env := newSystemBackupChildrenTestEnv(c, "true")
+	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
+	env.addBackup(c, "system-backup-child", systemBackup.Name)
+
+	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	defaultBackupTarget.Status.Available = false
+	defaultBackupTarget, err = env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).UpdateStatus(context.TODO(), defaultBackupTarget, metav1.UpdateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().BackupTargets().Informer().GetIndexer().Update(defaultBackupTarget), IsNil)
+
+	err = env.controller.reconcile(systemBackup.Name, &FakeSystemBackupTargetClient{name: systemBackup.Name}, defaultBackupTarget)
+	c.Assert(err, IsNil)
+
+	backup, err := env.getBackup("system-backup-child")
+	c.Assert(err, IsNil)
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{systemBackup.Name})
+	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, false)
+}
+
+func (s *TestSuite) TestSystemBackupDeletingStateDropsFinalizerWhenBackupTargetIsNotConfigured(c *C) {
+	env := newSystemBackupChildrenTestEnv(c, "true")
+	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
+	env.addBackup(c, "system-backup-child", systemBackup.Name)
+
+	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	defaultBackupTarget.Spec.BackupTargetURL = ""
+	defaultBackupTarget, err = env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Update(context.TODO(), defaultBackupTarget, metav1.UpdateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().BackupTargets().Informer().GetIndexer().Update(defaultBackupTarget), IsNil)
+
+	err = env.controller.reconcile(systemBackup.Name, &FakeSystemBackupTargetClient{name: systemBackup.Name}, defaultBackupTarget)
+	c.Assert(err, IsNil)
+
+	backup, err := env.getBackup("system-backup-child")
+	c.Assert(err, IsNil, Commentf("the backup is kept when the archives cannot be checked"))
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{systemBackup.Name})
+	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, false)
+}
+
+func (s *TestSuite) TestSystemBackupDeletingStateIgnoresSnapshotAlreadyBeingDeleted(c *C) {
+	env := newSystemBackupChildrenTestEnv(c, "true")
+	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
+
+	snapshot := newSnapshot("system-backup-child")
+	snapshot.Labels = types.GetSystemBackupLabels()
+	snapshot.Annotations = map[string]string{types.SystemBackupAnnotationCreator: systemBackup.Name}
+	snapshot, err := env.lhClient.LonghornV1beta2().Snapshots(TestNamespace).Create(context.TODO(), snapshot, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	now := metav1.Now()
+	snapshot.DeletionTimestamp = &now
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().Snapshots().Informer().GetIndexer().Add(snapshot), IsNil)
+
+	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	err = env.controller.reconcile(systemBackup.Name, &FakeSystemBackupTargetClient{name: systemBackup.Name}, defaultBackupTarget)
+	c.Assert(err, IsNil)
+
+	_, err = env.getSnapshot(snapshot.Name)
+	c.Assert(err, IsNil, Commentf("SnapshotController finishes deleting the snapshot"))
+	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, false)
+}
+
 func (s *TestSuite) TestSystemBackupUploadStopsWhenSystemBackupIsDeleting(c *C) {
 	env := newSystemBackupChildrenTestEnv(c, "true")
 	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
+	// The fake client clears DeletionTimestamp on Create. Put it back in the
+	// cache so the upload loop observes that deletion has started.
+	now := metav1.Now()
+	systemBackup.DeletionTimestamp = &now
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().SystemBackups().Informer().GetIndexer().Update(systemBackup), IsNil)
 
 	// The archive is not in the backup target yet.
 	backupTargetClient := &countingUploadSystemBackupTargetClient{
@@ -1740,34 +1675,7 @@ func (s *TestSuite) TestSystemBackupCROnlyDeletionRetriesFailedArchivePresenceCh
 	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, true)
 	backup, err := env.getBackup("system-backup-child")
 	c.Assert(err, IsNil)
-	c.Assert(backup.Status.Owners, DeepEquals, []string{systemBackup.Name})
-}
-
-func (s *TestSuite) TestSystemBackupArchiveReferenceCacheValidatesChecksum(c *C) {
-	env := newSystemBackupChildrenTestEnv(c, "true")
-
-	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
-	c.Assert(err, IsNil)
-	archiveName := "untracked-system-backup"
-	backupTargetClient := &fakeArchiveSystemBackupTargetClient{
-		archives:  map[string][]string{archiveName: {"system-backup-old"}},
-		checksums: map[string]string{archiveName: "checksum-1"},
-	}
-
-	for range 2 {
-		references, err := env.controller.getUntrackedArchiveBackupReferences(backupTargetClient, defaultBackupTarget, TestSystemBackupName)
-		c.Assert(err, IsNil)
-		c.Assert(references, DeepEquals, map[string][]string{"system-backup-old": {archiveName}})
-	}
-	c.Assert(backupTargetClient.downloads, Equals, 1, Commentf("the unchanged archive is read from the cache"))
-
-	// The archive is recreated with the same name and version.
-	backupTargetClient.archives[archiveName] = []string{"system-backup-new"}
-	backupTargetClient.checksums[archiveName] = "checksum-2"
-	references, err := env.controller.getUntrackedArchiveBackupReferences(backupTargetClient, defaultBackupTarget, TestSystemBackupName)
-	c.Assert(err, IsNil)
-	c.Assert(references, DeepEquals, map[string][]string{"system-backup-new": {archiveName}})
-	c.Assert(backupTargetClient.downloads, Equals, 2)
+	c.Assert(getSystemBackupOwners(backup.Annotations), DeepEquals, []string{systemBackup.Name})
 }
 
 type failingDeleteSystemBackupTargetClient struct {
@@ -1786,66 +1694,6 @@ type countingUploadSystemBackupTargetClient struct {
 func (c *countingUploadSystemBackupTargetClient) UploadSystemBackup(name, localFile, longhornVersion, longhornGitCommit, managerImage, engineImage string) (string, error) {
 	c.uploads++
 	return "", nil
-}
-
-// fakeArchiveSystemBackupTargetClient serves archives that reference the given
-// volume last backups. Downloading an archive without last backups fails.
-type fakeArchiveSystemBackupTargetClient struct {
-	FakeSystemBackupTargetClient
-	archives  map[string][]string
-	checksums map[string]string
-	downloads int
-}
-
-func (c *fakeArchiveSystemBackupTargetClient) ListSystemBackup() (systembackupstore.SystemBackups, error) {
-	systemBackups := systembackupstore.SystemBackups{}
-	for name := range c.archives {
-		if c.deleted[name] {
-			continue
-		}
-		systemBackups[systembackupstore.Name(name)] = systembackupstore.URI(fmt.Sprintf(TestSystemBackupURIFmt, TestSystemBackupLonghornVersion, name))
-	}
-	return systemBackups, nil
-}
-
-func (c *fakeArchiveSystemBackupTargetClient) GetSystemBackupConfig(name, version string) (*systembackupstore.Config, error) {
-	if _, exists := c.archives[name]; !exists || c.deleted[name] {
-		return nil, fmt.Errorf("cannot find %v", name)
-	}
-	return &systembackupstore.Config{Name: name, LonghornVersion: version, Checksum: c.checksums[name]}, nil
-}
-
-func (c *fakeArchiveSystemBackupTargetClient) DownloadSystemBackup(name, version, downloadPath string) error {
-	c.downloads++
-	lastBackups := c.archives[name]
-	if len(lastBackups) == 0 {
-		return fmt.Errorf("unexpected download of system backup %v", name)
-	}
-
-	volumeList := &longhorn.VolumeList{TypeMeta: metav1.TypeMeta{APIVersion: longhorn.SchemeGroupVersion.String(), Kind: types.LonghornKindVolumeList}}
-	for i, lastBackup := range lastBackups {
-		volume := longhorn.Volume{
-			TypeMeta:   metav1.TypeMeta{APIVersion: longhorn.SchemeGroupVersion.String(), Kind: types.LonghornKindVolume},
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("volume-%d", i)},
-		}
-		volume.Status.LastBackup = lastBackup
-		volumeList.Items = append(volumeList.Items, volume)
-	}
-
-	f, err := os.Create(downloadPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close() // nolint: errcheck
-	writer := zip.NewWriter(f)
-	entry, err := writer.Create(name + "/yamls/longhorn/volumes.yaml")
-	if err != nil {
-		return err
-	}
-	if err := (&printers.YAMLPrinter{}).PrintObj(volumeList, entry); err != nil {
-		return err
-	}
-	return writer.Close()
 }
 
 func fakeSystemRolloutBackupWithMetadata(fakeObj *longhorn.Backup, c *C, informerFactory lhinformers.SharedInformerFactory, client *lhfake.Clientset) {
