@@ -61,7 +61,7 @@ type Volume struct {
 	ReplicaZoneSoftAntiAffinity     longhorn.ReplicaZoneSoftAntiAffinity   `json:"replicaZoneSoftAntiAffinity"`
 	ReplicaDiskSoftAntiAffinity     longhorn.ReplicaDiskSoftAntiAffinity   `json:"replicaDiskSoftAntiAffinity"`
 	DataEngine                      longhorn.DataEngineType                `json:"dataEngine"`
-	ProvisioningMode                longhorn.VolumeProvisioningMode        `json:"provisioningMode"`
+	ProvisioningMode                longhorn.ProvisioningMode              `json:"provisioningMode"`
 	SnapshotMaxCount                int                                    `json:"snapshotMaxCount"`
 	SnapshotMaxSize                 string                                 `json:"snapshotMaxSize"`
 	ReplicaRebuildingBandwidthLimit int64                                  `json:"replicaRebuildingBandwidthLimit"`

@@ -4163,12 +4163,12 @@ func (s *TestSuite) TestCheckReplicaDiskPressuredSchedulableCandidatesSkipUnheal
 
 func (s *TestSuite) TestReconcileLocalVolumeActualSize(c *C) {
 	tests := []struct {
-		mode     longhorn.VolumeProvisioningMode
+		mode     longhorn.ProvisioningMode
 		expected int64
 	}{
 		{mode: "", expected: TestVolumeSize},
-		{mode: longhorn.VolumeProvisioningModeThick, expected: TestVolumeSize},
-		{mode: longhorn.VolumeProvisioningModeThin, expected: 0},
+		{mode: longhorn.ProvisioningModeThick, expected: TestVolumeSize},
+		{mode: longhorn.ProvisioningModeThin, expected: 0},
 	}
 
 	vc := &VolumeController{
@@ -4263,7 +4263,6 @@ func (s *TestSuite) TestLocalVolumeNeverReplacesOrEvictsReplica(c *C) {
 	c.Assert(err, IsNil)
 	c.Assert(knIndexer.Add(kn), IsNil)
 	for _, setting := range []*longhorn.Setting{
-		newSetting(string(types.SettingNameDataEngineProvisioningMode), `{"local":"thick"}`),
 		newSetting(string(types.SettingNameDefaultEngineImage), TestEngineImage),
 		newSetting(string(types.SettingNameDefaultInstanceManagerImage), TestInstanceManagerImage),
 	} {

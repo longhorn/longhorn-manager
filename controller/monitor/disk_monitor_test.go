@@ -117,7 +117,7 @@ func TestCollectDiskDataRetriesFailedBlockDisk(t *testing.T) {
 				Message:  failureMessage,
 			}, nil
 		},
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			generateCalls++
 			generatedUUID, generatedDriver = diskUUID, diskDriver
 			// The disk service only reports the state when a creation is started.
@@ -160,7 +160,7 @@ func TestCollectDiskDataKeepsReportingFailureAcrossCollections(t *testing.T) {
 				Message:  failureMessage,
 			}, nil
 		},
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			generateCalls++
 			return &util.DiskConfig{State: string(spdkdisk.DiskStateCreating)}, nil
 		},
@@ -194,7 +194,7 @@ func TestCollectDiskDataDoesNotRetryReadyBlockDisk(t *testing.T) {
 				State:      string(spdkdisk.DiskStateReady),
 			}, nil
 		},
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			generateCalls++
 			return &util.DiskConfig{State: string(spdkdisk.DiskStateCreating)}, nil
 		},
@@ -223,7 +223,7 @@ func TestCollectDiskDataToleratesNilDiskStatus(t *testing.T) {
 				State:      string(spdkdisk.DiskStateReady),
 			}, nil
 		},
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			return &util.DiskConfig{State: string(spdkdisk.DiskStateCreating)}, nil
 		},
 	)
@@ -262,7 +262,7 @@ func TestCollectDiskDataReportsHealthDataCollectionFailure(t *testing.T) {
 	assert := require.New(t)
 
 	m := newTestDiskMonitor(t, getReadyBlockDiskConfig,
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			return &util.DiskConfig{State: string(spdkdisk.DiskStateCreating)}, nil
 		},
 	)
@@ -326,7 +326,7 @@ func (c *failingDiskHealthClient) DiskHealthGet(diskType, diskName, diskPath, di
 func TestCollectDiskDataSuppressesRepeatedNVMeHealthWarnings(t *testing.T) {
 	assert := require.New(t)
 	m := newTestDiskMonitor(t, getReadyBlockDiskConfig,
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			return &util.DiskConfig{State: string(spdkdisk.DiskStateCreating)}, nil
 		},
 	)
@@ -368,7 +368,7 @@ func TestCollectDiskDataSkippedHealthDataCollection(t *testing.T) {
 	assert := require.New(t)
 
 	m := newTestDiskMonitor(t, getReadyBlockDiskConfig,
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			return &util.DiskConfig{State: string(spdkdisk.DiskStateCreating)}, nil
 		},
 	)
@@ -393,7 +393,7 @@ func TestCollectDiskDataSkippedHealthDataCollectionIgnoresConditionTimestamps(t 
 		t.Run(fmt.Sprintf("failed=%v", failed), func(t *testing.T) {
 			assert := require.New(t)
 			m := newTestDiskMonitor(t, getReadyBlockDiskConfig,
-				func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+				func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 					return &util.DiskConfig{State: string(spdkdisk.DiskStateCreating)}, nil
 				},
 			)
@@ -471,7 +471,7 @@ func TestCollectDiskDataDoesNotGenerateConfigForInitializedFilesystemDisk(t *tes
 
 	generateCalls := 0
 	m := newTestDiskMonitor(t, getMissingDiskConfig,
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			generateCalls++
 			return &util.DiskConfig{DiskName: diskName, DiskUUID: "new-uuid", State: string(spdkdisk.DiskStateReady)}, nil
 		},
@@ -495,7 +495,7 @@ func TestCollectDiskDataGeneratesConfigForUninitializedFilesystemDisk(t *testing
 
 	generateCalls := 0
 	m := newTestDiskMonitor(t, getMissingDiskConfig,
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			generateCalls++
 			return &util.DiskConfig{DiskName: diskName, DiskUUID: "new-uuid", State: string(spdkdisk.DiskStateReady)}, nil
 		},
@@ -523,7 +523,7 @@ func TestCollectDiskDataRecreatesInitializedBlockDisk(t *testing.T) {
 		func(diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver, client *DiskServiceClient) (*util.DiskConfig, error) {
 			return nil, errors.New("cannot find disk info")
 		},
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			generateCalls++
 			generatedUUID = diskUUID
 			return &util.DiskConfig{DiskName: diskName, DiskUUID: diskUUID, State: string(spdkdisk.DiskStateReady)}, nil
@@ -548,7 +548,7 @@ func TestCollectDiskDataKeepsDiskOnFailedReplicaDataStoreLookup(t *testing.T) {
 		func(diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver, client *DiskServiceClient) (*util.DiskConfig, error) {
 			return &util.DiskConfig{DiskName: diskName, DiskUUID: testFilesystemDiskUUID, State: string(spdkdisk.DiskStateReady)}, nil
 		},
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			return nil, errors.New("unexpected disk config generation")
 		},
 	)

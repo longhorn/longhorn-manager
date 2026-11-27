@@ -549,6 +549,18 @@ func TestValidateLocalVolume(t *testing.T) {
 		{name: "encrypted", mutate: func(v *longhorn.Volume) { v.Spec.Encrypted = true }, wantErr: true},
 		{name: "backing image", mutate: func(v *longhorn.Volume) { v.Spec.BackingImage = "bi" }, wantErr: true},
 		{name: "from backup", mutate: func(v *longhorn.Volume) { v.Spec.FromBackup = "s3://backup" }, wantErr: true},
+		{name: "non-local volume may record thin", mutate: func(v *longhorn.Volume) {
+			v.Spec.DataEngine = longhorn.DataEngineTypeV1
+			v.Spec.NumberOfReplicas = 3
+			v.Spec.DataLocality = longhorn.DataLocalityDisabled
+			v.Spec.ProvisioningMode = longhorn.ProvisioningModeThin
+		}},
+		{name: "non-local volume cannot be thick", mutate: func(v *longhorn.Volume) {
+			v.Spec.DataEngine = longhorn.DataEngineTypeV2
+			v.Spec.NumberOfReplicas = 3
+			v.Spec.DataLocality = longhorn.DataLocalityDisabled
+			v.Spec.ProvisioningMode = longhorn.ProvisioningModeThick
+		}, wantErr: true},
 	}
 
 	for _, tc := range testCases {

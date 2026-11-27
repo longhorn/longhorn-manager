@@ -364,12 +364,12 @@ func getDiskServiceDiskConfig(client *DiskServiceClient, diskType longhorn.DiskT
 }
 
 // GenerateDiskConfig generates a disk config for the given directory
-func generateDiskConfig(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+func generateDiskConfig(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 	switch diskType {
 	case longhorn.DiskTypeFilesystem:
 		return generateFilesystemTypeDiskConfig(diskName, diskPath, ds)
 	case longhorn.DiskTypeBlock, longhorn.DiskTypeLVM:
-		return generateDiskServiceDiskConfig(client, diskType, diskName, diskUUID, diskPath, diskDriver, defaultBlockSize)
+		return generateDiskServiceDiskConfig(client, diskType, diskName, diskUUID, diskPath, diskDriver, provisioningMode, defaultBlockSize)
 	default:
 		return nil, fmt.Errorf("unknown disk type %v", diskType)
 	}
@@ -453,12 +453,12 @@ func syncDirectory(dirPath string) error {
 	return dir.Sync()
 }
 
-func generateDiskServiceDiskConfig(client *DiskServiceClient, diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, blockSize int64) (*util.DiskConfig, error) {
+func generateDiskServiceDiskConfig(client *DiskServiceClient, diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, blockSize int64) (*util.DiskConfig, error) {
 	if client == nil || client.c == nil {
 		return nil, errors.New("disk service client is nil")
 	}
 
-	info, err := client.c.DiskCreate(string(diskType), diskName, diskUUID, diskPath, diskDriver, blockSize)
+	info, err := client.c.DiskCreate(string(diskType), diskName, diskUUID, diskPath, diskDriver, blockSize, string(provisioningMode))
 	if err != nil {
 		return nil, err
 	}

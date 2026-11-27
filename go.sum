@@ -176,14 +176,10 @@ github.com/longhorn/go-spdk-helper v0.14.1-0.20261105073243-fc901c166c71 h1:cWi4
 github.com/longhorn/go-spdk-helper v0.14.1-0.20261105073243-fc901c166c71/go.mod h1:Q91JPmaAOi9p+y7Mj5j7qC+hSXxkcY4vMwWQ9N0PhYE=
 github.com/longhorn/longhorn-engine v1.14.0-dev-20261116 h1:d5xembg9HrCWcENbqEQLVfqmMWnzh0ak2uOh7PMn3a8=
 github.com/longhorn/longhorn-engine v1.14.0-dev-20261116/go.mod h1:1meBpczOoin47FbQXZghmujZuTRGzCKa/lE0dT42SKY=
-github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261116 h1:Rgx3Em9tfeo0D1XnBl6sXgZoymZVcrHS9BKSCo+IFA4=
-github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261116/go.mod h1:58YqfLO0ZEsnsvDXoAwS/dF5hFVA1W7q6NTb+bvjIy0=
 github.com/longhorn/longhorn-share-manager v1.13.0-rc2 h1:Itz5C+srwGJn3DiLJ/CEDoh4rhfnTQ+TEb9ovhRLiCs=
 github.com/longhorn/longhorn-share-manager v1.13.0-rc2/go.mod h1:puc8OIzvERoJiOCQ1+ZpwLHMhRg7+fw06GGUr27W8I0=
 github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261116 h1:0SI/69rLkMN8rT59lxt2DqyofSIqQFHRTh+XM/c9zVI=
 github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261116/go.mod h1:RfG8S9pLOxS4iK9uHQpveRVLL3a/Z7fK1IQqPl/KE5M=
-github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf h1:yY4WuDKME+/QCn2YL+k32A+z0jQl0GClYQUOdGH5NZk=
-github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf/go.mod h1:/B7OfEhPyhWGNjtfuJr7/zUT9GUArLzIo2u8SvM/pIg=
 github.com/lufia/plan9stats v0.0.0-20251013123823-9fd1530e3ec3 h1:PwQumkgq4/acIiZhtifTV5OUqqiP82UAl0h87xj/l9k=
 github.com/lufia/plan9stats v0.0.0-20251013123823-9fd1530e3ec3/go.mod h1:autxFIvghDt3jPTLoqZ9OZ7s9qTGNAWmYCjVFWPX/zg=
 github.com/lxzan/gws v1.8.9 h1:VU3SGUeWlQrEwfUSfokcZep8mdg/BrUF+y73YYshdBM=
