@@ -42,6 +42,8 @@ func TestCreatePreservesSpecFields(t *testing.T) {
 	spec := &longhorn.VolumeSpec{
 		Size:             1073741824,
 		NumberOfReplicas: 1,
+		AccessMode:       longhorn.AccessModeReadWriteMany,
+		EndpointNetwork:  "kube-system/rwx-net-a",
 		NodeSelector:     []string{"remote-storage"},
 		TopologyRequirement: []longhorn.VolumeTopologyTerm{
 			{Zone: "zone-a", Region: "region-1"},
@@ -59,6 +61,9 @@ func TestCreatePreservesSpecFields(t *testing.T) {
 	}
 	if len(v.Spec.NodeSelector) != 1 || v.Spec.NodeSelector[0] != "remote-storage" {
 		t.Errorf("NodeSelector not preserved through Create: %+v", v.Spec.NodeSelector)
+	}
+	if v.Spec.EndpointNetwork != "kube-system/rwx-net-a" {
+		t.Errorf("EndpointNetwork not preserved through Create: %q", v.Spec.EndpointNetwork)
 	}
 }
 

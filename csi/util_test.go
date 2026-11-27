@@ -90,6 +90,34 @@ func TestGetVolumeOptions(t *testing.T) {
 				Migratable:              true,
 			},
 		},
+		"endpoint network with RWX": {
+			volumeID: "test-vol-endpoint-network-rwx",
+			volumeOptions: map[string]string{
+				"share":           "true",
+				"endpointNetwork": "kube-system/rwx-net-a",
+			},
+			expectedVolume: &longhornclient.Volume{
+				StaleReplicaTimeout:     defaultStaleReplicaTimeout,
+				AccessMode:              string(longhorn.AccessModeReadWriteMany),
+				DataEngine:              string(longhorn.DataEngineTypeV1),
+				RevisionCounterDisabled: true,
+				EndpointNetwork:         "kube-system/rwx-net-a",
+			},
+		},
+		// The parameter is passed on as given. The volume webhook rejects it.
+		"endpoint network without RWX": {
+			volumeID: "test-vol-endpoint-network-no-rwx",
+			volumeOptions: map[string]string{
+				"endpointNetwork": "kube-system/rwx-net-a",
+			},
+			expectedVolume: &longhornclient.Volume{
+				StaleReplicaTimeout:     defaultStaleReplicaTimeout,
+				AccessMode:              string(longhorn.AccessModeReadWriteOnce),
+				DataEngine:              string(longhorn.DataEngineTypeV1),
+				RevisionCounterDisabled: true,
+				EndpointNetwork:         "kube-system/rwx-net-a",
+			},
+		},
 		"negative numberOfReplicas": {
 			volumeID: "test-vol-negative-replicas",
 			volumeOptions: map[string]string{

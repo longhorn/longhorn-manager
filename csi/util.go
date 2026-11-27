@@ -156,6 +156,8 @@ func getVolumeOptions(volumeID string, volOptions map[string]string) (*longhornc
 		vol.Migratable = isMigratable
 	}
 
+	vol.EndpointNetwork = volOptions["endpointNetwork"]
+
 	if encrypted, ok := volOptions["encrypted"]; ok {
 		isEncrypted, err := strconv.ParseBool(encrypted)
 		if err != nil {
