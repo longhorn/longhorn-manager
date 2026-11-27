@@ -217,6 +217,8 @@ const (
 	VolumeConditionReasonBackingImageVirtualSizeTooLarge     = "BackingImageVirtualSizeTooLarge"
 	VolumeConditionReasonOfflineRebuildingInProgress         = "OfflineRebuildingInProgress"
 	VolumeConditionReasonNetworkAttachmentFailed             = "NetworkAttachmentFailed"
+	VolumeConditionReasonShareManagerNotRunning              = "ShareManagerNotRunning"
+	VolumeConditionReasonEndpointNetworkSettingNotApplied    = "EndpointNetworkSettingNotApplied"
 )
 
 type SnapshotDataIntegrity string
