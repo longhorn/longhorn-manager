@@ -205,17 +205,19 @@ const (
 )
 
 const (
-	VolumeConditionReasonReplicaSchedulingFailure        = "ReplicaSchedulingFailure"
-	VolumeConditionReasonLocalReplicaSchedulingFailure   = "LocalReplicaSchedulingFailure"
-	VolumeConditionReasonShardSchedulingFailure          = "ShardSchedulingFailure"
-	VolumeConditionReasonRestoreInProgress               = "RestoreInProgress"
-	VolumeConditionReasonRestoreFailure                  = "RestoreFailure"
-	VolumeConditionReasonTooManySnapshots                = "TooManySnapshots"
-	VolumeConditionReasonWaitForBackingImageFailed       = "GetBackingImageFailed"
-	VolumeConditionReasonWaitForBackingImageWaiting      = "Waiting"
-	VolumeConditionReasonBackingImageVirtualSizeTooLarge = "BackingImageVirtualSizeTooLarge"
-	VolumeConditionReasonOfflineRebuildingInProgress     = "OfflineRebuildingInProgress"
-	VolumeConditionReasonNetworkAttachmentFailed         = "NetworkAttachmentFailed"
+	VolumeConditionReasonReplicaSchedulingFailure         = "ReplicaSchedulingFailure"
+	VolumeConditionReasonLocalReplicaSchedulingFailure    = "LocalReplicaSchedulingFailure"
+	VolumeConditionReasonShardSchedulingFailure           = "ShardSchedulingFailure"
+	VolumeConditionReasonRestoreInProgress                = "RestoreInProgress"
+	VolumeConditionReasonRestoreFailure                   = "RestoreFailure"
+	VolumeConditionReasonTooManySnapshots                 = "TooManySnapshots"
+	VolumeConditionReasonWaitForBackingImageFailed        = "GetBackingImageFailed"
+	VolumeConditionReasonWaitForBackingImageWaiting       = "Waiting"
+	VolumeConditionReasonBackingImageVirtualSizeTooLarge  = "BackingImageVirtualSizeTooLarge"
+	VolumeConditionReasonOfflineRebuildingInProgress      = "OfflineRebuildingInProgress"
+	VolumeConditionReasonNetworkAttachmentFailed          = "NetworkAttachmentFailed"
+	VolumeConditionReasonShareManagerNotRunning           = "ShareManagerNotRunning"
+	VolumeConditionReasonEndpointNetworkSettingNotApplied = "EndpointNetworkSettingNotApplied"
 )
 
 type SnapshotDataIntegrity string

@@ -7487,6 +7487,8 @@ func (c *VolumeController) ReconcileShareManagerState(volume *longhorn.Volume) e
 				return err
 			}
 		}
+		volume.Status.EndpointNetwork = ""
+		volume.Status.Conditions = types.RemoveCondition(volume.Status.Conditions, longhorn.VolumeConditionTypeEndpointNetworkReady)
 		return nil
 	}
 
@@ -7520,7 +7522,93 @@ func (c *VolumeController) ReconcileShareManagerState(volume *longhorn.Volume) e
 	// sync the share state and endpoint
 	volume.Status.ShareState = sm.Status.State
 	volume.Status.ShareEndpoint = sm.Status.Endpoint
+
+	return c.reconcileEndpointNetworkStatus(volume, sm)
+}
+
+// reconcileEndpointNetworkStatus reports the endpoint network of a regular RWX volume
+// and whether its share manager pod has an IP on that network.
+func (c *VolumeController) reconcileEndpointNetworkStatus(volume *longhorn.Volume, sm *longhorn.ShareManager) error {
+	podName := types.GetShareManagerPodNameFromShareManagerName(sm.Name)
+	pod, err := c.ds.GetPodRO(c.namespace, podName)
+	if err != nil {
+		return errors.Wrapf(err, "failed to get share manager pod %v", podName)
+	}
+
+	endpointNetwork := volume.Spec.EndpointNetwork
+	if endpointNetwork == types.CniNetworkNone {
+		setting, err := c.ds.GetSettingExactRO(types.SettingNameEndpointNetworkForRWXVolume)
+		if err != nil && !datastore.ErrorIsNotFound(err) {
+			return errors.Wrapf(err, "failed to get setting %v", types.SettingNameEndpointNetworkForRWXVolume)
+		}
+		// A missing setting means the default, which needs no applying.
+		if setting != nil {
+			endpointNetwork = setting.Value
+		}
+		if setting != nil && !setting.Status.Applied {
+			// The setting controller applies a change only once the RWX volumes on the
+			// setting are detached. Until then a pod stays on the network it was created
+			// with, so that is the network to report. If there is no pod, report the
+			// setting value, because the next pod will be created with it.
+			message := fmt.Sprintf("setting %v was changed to %v but is not applied yet", types.SettingNameEndpointNetworkForRWXVolume, describeEndpointNetwork(setting.Value))
+			if pod != nil {
+				podNetwork, err := types.GetCNINetworkFromAnnotation(pod.Annotations[string(types.CNIAnnotationNetworks)], types.EndpointNetworkInterface)
+				if err != nil {
+					// Keep the setting value and say why.
+					message = fmt.Sprintf("%v, and the network of share manager pod %v cannot be read: %v", message, podName, err)
+				} else if podNetwork != setting.Value {
+					endpointNetwork = podNetwork
+					message = fmt.Sprintf("%v, share manager pod %v stays on %v until all RWX volumes on the setting are detached", message, podName, describeEndpointNetwork(podNetwork))
+				}
+			}
+			volume.Status.EndpointNetwork = endpointNetwork
+			volume.Status.Conditions = types.SetCondition(volume.Status.Conditions,
+				longhorn.VolumeConditionTypeEndpointNetworkReady, longhorn.ConditionStatusUnknown,
+				longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied, message)
+			return nil
+		}
+	}
+
+	volume.Status.EndpointNetwork = endpointNetwork
+	if endpointNetwork == types.CniNetworkNone {
+		volume.Status.Conditions = types.RemoveCondition(volume.Status.Conditions, longhorn.VolumeConditionTypeEndpointNetworkReady)
+		return nil
+	}
+
+	status, reason := longhorn.ConditionStatusUnknown, ""
+	message := fmt.Sprintf("share manager is in state %q", sm.Status.State)
+	switch sm.Status.State {
+	case longhorn.ShareManagerStateStarting:
+		// A pod that cannot join the network stays pending, and the cause is only in its events.
+		status = longhorn.ConditionStatusFalse
+		reason = longhorn.VolumeConditionReasonShareManagerNotRunning
+		message = fmt.Sprintf("share manager pod %v is not running on network %v yet, check the pod events if this persists", podName, endpointNetwork)
+	case longhorn.ShareManagerStateRunning:
+		if pod == nil {
+			message = fmt.Sprintf("share manager pod %v is not found", podName)
+			break
+		}
+		if _, err := datastore.GetPodIPOnNetwork(pod, endpointNetwork); err != nil {
+			status = longhorn.ConditionStatusFalse
+			reason = longhorn.VolumeConditionReasonNetworkAttachmentFailed
+			message = err.Error()
+		} else {
+			status = longhorn.ConditionStatusTrue
+			message = ""
+		}
+	}
+
+	volume.Status.Conditions = types.SetCondition(volume.Status.Conditions,
+		longhorn.VolumeConditionTypeEndpointNetworkReady, status, reason, message)
 	return nil
+}
+
+// describeEndpointNetwork names a NAD for a condition message, or the cluster network when there is none.
+func describeEndpointNetwork(network string) string {
+	if network == types.CniNetworkNone {
+		return "the cluster network"
+	}
+	return fmt.Sprintf("network %v", network)
 }
 
 func (c *VolumeController) createShareManagerForVolume(volume *longhorn.Volume, image string) (*longhorn.ShareManager, error) {

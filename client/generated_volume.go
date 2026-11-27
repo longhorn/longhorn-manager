@@ -31,6 +31,8 @@ type Volume struct {
 
 	Created string `json:"created,omitempty" yaml:"created,omitempty"`
 
+	CurrentEndpointNetwork string `json:"currentEndpointNetwork,omitempty" yaml:"current_endpoint_network,omitempty"`
+
 	CurrentImage string `json:"currentImage,omitempty" yaml:"current_image,omitempty"`
 
 	DataEngine string `json:"dataEngine,omitempty" yaml:"data_engine,omitempty"`

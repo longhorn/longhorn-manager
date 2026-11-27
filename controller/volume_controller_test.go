@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 
 	. "gopkg.in/check.v1"
 
@@ -5549,5 +5551,225 @@ func (s *TestSuite) TestSyncV2VolumeImageFollowsRunningImage(c *C) {
 		}
 		c.Assert(f.volume.Status.CurrentImage, Equals, tt.expectStatus)
 		c.Assert(isV1VolumeUpgrading(f.volume), Equals, false)
+	}
+}
+
+func TestReconcileShareManagerStateReportsEndpointNetwork(t *testing.T) {
+	const networkStatus = `[
+		{"name": "kube-system/rwx-net-a", "interface": "lhnet2", "ips": ["192.168.1.175"]},
+		{"name": "kube-system/rwx-net-b", "interface": "lhnet2", "ips": ["192.168.2.175"]}
+	]`
+
+	testCases := []struct {
+		name                    string
+		volumeNetwork           string
+		globalNetwork           string
+		notRWX                  bool
+		shareManagerState       longhorn.ShareManagerState
+		podWithoutNetworkStatus bool
+		settingNotApplied       bool
+		podRequestedNetwork     string
+		podNetworksAnnotation   string
+		noPod                   bool
+
+		expectedNetwork string
+		expectedStatus  longhorn.ConditionStatus // empty means the condition is absent
+		expectedReason  string
+	}{
+		{
+			name:              "volume network, running pod with an IP on it",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusTrue,
+		},
+		{
+			name:                    "volume network, running pod without an IP on it",
+			volumeNetwork:           "kube-system/rwx-net-a",
+			shareManagerState:       longhorn.ShareManagerStateRunning,
+			podWithoutNetworkStatus: true,
+			expectedNetwork:         "kube-system/rwx-net-a",
+			expectedStatus:          longhorn.ConditionStatusFalse,
+			expectedReason:          longhorn.VolumeConditionReasonNetworkAttachmentFailed,
+		},
+		{
+			name:              "volume network, starting share manager",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateStarting,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusFalse,
+			expectedReason:    longhorn.VolumeConditionReasonShareManagerNotRunning,
+		},
+		{
+			name:              "volume network, stopped share manager",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateStopped,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+		},
+		{
+			name:              "volume network, running share manager, no pod",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			noPod:             true,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+		},
+		{
+			name:              "global network, running pod with an IP on it",
+			globalNetwork:     "kube-system/rwx-net-b",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedNetwork:   "kube-system/rwx-net-b",
+			expectedStatus:    longhorn.ConditionStatusTrue,
+		},
+		{
+			name:                "global network, setting not applied, pod on the previous network",
+			globalNetwork:       "kube-system/rwx-net-b",
+			settingNotApplied:   true,
+			podRequestedNetwork: "kube-system/rwx-net-a",
+			shareManagerState:   longhorn.ShareManagerStateRunning,
+			expectedNetwork:     "kube-system/rwx-net-a",
+			expectedStatus:      longhorn.ConditionStatusUnknown,
+			expectedReason:      longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:                "global network, setting not applied, pod already on the new network",
+			globalNetwork:       "kube-system/rwx-net-b",
+			settingNotApplied:   true,
+			podRequestedNetwork: "kube-system/rwx-net-b",
+			shareManagerState:   longhorn.ShareManagerStateRunning,
+			expectedNetwork:     "kube-system/rwx-net-b",
+			expectedStatus:      longhorn.ConditionStatusUnknown,
+			expectedReason:      longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:              "global network, setting not applied, pod on the cluster network",
+			globalNetwork:     "kube-system/rwx-net-b",
+			settingNotApplied: true,
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+			expectedReason:    longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:                "global network cleared, setting not applied, pod on the previous network",
+			settingNotApplied:   true,
+			podRequestedNetwork: "kube-system/rwx-net-a",
+			shareManagerState:   longhorn.ShareManagerStateRunning,
+			expectedNetwork:     "kube-system/rwx-net-a",
+			expectedStatus:      longhorn.ConditionStatusUnknown,
+			expectedReason:      longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:                  "global network, setting not applied, pod annotation malformed",
+			globalNetwork:         "kube-system/rwx-net-b",
+			settingNotApplied:     true,
+			podNetworksAnnotation: "not-json",
+			shareManagerState:     longhorn.ShareManagerStateRunning,
+			expectedNetwork:       "kube-system/rwx-net-b",
+			expectedStatus:        longhorn.ConditionStatusUnknown,
+			expectedReason:        longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:              "global network, setting not applied, no pod",
+			globalNetwork:     "kube-system/rwx-net-b",
+			settingNotApplied: true,
+			noPod:             true,
+			shareManagerState: longhorn.ShareManagerStateStopped,
+			expectedNetwork:   "kube-system/rwx-net-b",
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+			expectedReason:    longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:              "volume network, setting not applied",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			globalNetwork:     "kube-system/rwx-net-b",
+			settingNotApplied: true,
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusTrue,
+		},
+		{
+			name:              "no network",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+		},
+		{
+			name:          "not an RWX volume",
+			globalNetwork: "kube-system/rwx-net-b",
+			notRWX:        true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, kubeClient, informerFactories := newEndpointNetworkTestDataStore(t, tc.volumeNetwork, tc.globalNetwork)
+			if tc.settingNotApplied {
+				setting := newSetting(string(types.SettingNameEndpointNetworkForRWXVolume), tc.globalNetwork)
+				settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+				require.NoError(t, settingIndexer.Update(setting))
+			}
+			vc, err := NewVolumeController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, TestNamespace, TestOwnerID1,
+				TestShareManagerImage, util.NewAtomicCounter())
+			require.NoError(t, err)
+
+			if !tc.notRWX {
+				sm := &longhorn.ShareManager{
+					ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace},
+					Spec:       longhorn.ShareManagerSpec{Image: TestShareManagerImage},
+					Status:     longhorn.ShareManagerStatus{State: tc.shareManagerState},
+				}
+				smIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().ShareManagers().Informer().GetIndexer()
+				require.NoError(t, smIndexer.Add(sm))
+			}
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        types.GetShareManagerPodNameFromShareManagerName(TestVolumeName),
+					Namespace:   TestNamespace,
+					Annotations: map[string]string{},
+				},
+			}
+			if !tc.podWithoutNetworkStatus {
+				pod.Annotations[string(types.CNIAnnotationNetworkStatus)] = networkStatus
+			}
+			if tc.podRequestedNetwork != "" {
+				pod.Annotations[string(types.CNIAnnotationNetworks)] = types.CreateCniAnnotation(types.CniNetwork{
+					Name:      tc.podRequestedNetwork,
+					Interface: types.EndpointNetworkInterface,
+				})
+			}
+			if tc.podNetworksAnnotation != "" {
+				pod.Annotations[string(types.CNIAnnotationNetworks)] = tc.podNetworksAnnotation
+			}
+			if !tc.noPod {
+				require.NoError(t, informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod))
+			}
+
+			volume, err := ds.GetVolume(TestVolumeName)
+			require.NoError(t, err)
+			if tc.notRWX {
+				volume.Spec.AccessMode = longhorn.AccessModeReadWriteOnce
+			}
+			// Leftovers from when the volume used an endpoint network.
+			volume.Status.EndpointNetwork = "kube-system/rwx-net-c"
+			volume.Status.Conditions = types.SetCondition(volume.Status.Conditions,
+				longhorn.VolumeConditionTypeEndpointNetworkReady, longhorn.ConditionStatusTrue, "", "")
+
+			require.NoError(t, vc.ReconcileShareManagerState(volume))
+
+			require.Equal(t, tc.expectedNetwork, volume.Status.EndpointNetwork)
+
+			conditions := map[string]longhorn.Condition{}
+			for _, condition := range volume.Status.Conditions {
+				conditions[condition.Type] = condition
+			}
+			condition, exists := conditions[longhorn.VolumeConditionTypeEndpointNetworkReady]
+			if tc.expectedStatus == "" {
+				require.False(t, exists)
+				return
+			}
+			require.True(t, exists)
+			require.Equal(t, tc.expectedStatus, condition.Status)
+			require.Equal(t, tc.expectedReason, condition.Reason)
+		})
 	}
 }

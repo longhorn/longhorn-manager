@@ -93,7 +93,8 @@ type Volume struct {
 
 	Migratable bool `json:"migratable"`
 
-	EndpointNetwork string `json:"endpointNetwork"`
+	EndpointNetwork        string `json:"endpointNetwork"`
+	CurrentEndpointNetwork string `json:"currentEndpointNetwork"`
 
 	Encrypted bool `json:"encrypted"`
 
@@ -1959,7 +1960,8 @@ func toVolumeResource(v *longhorn.Volume, vefs []*longhorn.EngineFrontend, ves [
 
 		Migratable: v.Spec.Migratable,
 
-		EndpointNetwork: v.Spec.EndpointNetwork,
+		EndpointNetwork:        v.Spec.EndpointNetwork,
+		CurrentEndpointNetwork: v.Status.EndpointNetwork,
 
 		Encrypted: v.Spec.Encrypted,
 
