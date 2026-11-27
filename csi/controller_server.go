@@ -592,6 +592,13 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 	}
 
+	// Refuse a volume with its own endpoint network before attaching it. This
+	// avoids creating a CSI attachment ticket that would start a share manager
+	// for a mount that cannot succeed.
+	if err := checkVolumeEndpointNetwork(volume); err != nil {
+		return nil, err
+	}
+
 	if volume.Frontend != string(longhorn.VolumeFrontendBlockDev) &&
 		volume.Frontend != string(longhorn.VolumeFrontendUblk) {
 		return nil, status.Errorf(codes.InvalidArgument, "volume %s invalid frontend type %s", volumeID, volume.Frontend)
