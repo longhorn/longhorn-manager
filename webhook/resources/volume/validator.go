@@ -5,12 +5,14 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -197,6 +199,10 @@ func (v *volumeValidator) Create(request *admission.Request, newObj runtime.Obje
 		return werror.NewInvalidError("migratable volumes are only supported in ReadWriteMany (rwx) access mode", "")
 	}
 
+	if err := validateEndpointNetwork(volume); err != nil {
+		return err
+	}
+
 	// Check engine version before disable revision counter
 	if volume.Spec.RevisionCounterDisabled {
 		if ok, err := v.canDisableRevisionCounter(volume.Spec.Image, volume.Spec.DataEngine); !ok {
@@ -274,6 +280,12 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 		return err
 	}
 
+	// The access mode can still be changed after the volume is created, so check
+	// again that a volume with an endpoint network is still a regular RWX volume.
+	if err := validateEndpointNetworkVolumeType(newVolume); err != nil {
+		return err
+	}
+
 	if err := validateUblkQueueDepth(newVolume.Spec.UblkQueueDepth); err != nil {
 		return werror.NewInvalidError(err.Error(), "spec.ublkQueueDepth")
 	}
@@ -323,6 +335,10 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 
 	if err := validateImmutable(".spec.topologyRequirement", oldVolume.Spec.TopologyRequirement, newVolume.Spec.TopologyRequirement); err != nil {
 		return werror.NewInvalidError(err.Error(), ".spec.topologyRequirement")
+	}
+
+	if err := validateImmutable(".spec.endpointNetwork", oldVolume.Spec.EndpointNetwork, newVolume.Spec.EndpointNetwork); err != nil {
+		return werror.NewInvalidError(err.Error(), ".spec.endpointNetwork")
 	}
 
 	if oldVolume.Spec.CloneMode != longhorn.CloneModeNone {
@@ -552,6 +568,45 @@ func validateShardedConstraints(volume *longhorn.Volume) error {
 	}
 	if volume.Spec.Migratable {
 		return werror.NewInvalidError("spec.migratable is not supported for EC (sharded) volumes", "spec.migratable")
+	}
+
+	return nil
+}
+
+// validateEndpointNetwork checks the endpoint network of a new volume.
+func validateEndpointNetwork(volume *longhorn.Volume) error {
+	if volume.Spec.EndpointNetwork == "" {
+		return nil
+	}
+
+	if err := types.ValidateCNINetwork(volume.Spec.EndpointNetwork); err != nil {
+		return werror.NewInvalidError(err.Error(), "spec.endpointNetwork")
+	}
+	// The field is immutable, so a malformed name could never be corrected.
+	namespace, name, _ := strings.Cut(volume.Spec.EndpointNetwork, "/")
+	if errs := validation.IsDNS1123Label(namespace); len(errs) > 0 {
+		return werror.NewInvalidError(fmt.Sprintf("spec.endpointNetwork has an invalid namespace %q: %v", namespace, strings.Join(errs, "; ")), "spec.endpointNetwork")
+	}
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return werror.NewInvalidError(fmt.Sprintf("spec.endpointNetwork has an invalid network attachment definition name %q: %v", name, strings.Join(errs, "; ")), "spec.endpointNetwork")
+	}
+
+	return validateEndpointNetworkVolumeType(volume)
+}
+
+// validateEndpointNetworkVolumeType checks that a volume with an endpoint network
+// is a regular RWX volume.
+func validateEndpointNetworkVolumeType(volume *longhorn.Volume) error {
+	if volume.Spec.EndpointNetwork == "" {
+		return nil
+	}
+
+	if volume.Spec.AccessMode != longhorn.AccessModeReadWriteMany {
+		return werror.NewInvalidError("spec.endpointNetwork is only supported in ReadWriteMany (rwx) access mode", "spec.endpointNetwork")
+	}
+	// A migratable RWX volume is a block device and has no share manager.
+	if volume.Spec.Migratable {
+		return werror.NewInvalidError("spec.endpointNetwork is not supported for migratable volumes", "spec.endpointNetwork")
 	}
 
 	return nil
