@@ -447,6 +447,78 @@ func TestGetSettingValueExistedByDataEngineAllowsEmptyValue(t *testing.T) {
 	assert.Empty(t, value)
 }
 
+func TestGetVolumeEndpointNetwork(t *testing.T) {
+	const (
+		testNamespace  = "longhorn-system"
+		testVolumeName = "test-volume"
+	)
+
+	tests := map[string]struct {
+		volumeExists    bool
+		volumeNetwork   string
+		globalNetwork   string
+		expectedNetwork string
+		expectError     bool
+	}{
+		"volume network": {
+			volumeExists:    true,
+			volumeNetwork:   "kube-system/rwx-net-a",
+			expectedNetwork: "kube-system/rwx-net-a",
+		},
+		"volume network over the global network": {
+			volumeExists:    true,
+			volumeNetwork:   "kube-system/rwx-net-a",
+			globalNetwork:   "kube-system/rwx-net-b",
+			expectedNetwork: "kube-system/rwx-net-a",
+		},
+		"global network when the volume has none": {
+			volumeExists:    true,
+			globalNetwork:   "kube-system/rwx-net-b",
+			expectedNetwork: "kube-system/rwx-net-b",
+		},
+		"no network": {
+			volumeExists: true,
+		},
+		"error when the volume is not found": {
+			globalNetwork: "kube-system/rwx-net-b",
+			expectError:   true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			lhClient := lhfake.NewSimpleClientset()                    // nolint:staticcheck
+			kubeClient := fake.NewSimpleClientset()                    // nolint:staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint:staticcheck
+			informerFactories := util.NewInformerFactories(testNamespace, kubeClient, lhClient, 0)
+			ds := NewDataStoreForGlobal(testNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+			if tc.volumeExists {
+				require.NoError(t, lhInformers.Volumes().Informer().GetIndexer().Add(&longhorn.Volume{
+					ObjectMeta: metav1.ObjectMeta{Name: testVolumeName, Namespace: testNamespace},
+					Spec:       longhorn.VolumeSpec{EndpointNetwork: tc.volumeNetwork},
+				}))
+			}
+			require.NoError(t, lhInformers.Settings().Informer().GetIndexer().Add(&longhorn.Setting{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      string(types.SettingNameEndpointNetworkForRWXVolume),
+					Namespace: testNamespace,
+				},
+				Value: tc.globalNetwork,
+			}))
+
+			network, err := ds.GetVolumeEndpointNetwork(testVolumeName)
+			if tc.expectError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedNetwork, network)
+		})
+	}
+}
+
 func TestIsSameImageReference(t *testing.T) {
 	tests := map[string]struct {
 		running string
