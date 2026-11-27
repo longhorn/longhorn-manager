@@ -1212,6 +1212,33 @@ func NewPVCManifest(size int64, pvName, ns, pvcName, storageClassName string, ac
 
 // GetIPFromPodByCNISetting returns the given pod network-status IP of the name matching the setting value.
 // If the setting value is empty or encountered an error, return the pod IP instead.
+func (s *DataStore) GetIPFromPodByCNISetting(pod *corev1.Pod, settingName types.SettingName) string {
+	log := logrus.WithFields(logrus.Fields{
+		"pod":         pod.Name,
+		"settingName": settingName,
+	})
+
+	setting, err := s.GetSettingWithAutoFillingRO(settingName)
+	if err != nil {
+		log.Warnf("Failed to get setting, use pod IP %v", pod.Status.PodIP)
+		return pod.Status.PodIP
+	}
+
+	if setting.Value == types.CniNetworkNone {
+		log.Tracef("Found setting value is empty, use pod IP %v", pod.Status.PodIP)
+		return pod.Status.PodIP
+	}
+
+	ip, err := GetPodIPOnNetwork(pod, setting.Value)
+	if err != nil {
+		log.WithField("network", setting.Value).WithError(err).Warnf("Failed to get CNI IP from pod, use pod IP %v", pod.Status.PodIP)
+		return pod.Status.PodIP
+	}
+	return ip
+}
+
+// GetPodIPOnNetwork returns the IP of the pod on the given CNI network, read from the
+// network-status annotation. It returns an error if the pod has no IP on the network.
 // For below example, given "kube-system/demo-192-168-0-0" will return "192.168.1.175".
 //
 // apiVersion: v1
@@ -1238,57 +1265,34 @@ func NewPVCManifest(size int64, pvName, ns, pvcName, storageClassName string, ac
 //	  	  "mac": "02:59:e5:d4:ae:ea",
 //	  	  "dns": {}
 //	    }]
-func (s *DataStore) GetIPFromPodByCNISetting(pod *corev1.Pod, settingName types.SettingName) string {
-	log := logrus.WithFields(logrus.Fields{
-		"pod":         pod.Name,
-		"settingName": settingName,
-	})
-
-	setting, err := s.GetSettingWithAutoFillingRO(settingName)
-	if err != nil {
-		log.Warnf("Failed to get setting, use pod IP %v", pod.Status.PodIP)
-		return pod.Status.PodIP
-	}
-
-	if setting.Value == types.CniNetworkNone {
-		log.Tracef("Found setting value is empty, use pod IP %v", pod.Status.PodIP)
-		return pod.Status.PodIP
-	}
-
+func GetPodIPOnNetwork(pod *corev1.Pod, network string) (string, error) {
 	// Check if the network-status annotation exists.
 	status, ok := pod.Annotations[string(types.CNIAnnotationNetworkStatus)]
 	if !ok {
 		// If the network-status annotation is missing, check the deprecated annotation.
-		log.Debugf("Missing %v annotation, checking deprecated %v annotation", types.CNIAnnotationNetworkStatus, types.CNIAnnotationNetworksStatus)
 		status, ok = pod.Annotations[string(types.CNIAnnotationNetworksStatus)]
-
-		// If the deprecated annotation is also missing, use the pod IP.
 		if !ok {
-			log.Warnf("Missing %v annotation, use pod IP %v", types.CNIAnnotationNetworkStatus, pod.Status.PodIP)
-			return pod.Status.PodIP
+			return "", fmt.Errorf("pod %v is missing the %v annotation", pod.Name, types.CNIAnnotationNetworkStatus)
 		}
 	}
 
 	nets := []types.CniNetwork{}
-	err = json.Unmarshal([]byte(status), &nets)
-	if err != nil {
-		log.Warnf("Failed to unmarshal %v annotation, use pod IP %v", types.CNIAnnotationNetworkStatus, pod.Status.PodIP)
-		return pod.Status.PodIP
+	if err := json.Unmarshal([]byte(status), &nets); err != nil {
+		return "", errors.Wrapf(err, "failed to unmarshal the %v annotation of pod %v", types.CNIAnnotationNetworkStatus, pod.Name)
 	}
 
 	for _, net := range nets {
-		if net.Name != setting.Value {
+		if net.Name != network {
 			continue
 		}
 
 		sort.Strings(net.IPs)
-		if net.IPs != nil {
-			return net.IPs[0]
+		if len(net.IPs) > 0 {
+			return net.IPs[0], nil
 		}
 	}
 
-	log.Warnf("Failed to get CNI IP from pod, use pod IP %v", pod.Status.PodIP)
-	return pod.Status.PodIP
+	return "", fmt.Errorf("pod %v has no IP on network %v", pod.Name, network)
 }
 
 func (s *DataStore) UpdatePVAnnotation(volume *longhorn.Volume, annotationKey, annotationVal string) error {
