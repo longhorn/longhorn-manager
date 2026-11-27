@@ -267,10 +267,9 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 	if err := v.validateProvisioningMode(newVolume); err != nil {
 		return err
 	}
-	oldProvisioningMode := oldVolume.Spec.ProvisioningMode
-	if types.IsDataEngineLocal(oldVolume.Spec.DataEngine) && oldProvisioningMode == "" {
-		oldProvisioningMode = longhorn.VolumeProvisioningModeThick
-	}
+	// A volume created before the field existed carries "" until the mutator
+	// stamps the default on its next write, so compare effective modes.
+	oldProvisioningMode := types.GetEffectiveVolumeProvisioningMode(oldVolume.Spec.DataEngine, oldVolume.Spec.ProvisioningMode)
 	if newVolume.Spec.ProvisioningMode != oldProvisioningMode {
 		return werror.NewInvalidError("provisioning mode is immutable", "spec.provisioningMode")
 	}
@@ -783,8 +782,10 @@ func validateDataLocalityUpdate(oldVolume *longhorn.Volume, newVolume *longhorn.
 // strict-local placement, and none of the features later phases will add.
 func validateLocalVolume(volume *longhorn.Volume) error {
 	if !types.IsDataEngineLocal(volume.Spec.DataEngine) {
-		if volume.Spec.ProvisioningMode != "" {
-			return werror.NewInvalidError("provisioning mode is only supported by the local data engine", "spec.provisioningMode")
+		// v1 and v2 volumes allocate thin; the field is informational for them
+		// and must not record a mode the engine cannot honor.
+		if volume.Spec.ProvisioningMode == longhorn.ProvisioningModeThick {
+			return werror.NewInvalidError("only local data engine volumes can be thick provisioned", "spec.provisioningMode")
 		}
 		return nil
 	}
@@ -813,24 +814,18 @@ func validateLocalVolume(volume *longhorn.Volume) error {
 }
 
 func (v *volumeValidator) validateProvisioningMode(volume *longhorn.Volume) error {
-	if !types.IsDataEngineLocal(volume.Spec.DataEngine) {
+	mode := volume.Spec.ProvisioningMode
+	if mode == "" && !types.IsDataEngineLocal(volume.Spec.DataEngine) {
+		// Volumes created before the field existed keep "" until the mutator
+		// stamps them on their next write.
 		return nil
 	}
 
-	mode := volume.Spec.ProvisioningMode
 	switch mode {
-	case longhorn.VolumeProvisioningModeThick,
-		longhorn.VolumeProvisioningModeThin:
+	case longhorn.ProvisioningModeThick,
+		longhorn.ProvisioningModeThin:
 	default:
 		return werror.NewInvalidError(fmt.Sprintf("invalid provisioning mode %q", mode), "spec.provisioningMode")
-	}
-
-	configuredMode, err := v.ds.GetSettingValueExistedByDataEngine(types.SettingNameDataEngineProvisioningMode, volume.Spec.DataEngine)
-	if err != nil {
-		return werror.NewInvalidError(errors.Wrapf(err, "failed to get the %v provisioning mode", volume.Spec.DataEngine).Error(), "spec.provisioningMode")
-	}
-	if string(mode) != configuredMode {
-		return werror.NewInvalidError(fmt.Sprintf("provisioning mode %q does not match the %v data engine mode %q", mode, volume.Spec.DataEngine, configuredMode), "spec.provisioningMode")
 	}
 	return nil
 }

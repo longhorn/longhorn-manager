@@ -84,6 +84,10 @@ func (n *nodeValidator) Create(request *admission.Request, newObj runtime.Object
 				return werror.NewInvalidError(fmt.Sprintf("disk %v type %v is not supported to specify disk driver", name, disk.Type), "")
 			}
 		}
+
+		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick {
+			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be thick provisioned; only lvm disks choose a provisioning mode", name, disk.Type), "")
+		}
 	}
 
 	// Validate no duplicate disk paths
@@ -263,6 +267,10 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 				return werror.NewInvalidError(fmt.Sprintf("disk %v type %v is not supported to specify disk driver", name, disk.Type), "")
 			}
 		}
+
+		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick {
+			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be thick provisioned; only lvm disks choose a provisioning mode", name, disk.Type), "")
+		}
 	}
 
 	// Validate no duplicate disk paths
@@ -283,8 +291,9 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 		}
 	}
 
-	// Validate immutable disk fields: the type of every disk, and the path of
-	// an LVM disk, which names the volume group it was registered from
+	// Validate immutable disk fields: the type and provisioning mode of every
+	// disk, and the path of an LVM disk, which names the volume group it was
+	// registered from
 	for name, disk := range oldNode.Spec.Disks {
 		if newDisk, ok := newNode.Spec.Disks[name]; ok {
 			if disk.Type != "" && disk.Type != newDisk.Type {
@@ -292,6 +301,9 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 			}
 			if disk.Type == longhorn.DiskTypeLVM && newDisk.Path != disk.Path {
 				return werror.NewInvalidError(fmt.Sprintf("update disk on node %v error: the path of LVM disk %v cannot change", newNode.Name, name), "")
+			}
+			if types.GetEffectiveDiskProvisioningMode(disk) != types.GetEffectiveDiskProvisioningMode(newDisk) {
+				return werror.NewInvalidError(fmt.Sprintf("update disk on node %v error: the provisioning mode of disk %v cannot change; remove the disk and add it again instead", newNode.Name, name), "")
 			}
 		}
 	}

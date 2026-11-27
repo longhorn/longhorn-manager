@@ -171,7 +171,6 @@ const (
 	SettingNameV1DataEngine                                             = SettingName("v1-data-engine")
 	SettingNameV2DataEngine                                             = SettingName("v2-data-engine")
 	SettingNameLocalDataEngine                                          = SettingName("local-data-engine")
-	SettingNameDataEngineProvisioningMode                               = SettingName("data-engine-provisioning-mode")
 	SettingNameDataEngineHugepageEnabled                                = SettingName("data-engine-hugepage-enabled")
 	SettingNameDataEngineMemorySize                                     = SettingName("data-engine-memory-size")
 	SettingNameDataEngineIobufLargePoolSize                             = SettingName("data-engine-iobuf-large-pool-size")
@@ -307,7 +306,6 @@ var (
 		SettingNameV1DataEngine,
 		SettingNameV2DataEngine,
 		SettingNameLocalDataEngine,
-		SettingNameDataEngineProvisioningMode,
 		SettingNameDataEngineHugepageEnabled,
 		SettingNameDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize,
@@ -484,7 +482,6 @@ var (
 		SettingNameV1DataEngine:                                             SettingDefinitionV1DataEngine,
 		SettingNameV2DataEngine:                                             SettingDefinitionV2DataEngine,
 		SettingNameLocalDataEngine:                                          SettingDefinitionLocalDataEngine,
-		SettingNameDataEngineProvisioningMode:                               SettingDefinitionDataEngineProvisioningMode,
 		SettingNameDataEngineHugepageEnabled:                                SettingDefinitionDataEngineHugepageEnabled,
 		SettingNameDataEngineMemorySize:                                     SettingDefinitionDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize:                             SettingDefinitionDataEngineIobufLargePoolSize,
@@ -1910,21 +1907,6 @@ var (
 		ReadOnly:           false,
 		DataEngineSpecific: false,
 		Default:            "false",
-	}
-
-	SettingDefinitionDataEngineProvisioningMode = SettingDefinition{
-		DisplayName:        "Data Engine Provisioning Mode",
-		Description:        "Applies only to the local data engine. Selects whether the volumes of a data engine are thick or thin provisioned; for the local data engine this is the LVM logical volume type. The mode of a data engine can be changed only when no volumes of that data engine exist.",
-		Category:           SettingCategoryDangerZone,
-		Type:               SettingTypeString,
-		Required:           true,
-		ReadOnly:           false,
-		DataEngineSpecific: true,
-		Choices: []any{
-			string(longhorn.VolumeProvisioningModeThick),
-			string(longhorn.VolumeProvisioningModeThin),
-		},
-		Default: fmt.Sprintf("{%q:%q}", longhorn.DataEngineTypeLocal, longhorn.VolumeProvisioningModeThick),
 	}
 
 	SettingDefinitionDataEngineHugepageEnabled = SettingDefinition{

@@ -301,7 +301,7 @@ func getVolumeOptions(volumeID string, volOptions map[string]string) (*longhornc
 	if mode, ok := volOptions["provisioningMode"]; ok {
 		vol.ProvisioningMode = mode
 	} else if vol.DataEngine == string(longhorn.DataEngineTypeLocal) {
-		vol.ProvisioningMode = string(longhorn.VolumeProvisioningModeThick)
+		vol.ProvisioningMode = string(longhorn.ProvisioningModeThick)
 	}
 
 	layoutType, hasLayoutType := volOptions[longhorn.DataLayoutParameterType]

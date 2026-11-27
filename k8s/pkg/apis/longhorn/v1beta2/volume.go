@@ -280,11 +280,11 @@ const (
 )
 
 // +kubebuilder:validation:Enum=thick;thin
-type VolumeProvisioningMode string
+type ProvisioningMode string
 
 const (
-	VolumeProvisioningModeThick = VolumeProvisioningMode("thick")
-	VolumeProvisioningModeThin  = VolumeProvisioningMode("thin")
+	ProvisioningModeThick = ProvisioningMode("thick")
+	ProvisioningModeThin  = ProvisioningMode("thin")
 )
 
 type KubernetesStatus struct {
@@ -431,7 +431,7 @@ type VolumeSpec struct {
 	// ProvisioningMode records the immutable allocation mode of the volume's storage. Only the local data engine uses it today, where it selects a thick or thin LVM logical volume.
 	// It is empty for v1 and v2 volumes.
 	// +optional
-	ProvisioningMode VolumeProvisioningMode `json:"provisioningMode,omitempty"`
+	ProvisioningMode ProvisioningMode `json:"provisioningMode,omitempty"`
 	// +optional
 	SnapshotMaxCount int `json:"snapshotMaxCount"`
 	// +kubebuilder:validation:Type=string
