@@ -201,6 +201,7 @@ const (
 	VolumeConditionTypeWaitForBackingImage      = "WaitForBackingImage"
 	VolumeConditionTypeBackingImageIncompatible = "BackingImageIncompatible"
 	VolumeConditionTypeOfflineRebuilding        = "OfflineRebuilding"
+	VolumeConditionTypeEndpointNetworkReady     = "EndpointNetworkReady"
 )
 
 const (
@@ -214,6 +215,7 @@ const (
 	VolumeConditionReasonWaitForBackingImageWaiting      = "Waiting"
 	VolumeConditionReasonBackingImageVirtualSizeTooLarge = "BackingImageVirtualSizeTooLarge"
 	VolumeConditionReasonOfflineRebuildingInProgress     = "OfflineRebuildingInProgress"
+	VolumeConditionReasonNetworkAttachmentFailed         = "NetworkAttachmentFailed"
 )
 
 type SnapshotDataIntegrity string
@@ -398,6 +400,10 @@ type VolumeSpec struct {
 	AccessMode AccessMode `json:"accessMode"`
 	// +optional
 	Migratable bool `json:"migratable"`
+	// EndpointNetwork is the NAD (<namespace>/<name>) the share manager of this RWX volume serves NFS on.
+	// Empty means the endpoint-network-for-rwx-volume setting applies.
+	// +optional
+	EndpointNetwork string `json:"endpointNetwork"`
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Encrypted is immutable"
 	Encrypted bool `json:"encrypted"`
@@ -516,6 +522,10 @@ type VolumeStatus struct {
 	ShareEndpoint string `json:"shareEndpoint"`
 	// +optional
 	ShareState ShareManagerState `json:"shareState"`
+	// EndpointNetwork is the NAD (<namespace>/<name>) the share manager pod of this RWX volume is on,
+	// or will be on when it starts. Empty means the cluster network.
+	// +optional
+	EndpointNetwork string `json:"endpointNetwork"`
 	// +optional
 	// LastOnDemandSnapshotHashingCompleteAt is the RFC3339 timestamp (e.g., "2026-03-16T10:30:00Z") when the
 	// most recent on-demand snapshot checksum calculation completed.
