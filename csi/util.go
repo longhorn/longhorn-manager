@@ -18,6 +18,8 @@ import (
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"k8s.io/mount-utils"
 
@@ -831,6 +833,21 @@ func requireExclusiveAccess(vol *longhornclient.Volume, capability *csi.VolumeCa
 	}
 
 	return isExclusive || mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER
+}
+
+// checkVolumeEndpointNetwork rejects a volume with its own endpoint network.
+// The CSI plugin pods are not on that network, and Longhorn does not add them to it:
+//   - Adding a network requires recreating the pods, which may disconnect existing NFS mounts.
+//   - Joining every volume's network would connect networks that must remain isolated.
+//
+// The volume must be mounted from a client on its endpoint network.
+func checkVolumeEndpointNetwork(vol *longhornclient.Volume) error {
+	if vol.EndpointNetwork == "" {
+		return nil
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s uses endpoint network %s and cannot be mounted by the Longhorn CSI driver; mount it from a client on that network",
+		vol.Name, vol.EndpointNetwork)
 }
 
 func getStageBlockVolumePath(stagingTargetPath, volumeID string) string {

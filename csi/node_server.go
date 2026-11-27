@@ -635,6 +635,13 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 	}
 
+	// ControllerPublishVolume rejects volumes with their own endpoint network.
+	// Keep this guard in NodeStageVolume in case a stage request still reaches the node.
+	// The NFS address is on a network this CSI pod cannot reach, so fail before mounting.
+	if err := checkVolumeEndpointNetwork(volume); err != nil {
+		return nil, err
+	}
+
 	mounter, err := ns.getMounter(volume, volumeCapability, req.VolumeContext)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
