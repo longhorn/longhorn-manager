@@ -2,11 +2,13 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 
 	. "gopkg.in/check.v1"
 
@@ -196,6 +198,115 @@ func TestSyncShareManagerCurrentImage(t *testing.T) {
 	syncShareManagerCurrentImage(sm, nil)
 	if sm.Status.CurrentImage != "" {
 		t.Fatalf("expected current image to be cleared when pod is nil, got %q", sm.Status.CurrentImage)
+	}
+}
+
+// newEndpointNetworkTestDataStore returns a datastore that holds an RWX volume
+// named TestVolumeName and the applied CNI network settings.
+func newEndpointNetworkTestDataStore(t *testing.T, volumeNetwork, globalNetwork string) (*datastore.DataStore, *fake.Clientset, *util.InformerFactories) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+
+	volume := newVolume(TestVolumeName, 1)
+	volume.Namespace = TestNamespace
+	volume.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+	volume.Spec.EndpointNetwork = volumeNetwork
+	require.NoError(t, lhInformers.Volumes().Informer().GetIndexer().Add(volume))
+
+	for name, value := range map[types.SettingName]string{
+		types.SettingNameStorageNetwork:              "",
+		types.SettingNameEndpointNetworkForRWXVolume: globalNetwork,
+	} {
+		setting := newSetting(string(name), value)
+		setting.Namespace = TestNamespace
+		setting.Status.Applied = true
+		require.NoError(t, lhInformers.Settings().Informer().GetIndexer().Add(setting))
+	}
+
+	return ds, kubeClient, informerFactories
+}
+
+func TestShareManagerUsesVolumeEndpointNetwork(t *testing.T) {
+	const (
+		clusterIP     = "10.43.0.10"
+		annotationFmt = `[{"namespace": "kube-system", "name": "%s", "interface": "lhnet2"}]`
+	)
+
+	testCases := []struct {
+		name               string
+		volumeNetwork      string
+		globalNetwork      string
+		expectedAnnotation string
+	}{
+		{
+			name:               "volume network",
+			volumeNetwork:      "kube-system/rwx-net-a",
+			expectedAnnotation: fmt.Sprintf(annotationFmt, "rwx-net-a"),
+		},
+		{
+			name:               "volume network over the global network",
+			volumeNetwork:      "kube-system/rwx-net-a",
+			globalNetwork:      "kube-system/rwx-net-b",
+			expectedAnnotation: fmt.Sprintf(annotationFmt, "rwx-net-a"),
+		},
+		{
+			name:               "global network when the volume has none",
+			globalNetwork:      "kube-system/rwx-net-b",
+			expectedAnnotation: fmt.Sprintf(annotationFmt, "rwx-net-b"),
+		},
+		{
+			name: "no network",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, kubeClient, informerFactories := newEndpointNetworkTestDataStore(t, tc.volumeNetwork, tc.globalNetwork)
+			smc, err := NewShareManagerController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, TestNamespace, TestOwnerID1, "")
+			require.NoError(t, err)
+
+			hasNetwork := tc.expectedAnnotation != ""
+			sm := &longhorn.ShareManager{
+				ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace},
+				Status:     longhorn.ShareManagerStatus{State: longhorn.ShareManagerStateRunning},
+			}
+
+			// The pod joins the network.
+			manifest := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{}}}
+			require.NoError(t, smc.updateShareManagerPodManifestCNINetwork(manifest, TestVolumeName))
+			require.Equal(t, tc.expectedAnnotation, manifest.Annotations[string(types.CNIAnnotationNetworks)])
+
+			// The Service is headless only when there is a network.
+			service, err := smc.createServiceManifest(sm)
+			require.NoError(t, err)
+			require.Equal(t, hasNetwork, service.Spec.ClusterIP == corev1.ClusterIPNone)
+
+			// An existing Service with a cluster IP is the wrong kind when there is a network.
+			existingService := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace},
+				Spec: corev1.ServiceSpec{
+					ClusterIP:  clusterIP,
+					IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+				},
+			}
+			serviceIndexer := informerFactories.KubeNamespaceFilteredInformerFactory.Core().V1().Services().Informer().GetIndexer()
+			require.NoError(t, serviceIndexer.Add(existingService))
+			canCleanup, err := smc.canCleanupService(TestVolumeName)
+			require.NoError(t, err)
+			require.Equal(t, hasNetwork, canCleanup)
+
+			// The share endpoint is the Service DNS name only when there is a network.
+			expectedEndpoint := fmt.Sprintf("nfs://%v/%v", clusterIP, TestVolumeName)
+			if hasNetwork {
+				expectedEndpoint = fmt.Sprintf("nfs://%v.%v.svc.cluster.local/%v", TestVolumeName, TestNamespace, TestVolumeName)
+			}
+			require.NoError(t, smc.syncShareManagerEndpoint(sm))
+			require.Equal(t, expectedEndpoint, sm.Status.Endpoint)
+		})
 	}
 }
 
