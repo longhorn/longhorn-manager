@@ -162,8 +162,6 @@ func (kc *KubernetesPVController) syncKubernetesStatus(key string) (err error) {
 		return err
 	}
 
-	log := kc.logger.WithField("pv", name)
-
 	ok, err := kc.cleanupForPVDeletion(name)
 	if err != nil {
 		return err
@@ -201,7 +199,7 @@ func (kc *KubernetesPVController) syncKubernetesStatus(key string) (err error) {
 		}
 		// requeue if it's conflict
 		if apierrors.IsConflict(errors.Cause(err)) {
-			log.WithError(err).Debug("Requeue due to volume status conflict")
+			kc.logger.WithError(err).Debugf("Requeue for volume %v due to conflict", volumeName)
 			kc.enqueueVolumeChange(volume)
 			err = nil
 		}

@@ -160,11 +160,9 @@ func (kc *KubernetesPodController) syncHandler(key string) (err error) {
 	if pod == nil {
 		return nil
 	}
-
-	log := getLoggerForPod(kc.logger, pod)
 	nodeID := pod.Spec.NodeName
 	if nodeID == "" {
-		log.Trace("Skipping pod check since pod is not scheduled yet")
+		kc.logger.WithField("pod", pod.Name).Trace("skipping pod check since pod is not scheduled yet")
 		return nil
 	}
 
@@ -339,16 +337,9 @@ func (kc *KubernetesPodController) isControllerInBlacklist(resource *metav1.Owne
 		return false
 	}
 
-	log := kc.logger.WithFields(logrus.Fields{
-		"controller_agent":  controllerAgentName,
-		"owner_api_version": resource.APIVersion,
-		"owner_kind":        resource.Kind,
-		"owner_name":        resource.Name,
-	})
-
 	blacklist, err := kc.ds.GetSettingBlacklistForAutoDeletePodWhenVolumeDetachedUnexpectedly()
 	if err != nil {
-		log.WithError(err).Warn("Failed to get blacklist for auto-delete pod when volume detached unexpectedly, assuming no blacklist")
+		kc.logger.WithError(err).Warnf("%v: failed to get blacklist for auto-delete pod when volume detached unexpectedly, assuming no blacklist", controllerAgentName)
 		return false
 	}
 
@@ -388,14 +379,9 @@ func (kc *KubernetesPodController) cleanupForceDeletedPodResources(pod *corev1.P
 	}
 
 	for _, volumeAttachment := range volumeAttachments {
-		vaLog := getLoggerForPod(kc.logger, pod).WithField("volumeAttachment", volumeAttachment.Name)
-
-		shouldDeleteVolumeAttachment, err := kc.shouldDeleteVolumeAttachmentForForceDeletedPod(kc.logger, pod, volumeAttachment)
+		shouldDeleteVolumeAttachment, err := kc.shouldDeleteVolumeAttachmentForForceDeletedPod(pod, volumeAttachment)
 		if err != nil {
-			vaLog.WithError(err).WithFields(logrus.Fields{
-				"controller_agent": controllerAgentName,
-				"pod":              pod.Name,
-			}).Error("Failed to check whether volume attachment for force-deleted pod should be deleted")
+			logrus.WithError(err).Errorf("%v: failed to check if volume attachment %q for force-deleted pod %q should be deleted", controllerAgentName, volumeAttachment.Name, pod.Name)
 			continue
 		}
 
@@ -403,10 +389,7 @@ func (kc *KubernetesPodController) cleanupForceDeletedPodResources(pod *corev1.P
 			continue
 		}
 
-		vaLog.WithError(err).WithFields(logrus.Fields{
-			"controller_agent": controllerAgentName,
-			"pod":              pod.Name,
-		}).Info("Deleting volume attachment for force-deleted pod")
+		kc.logger.Infof("%v: deleting volume attachment %q for force-deleted pod %q", controllerAgentName, volumeAttachment.Name, pod.Name)
 
 		err = kc.kubeClient.StorageV1().VolumeAttachments().Delete(context.TODO(), volumeAttachment.Name, metav1.DeleteOptions{})
 		if err != nil {
@@ -416,10 +399,7 @@ func (kc *KubernetesPodController) cleanupForceDeletedPodResources(pod *corev1.P
 			return errors.Wrapf(err, "failed to delete volume attachment %q for force-deleted pod %q", volumeAttachment.Name, pod.Name)
 		}
 
-		vaLog.WithError(err).WithFields(logrus.Fields{
-			"controller_agent": controllerAgentName,
-			"pod":              pod.Name,
-		}).Info("Deleted volume attachment for force-deleted pod")
+		kc.logger.Infof("%v: deleted volume attachment %q for force-deleted pod %q", controllerAgentName, volumeAttachment.Name, pod.Name)
 	}
 
 	return nil
@@ -427,7 +407,7 @@ func (kc *KubernetesPodController) cleanupForceDeletedPodResources(pod *corev1.P
 
 // shouldDeleteVolumeAttachmentForForceDeletedPod checks whether the VolumeAttachment
 // associated with a force-deleted Pod should be deleted.
-func (kc *KubernetesPodController) shouldDeleteVolumeAttachmentForForceDeletedPod(log *logrus.Entry, pod *corev1.Pod, volumeAttachment *storagev1.VolumeAttachment) (bool, error) {
+func (kc *KubernetesPodController) shouldDeleteVolumeAttachmentForForceDeletedPod(pod *corev1.Pod, volumeAttachment *storagev1.VolumeAttachment) (bool, error) {
 	if !volumeAttachment.DeletionTimestamp.IsZero() {
 		return false, nil // Already marked for deletion.
 	}
@@ -438,10 +418,8 @@ func (kc *KubernetesPodController) shouldDeleteVolumeAttachmentForForceDeletedPo
 
 	persistentVolumeName := volumeAttachment.Spec.Source.PersistentVolumeName
 	if persistentVolumeName == nil {
-		log.WithFields(logrus.Fields{
-			"controller_agent": controllerAgentName,
-			"pod":              pod.Name,
-		}).Info("Volume attachment has no associated persistent volume, skipping cleanup for force-deleted pod")
+		kc.logger.Infof("%v: volume attachment %q has no associated persistent volume; skipping cleanup for force-deleted pod %q",
+			controllerAgentName, volumeAttachment.Name, pod.Name)
 		return false, nil // No persistent volume, let Kubernetes handle its lifecycle.
 	}
 
@@ -450,14 +428,10 @@ func (kc *KubernetesPodController) shouldDeleteVolumeAttachmentForForceDeletedPo
 		return false, err
 	}
 
-	pvLog := log.WithField("persistent_volume", persistentVolume.Name)
-
 	claimRef := persistentVolume.Spec.ClaimRef
 	if claimRef == nil {
-		pvLog.WithFields(logrus.Fields{
-			"controller_agent": controllerAgentName,
-			"pod":              pod.Name,
-		}).Info("Persistent volume has no claimRef, cleaning up volume attachment for force-deleted pod")
+		kc.logger.Infof("%v: persistent volume %q has no claimRef; cleaning up volume attachment %q for force-deleted pod %q",
+			controllerAgentName, persistentVolume.Name, volumeAttachment.Name, pod.Name)
 		return true, nil // No claim, safe to delete.
 	}
 
@@ -466,9 +440,9 @@ func (kc *KubernetesPodController) shouldDeleteVolumeAttachmentForForceDeletedPo
 		return false, err
 	}
 
-	if conflictingPod := kc.getPodWithConflictedAttachment(kc.logger, pods, pod); conflictingPod != nil {
-		pvLog.WithField("conflicting_pod", conflictingPod.Name).
-			Info("Found conflicting pod with attachment for volume, cleaning up volume attachment for force-deleted pod")
+	if conflictingPod := kc.getPodWithConflictedAttachment(pods, pod); conflictingPod != nil {
+		kc.logger.Infof("%v: found conflicting pod %q with attachment for volume %q; cleaning up volume attachment %q for force-deleted pod %q",
+			controllerAgentName, conflictingPod.Name, persistentVolume.Name, volumeAttachment.Name, pod.Name)
 		return true, nil // There are pods that require the volume and run on another node.
 	}
 
@@ -505,7 +479,7 @@ func isMultiAttachEvent(event *corev1.Event) bool {
 // getPodWithConflictedAttachment returns the first pod in Pending phase from the
 // given list of pods that has a multi-attach event (see isMultiAttachEvent) caused
 // by the specified conflictingPod
-func (kc *KubernetesPodController) getPodWithConflictedAttachment(log *logrus.Entry, pods []*corev1.Pod, conflictingPod *corev1.Pod) *corev1.Pod {
+func (kc *KubernetesPodController) getPodWithConflictedAttachment(pods []*corev1.Pod, conflictingPod *corev1.Pod) *corev1.Pod {
 	for _, pod := range pods {
 		if pod.DeletionTimestamp != nil {
 			continue
@@ -515,14 +489,9 @@ func (kc *KubernetesPodController) getPodWithConflictedAttachment(log *logrus.En
 			continue
 		}
 
-		pendingPodLog := log.WithFields(logrus.Fields{
-			"pending_pod":     pod.Name,
-			"conflicting_pod": conflictingPod.Name,
-		})
-
 		events, err := kc.ds.GetResourceEventList("Pod", pod.Name, pod.Namespace)
 		if err != nil {
-			pendingPodLog.WithError(err).Warn("Failed to get events for pod")
+			logrus.WithError(err).Warnf("%v: failed to get events for pod %v", controllerAgentName, pod.Name)
 			continue
 		}
 
@@ -536,7 +505,8 @@ func (kc *KubernetesPodController) getPodWithConflictedAttachment(log *logrus.En
 				return pod
 			}
 
-			pendingPodLog.Debug("Pod has multi-attach event not caused by conflicting pod, skipping cleanup")
+			logrus.Debugf("%s: pod %v has multi-attach event, but not caused by pod %v, skipping cleanup",
+				controllerAgentName, pod.Name, conflictingPod.Name)
 		}
 	}
 
@@ -571,8 +541,6 @@ func (kc *KubernetesPodController) handlePodDeletionIfNodeDown(pod *corev1.Pod, 
 		return nil
 	}
 
-	podLog := getLoggerForPod(kc.logger, pod)
-
 	isNodeDown, err := kc.ds.IsNodeDownOrDeleted(nodeID)
 	if err != nil {
 		return errors.Wrapf(err, "failed to evaluate Node %v for pod %v in handlePodDeletionIfNodeDown", nodeID, pod.Name)
@@ -592,7 +560,6 @@ func (kc *KubernetesPodController) handlePodDeletionIfNodeDown(pod *corev1.Pod, 
 		return err
 	}
 	for _, va := range volumeAttachments {
-		vaLog := podLog.WithField("volume_attachment", va.Name)
 		if va.DeletionTimestamp == nil {
 			err := kc.kubeClient.StorageV1().VolumeAttachments().Delete(context.TODO(), va.Name, metav1.DeleteOptions{})
 			if err != nil {
@@ -601,10 +568,10 @@ func (kc *KubernetesPodController) handlePodDeletionIfNodeDown(pod *corev1.Pod, 
 				}
 				return err
 			}
-			vaLog.Info("Deleted volume attachment for pod on downed node")
+			kc.logger.Infof("%v: deleted volume attachment %v for pod %v on downed node %v", controllerAgentName, va.Name, pod.Name, nodeID)
 		}
 		// wait the volumeattachment object to be deleted
-		vaLog.Info("Waiting for volume attachment for pod on downed node to be deleted")
+		kc.logger.Infof("%v: wait for volume attachment %v for pod %v on downed node %v to be deleted", controllerAgentName, va.Name, pod.Name, nodeID)
 		return nil
 	}
 
@@ -619,7 +586,7 @@ func (kc *KubernetesPodController) handlePodDeletionIfNodeDown(pod *corev1.Pod, 
 	if err != nil {
 		return errors.Wrapf(err, "failed to forcefully delete Pod %v on the downed Node %v in handlePodDeletionIfNodeDown", pod.Name, nodeID)
 	}
-	podLog.Info("Forcefully deleted pod on downed node")
+	kc.logger.Infof("%v: Forcefully deleted pod %v on downed node %v", controllerAgentName, pod.Name, nodeID)
 
 	return nil
 }
@@ -690,11 +657,9 @@ func (kc *KubernetesPodController) handlePodDeletionIfVolumeRequestRemount(pod *
 		return err
 	}
 
-	podLog := getLoggerForPod(kc.logger, pod)
-
 	isEndpointNetworkForRWXVolumeInSetting, err := kc.ds.IsEndpointNetworkForRWXVolumeInSetting()
 	if err != nil {
-		podLog.WithError(err).Warn("Failed to check if endpoint network is set for RWX volumes, assuming not")
+		kc.logger.WithError(err).Warn("Failed to check if endpoint network is set for RWX volumes, assuming not")
 	}
 
 	// Only delete pod which has startTime < vol.Status.RemountRequestAt AND timeNow > vol.Status.RemountRequestAt + delayDuration
@@ -720,11 +685,6 @@ func (kc *KubernetesPodController) handlePodDeletionIfVolumeRequestRemount(pod *
 			return err
 		}
 
-		volLog := podLog.WithFields(logrus.Fields{
-			"volume":                vol.Name,
-			"remount_delay_seconds": remountRequestDelayDuration.Seconds(),
-		})
-
 		// NFS clients can generally recover without a restart/remount when the NFS server restarts using the same Cluster IP.
 		// Endpoint-network RWX volumes continue to use the existing remount path because the replacement NFS server gets a new IP.
 		// For regular RWX volumes without endpoint network, add an extra gate before remounting the workload:
@@ -741,10 +701,8 @@ func (kc *KubernetesPodController) handlePodDeletionIfVolumeRequestRemount(pod *
 				continue
 			}
 
-			smLog := volLog.WithField("share_manager_pod", smPod.Name)
-
 			if smPod.Status.StartTime == nil {
-				smLog.Debug("Share-manager pod has no start time yet, skip remount check for workload pod")
+				kc.logger.Debugf("Share-manager pod %v/%v has no start time yet, skip remount check for workload pod %v", smPod.Namespace, smPod.Name, pod.Name)
 				continue
 			}
 
@@ -753,9 +711,9 @@ func (kc *KubernetesPodController) handlePodDeletionIfVolumeRequestRemount(pod *
 				continue
 			}
 
-			serving, err := kc.isShareManagerServing(kc.logger, vol.Name, smPod)
+			serving, err := kc.isShareManagerServing(vol.Name, smPod)
 			if err != nil {
-				smLog.WithError(err).Warn("Failed to verify serving state for share-manager pod, requeue workload pod")
+				kc.logger.WithError(err).Warnf("Failed to verify serving state for share-manager pod %v, requeue workload pod %v", smPod.Name, pod.Name)
 				kc.enqueuePodAfter(pod, remountRequestDelayDuration)
 				return nil
 			}
@@ -769,7 +727,7 @@ func (kc *KubernetesPodController) handlePodDeletionIfVolumeRequestRemount(pod *
 		timeNow := time.Now()
 		if podStartTime.Before(remountRequestedAt) {
 			if !timeNow.After(remountRequestedAt.Add(remountRequestDelayDuration)) {
-				volLog.Info("Delaying pod deletion until remount quiet window elapses")
+				kc.logger.Infof("Current time is not %v seconds after request remount, requeue the pod %v to handle it later", remountRequestDelayDuration.Seconds(), pod.GetName())
 				kc.enqueuePodAfter(pod, remountRequestDelayDuration)
 				return nil
 			}
@@ -781,7 +739,7 @@ func (kc *KubernetesPodController) handlePodDeletionIfVolumeRequestRemount(pod *
 			if err != nil && !datastore.ErrorIsNotFound(err) {
 				return err
 			}
-			volLog.Info("Deleted pod so that Kubernetes will handle remounting volume")
+			kc.logger.Infof("Deleted pod %v so that Kubernetes will handle remounting volume %v", pod.GetName(), vol.GetName())
 			return nil
 		}
 
@@ -790,14 +748,14 @@ func (kc *KubernetesPodController) handlePodDeletionIfVolumeRequestRemount(pod *
 	return nil
 }
 
-func (kc *KubernetesPodController) isShareManagerServing(log *logrus.Entry, volumeName string, pod *corev1.Pod) (bool, error) {
+func (kc *KubernetesPodController) isShareManagerServing(volumeName string, pod *corev1.Pod) (bool, error) {
 	client, err := engineapi.NewShareManagerClientByName(volumeName, pod)
 	if err != nil {
 		return false, err
 	}
 	defer func() {
 		if err := client.Close(); err != nil {
-			log.WithError(err).Warn("Failed to close share-manager client")
+			kc.logger.WithError(err).Warnf("Failed to close share-manager client for pod %v", pod.Name)
 		}
 	}()
 
@@ -819,7 +777,7 @@ func isOwnedByDeployment(pod *corev1.Pod) bool {
 }
 
 // enqueuePodChange determines if the pod requires processing based on whether the pod has a PV created by us (driver.longhorn.io)
-func (kc *KubernetesPodController) enqueuePodChange(obj interface{}) { //Edited
+func (kc *KubernetesPodController) enqueuePodChange(obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", obj, err))
@@ -847,22 +805,16 @@ func (kc *KubernetesPodController) enqueuePodChange(obj interface{}) { //Edited
 		return
 	}
 
-	podLog := getLoggerForPod(kc.logger, pod)
-
 	for _, v := range pod.Spec.Volumes {
 		if v.PersistentVolumeClaim == nil {
 			continue
 		}
-
-		pvcName := v.PersistentVolumeClaim.ClaimName
-		pvcLog := podLog.WithField("pvc", pvcName)
 
 		pvc, err := kc.ds.GetPersistentVolumeClaimRO(pod.Namespace, v.PersistentVolumeClaim.ClaimName)
 		if datastore.ErrorIsNotFound(err) {
 			continue
 		}
 		if err != nil {
-			pvcLog.WithError(err).Warn("Failed to get PersistentVolumeClaim while enqueuing pod")
 			utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", pvc, err))
 			return
 		}
@@ -872,9 +824,6 @@ func (kc *KubernetesPodController) enqueuePodChange(obj interface{}) { //Edited
 			continue
 		}
 		if err != nil {
-			pvcLog.WithField("persistent_volume", pvc.Spec.VolumeName).
-				WithError(err).
-				Warn("Failed to get PersistentVolume for PVC while enqueuing pod")
 			utilruntime.HandleError(fmt.Errorf("error getting Persistent Volume for PVC: %v", pvc))
 			return
 		}
@@ -891,7 +840,7 @@ func (kc *KubernetesPodController) getAssociatedPersistentVolume(pvc *corev1.Per
 	return kc.ds.GetPersistentVolumeRO(pvName)
 }
 
-func (kc *KubernetesPodController) getAssociatedVolumes(pod *corev1.Pod) ([]*longhorn.Volume, error) { //Edited
+func (kc *KubernetesPodController) getAssociatedVolumes(pod *corev1.Pod) ([]*longhorn.Volume, error) {
 	log := getLoggerForPod(kc.logger, pod)
 	var volumeList []*longhorn.Volume
 	for _, v := range pod.Spec.Volumes {
@@ -899,23 +848,18 @@ func (kc *KubernetesPodController) getAssociatedVolumes(pod *corev1.Pod) ([]*lon
 			continue
 		}
 
-		pvcName := v.PersistentVolumeClaim.ClaimName
-		pvcLog := log.WithField("pvc", pvcName)
-
 		pvc, err := kc.ds.GetPersistentVolumeClaimRO(pod.Namespace, v.PersistentVolumeClaim.ClaimName)
 		if datastore.ErrorIsNotFound(err) {
-			pvcLog.WithError(err).Warn("Cannot auto-delete pod when associated PersistentVolumeClaim is not found")
+			log.WithError(err).Warn("Cannot auto-delete Pod when the associated PersistentVolumeClaim is not found")
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
 
-		pvLog := pvcLog.WithField("persistent_volume", pvc.Spec.VolumeName)
-
 		pv, err := kc.getAssociatedPersistentVolume(pvc)
 		if datastore.ErrorIsNotFound(err) {
-			pvLog.WithError(err).Warn("Cannot auto-delete pod when associated PersistentVolume is not found")
+			log.WithError(err).Warn("Cannot auto-delete Pod when the associated PersistentVolume is not found")
 			continue
 		}
 		if err != nil {
@@ -923,11 +867,9 @@ func (kc *KubernetesPodController) getAssociatedVolumes(pod *corev1.Pod) ([]*lon
 		}
 
 		if pv.Spec.CSI != nil && pv.Spec.CSI.Driver == types.LonghornDriverName {
-			volLog := pvLog.WithField("volume", pv.Spec.CSI.VolumeHandle)
-
 			vol, err := kc.ds.GetVolume(pv.Spec.CSI.VolumeHandle)
 			if datastore.ErrorIsNotFound(err) {
-				volLog.WithError(err).Warn("Cannot auto-delete pod when associated Volume is not found")
+				log.WithError(err).Warn("Cannot auto-delete Pod when the associated Volume is not found")
 				continue
 			}
 			if err != nil {
