@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"testing"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 
 	. "gopkg.in/check.v1"
 
@@ -21,6 +23,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	fake "k8s.io/client-go/kubernetes/fake"
+
+	lhtypes "github.com/longhorn/go-common-libs/types"
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
@@ -2738,6 +2742,83 @@ func (s *NodeControllerSuite) TestLinkedCloneEviction(c *C) {
 			context.TODO(), "clone-replica", metav1.GetOptions{})
 		c.Assert(err, IsNil)
 		c.Assert(r.Spec.EvictionRequested, Equals, true)
+	}
+}
+
+type startingAtFixture struct {
+	ds        *datastore.DataStore
+	kube      *fake.Clientset
+	lh        *lhfake.Clientset
+	factories *util.InformerFactories
+}
+
+func newStartingAtFixture(t *testing.T) *startingAtFixture {
+	t.Helper()
+	previousSkipListerCheck := datastore.SkipListerCheck
+	datastore.SkipListerCheck = true
+	t.Cleanup(func() { datastore.SkipListerCheck = previousSkipListerCheck })
+
+	kube := fake.NewSimpleClientset() // nolint: staticcheck
+	lh := lhfake.NewSimpleClientset() // nolint: staticcheck
+	factories := util.NewInformerFactories(TestNamespace, kube, lh, controller.NoResyncPeriodFunc())
+	return &startingAtFixture{
+		ds:        datastore.NewDataStore(TestNamespace, lh, kube, apiextensionsfake.NewSimpleClientset(), factories), // nolint: staticcheck
+		kube:      kube,
+		lh:        lh,
+		factories: factories,
+	}
+}
+
+// TestSyncOrphansKeepsOrphansOfDiskWithUnknownDataStores covers longhorn/longhorn#14680: a disk whose replica data
+// stores are unknown, because the disk is not ready or the lookup failed, must not have its orphans treated as gone.
+// Deleting such an orphan while DataCleanable is True also deletes its replica data.
+func TestSyncOrphansKeepsOrphansOfDiskWithUnknownDataStores(t *testing.T) {
+	stat := &lhtypes.DiskStat{DiskID: "test-fsid", StorageMaximum: 100 << 30, StorageAvailable: 90 << 30, Type: "ext4"}
+	for _, tc := range []struct {
+		name      string
+		collected *monitor.CollectedDiskInfo
+		deleted   bool
+	}{
+		{name: "ready disk without the orphaned data store", deleted: true,
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, stat,
+				map[string]string{}, TestInstanceManagerName, "", "")},
+		{name: "ready disk with the orphaned data store",
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, stat,
+				map[string]string{monitor.TestOrphanedReplicaDirectoryName: ""}, TestInstanceManagerName, "", "")},
+		{name: "ready disk whose data store lookup failed",
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, stat,
+				nil, TestInstanceManagerName, "", "")},
+		{name: "not ready disk",
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, nil,
+				map[string]string{}, TestInstanceManagerName, string(longhorn.DiskConditionReasonNoDiskInfo), "disk config missing")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartingAtFixture(t)
+			nc := &NodeController{
+				baseController: newBaseController("test-sync-orphans", logrus.StandardLogger()),
+				ds:             f.ds,
+				controllerID:   TestNode1,
+				eventRecorder:  record.NewFakeRecorder(100),
+			}
+			t.Cleanup(nc.queue.ShutDown)
+			orphan := DefaultOrphanTestNode1.DeepCopy()
+			orphan.Labels = types.GetOrphanLabelsForOrphanedDirectory(TestNode1, TestDiskID1)
+			orphan.Status.Conditions = []longhorn.Condition{
+				{Type: longhorn.OrphanConditionTypeDataCleanable, Status: longhorn.ConditionStatusTrue},
+			}
+			require.NoError(t, f.lh.Tracker().Add(orphan))
+			require.NoError(t, f.factories.LhInformerFactory.Longhorn().V1beta2().Orphans().Informer().GetIndexer().Add(orphan.DeepCopy()))
+			node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+
+			require.NoError(t, nc.syncOrphans(node, map[string]*monitor.CollectedDiskInfo{TestDiskID1: tc.collected}))
+
+			_, err := f.lh.LonghornV1beta2().Orphans(TestNamespace).Get(context.TODO(), orphan.Name, metav1.GetOptions{})
+			if tc.deleted {
+				require.True(t, apierrors.IsNotFound(err), "the orphan of a data store gone from a ready disk must be deleted")
+				return
+			}
+			require.NoError(t, err, "the orphan must be kept")
+		})
 	}
 }
 
