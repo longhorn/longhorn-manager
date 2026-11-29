@@ -164,8 +164,8 @@ github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0
 github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
 github.com/liggitt/tabwriter v0.0.0-20181228230101-89fcab3d43de h1:9TO3cAIGXtEhnIaL+V+BEER86oLrvS+kWobKpbJuye0=
 github.com/liggitt/tabwriter v0.0.0-20181228230101-89fcab3d43de/go.mod h1:zAbeS9B/r2mtpb6U+EI2rYA5OAXxsYw6wTamcNW+zcE=
-github.com/longhorn/backing-image-manager v1.12.1 h1:ap83VpOun/vc+GaFpG0xE8NKR5xhJWddyyEaMuE97q8=
-github.com/longhorn/backing-image-manager v1.12.1/go.mod h1:nkHw/fmieMGyB9uwgKP62c6OlIYzSEUdqDlz1ELiB+M=
+github.com/longhorn/backing-image-manager v1.12.2 h1:2tMtrdN1NAol9NLwEvPblUqnOZ+ei7DVku8pYEUUK0w=
+github.com/longhorn/backing-image-manager v1.12.2/go.mod h1:yDOJQVvkMTZLXoKz8F1uXhHC6FVOcTIW2rYVUGiFbUM=
 github.com/longhorn/backupstore v0.0.0-20261023052728-3d3f7521be06 h1:bfAmHxo33BxTGoJ1LfrbOnVFOVP8HO/5Mha21wI6Fvs=
 github.com/longhorn/backupstore v0.0.0-20261023052728-3d3f7521be06/go.mod h1:c9IJkd5rbv3XUCyCSG8U4k2KLerdtW8/KTTUHwoW4UI=
 github.com/longhorn/beszel v0.16.2-0.20260114090315-332709c32c7d h1:Fu1U1CyaxN42AItajvTu4iKdyjOJitKIu0NtQc1jye8=
