@@ -12,12 +12,57 @@ import (
 )
 
 func GetDeviceTypeOf(mountPath string) (string, error) {
-	devicePath, err := lhns.FindBlockDeviceForPath(mountPath)
+	result, err := lhns.RunFunc(func() (any, error) {
+		resolvedPath, err := filepath.EvalSymlinks(mountPath)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to resolve disk path %s", mountPath)
+		}
+		// /proc/mounts follows the main thread, which remains in the container.
+		return getDevicePathOf(resolvedPath, "/proc/thread-self/mounts")
+	}, 0)
 	if err != nil {
 		return "", err
 	}
 
+	devicePath, ok := result.(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected device path result for %s: %T", mountPath, result)
+	}
 	return GetBlockDeviceType(devicePath)
+}
+
+func getDevicePathOf(mountPath, procMountPath string) (string, error) {
+	content, err := os.ReadFile(procMountPath)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to read mount file %s", procMountPath)
+	}
+
+	mountPath = filepath.Clean(mountPath)
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	devicePath := ""
+	longestMountPointLength := 0
+	for _, line := range strings.Split(string(content), "\n") {
+		// device mountpoint filesystemtype options dump pass
+		fields := strings.FieldsFunc(line, func(r rune) bool {
+			return r == ' ' || r == '\t'
+		})
+		if len(fields) < 2 {
+			continue
+		}
+		mountPoint := filepath.Clean(unescape.Replace(fields[1]))
+		if mountPath != mountPoint && !strings.HasPrefix(mountPath, strings.TrimSuffix(mountPoint, "/")+"/") {
+			continue
+		}
+		if len(mountPoint) > longestMountPointLength {
+			// Classify the mounted device itself, including RAID and LVM devices.
+			devicePath = unescape.Replace(fields[0])
+			longestMountPointLength = len(mountPoint)
+		}
+	}
+	if devicePath == "" {
+		return "", fmt.Errorf("cannot find device path of %v", mountPath)
+	}
+	return devicePath, nil
 }
 
 func GetBlockDeviceType(devicePath string) (string, error) {
