@@ -463,3 +463,79 @@ func TestIsSameImageReference(t *testing.T) {
 		assert.Equal(t, tt.expect, isSameImageReference(tt.running, tt.target), name)
 	}
 }
+
+// TestEngineFrontendReadsUseInformerCache covers longhorn/longhorn#14679: EngineFrontend reads must come from the
+// informer cache like every other Longhorn resource. Each running EngineFrontend's monitor reads its object every
+// sync, so reading from the API server put a GET per EngineFrontend every few seconds on the control plane.
+func TestEngineFrontendReadsUseInformerCache(t *testing.T) {
+	const (
+		namespace  = "longhorn-system"
+		volumeName = "volume"
+	)
+	cached := &longhorn.EngineFrontend{
+		ObjectMeta: metav1.ObjectMeta{Name: "volume-ef", Namespace: namespace, Labels: types.GetVolumeLabels(volumeName)},
+	}
+
+	// The API server has no EngineFrontend, so only a read from the cache finds it.
+	lhClient := lhfake.NewSimpleClientset() // nolint: staticcheck
+	factory := lhinformerfactory.NewSharedInformerFactory(lhClient, 0)
+	engineFrontendInformer := factory.Longhorn().V1beta2().EngineFrontends()
+	require.NoError(t, engineFrontendInformer.Informer().GetIndexer().Add(cached))
+	ds := &DataStore{namespace: namespace, lhClient: lhClient, engineFrontendLister: engineFrontendInformer.Lister()}
+
+	t.Run("get", func(t *testing.T) {
+		ef, err := ds.GetEngineFrontendRO(cached.Name)
+		require.NoError(t, err)
+		assert.Same(t, cached, ef)
+
+		ef, err = ds.GetEngineFrontend(cached.Name)
+		require.NoError(t, err)
+		assert.NotSame(t, cached, ef, "GetEngineFrontend must return a copy of the cached object")
+	})
+
+	t.Run("list by volume", func(t *testing.T) {
+		efs, err := ds.ListEngineFrontendsByVolumeRO(volumeName)
+		require.NoError(t, err)
+		require.Len(t, efs, 1)
+		assert.Same(t, cached, efs[0])
+	})
+
+	t.Run("list", func(t *testing.T) {
+		efs, err := ds.ListEngineFrontends()
+		require.NoError(t, err)
+		require.Contains(t, efs, cached.Name)
+		assert.NotSame(t, cached, efs[cached.Name], "ListEngineFrontends must return copies of the cached objects")
+	})
+}
+
+func TestGetVolumeCurrentEngineFrontendDoesNotPromoteCachedEngineFrontend(t *testing.T) {
+	const namespace = "longhorn-system"
+	volume := &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: "volume", Namespace: namespace},
+		Spec:       longhorn.VolumeSpec{DataEngine: longhorn.DataEngineTypeV2, NodeID: "target-node"},
+		Status:     longhorn.VolumeStatus{CurrentNodeID: "target-node"},
+	}
+	// No EngineFrontend is active, so selection falls back to node matching,
+	// which promotes the picked EngineFrontend.
+	cachedEF := &longhorn.EngineFrontend{
+		ObjectMeta: metav1.ObjectMeta{Name: "target-ef", Namespace: namespace, Labels: types.GetVolumeLabels(volume.Name)},
+		Spec:       longhorn.EngineFrontendSpec{InstanceSpec: longhorn.InstanceSpec{NodeID: "target-node"}},
+	}
+	factory := lhinformerfactory.NewSharedInformerFactory(lhfake.NewSimpleClientset(), 0) // nolint: staticcheck
+	engineFrontendInformer := factory.Longhorn().V1beta2().EngineFrontends()
+	volumeInformer := factory.Longhorn().V1beta2().Volumes()
+	require.NoError(t, engineFrontendInformer.Informer().GetIndexer().Add(cachedEF))
+	require.NoError(t, volumeInformer.Informer().GetIndexer().Add(volume))
+	ds := &DataStore{namespace: namespace, engineFrontendLister: engineFrontendInformer.Lister(), volumeLister: volumeInformer.Lister()}
+
+	ef, err := ds.GetVolumeCurrentEngineFrontend(volume.Name)
+	require.NoError(t, err)
+	assert.Equal(t, cachedEF.Name, ef.Name)
+	assert.NotSame(t, cachedEF, ef)
+	assert.True(t, ef.Spec.Active)
+	assert.False(t, cachedEF.Spec.Active, "selection must not promote the informer object")
+
+	efs, err := ds.ListEngineFrontends()
+	require.NoError(t, err)
+	assert.False(t, efs[cachedEF.Name].Spec.Active, "readers of the cache must not see the in-memory promotion")
+}
