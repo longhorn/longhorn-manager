@@ -64,14 +64,18 @@ const (
 	ValueFloatRangeMinimum = "minimum"
 	ValueFloatRangeMaximum = "maximum"
 
-	// SpdkDefaultIobufLargePoolSize is SPDK's built-in default large_pool_count. A
-	// data-engine-iobuf-large-pool-size value not greater than this is a no-op (SPDK
-	// keeps its default), so only a larger value is passed through to override it.
-	SpdkDefaultIobufLargePoolSize = 1024
+	// DefaultIobufLargePoolSize is Longhorn's default data-engine-iobuf-large-pool-size.
+	// BuiltinIobufLargePoolSize is SPDK's built-in default large_pool_count; a
+	// value not greater than it is a no-op (SPDK keeps its default), so only a larger
+	// value is passed through to override it.
+	DefaultIobufLargePoolSize = 6144
+	BuiltinIobufLargePoolSize = 1024
 
-	// SpdkDefaultIobufSmallPoolSize is SPDK's built-in default small_pool_count. A
-	// data-engine-iobuf-small-pool-size value not greater than this is a no-op.
-	SpdkDefaultIobufSmallPoolSize = 8192
+	// DefaultIobufSmallPoolSize is Longhorn's default data-engine-iobuf-small-pool-size.
+	// BuiltinIobufSmallPoolSize is SPDK's built-in default small_pool_count; a
+	// value not greater than it is a no-op.
+	DefaultIobufSmallPoolSize = 8192
+	BuiltinIobufSmallPoolSize = 8192
 )
 
 type SettingName string
@@ -173,6 +177,7 @@ const (
 	SettingNameDataEngineLogFlags                                       = SettingName("data-engine-log-flags")
 	SettingNameDataEngineInterruptModeEnabled                           = SettingName("data-engine-interrupt-mode-enabled")
 	SettingNameDataEngineCPUIsolationEnabled                            = SettingName("data-engine-cpu-isolation-enabled")
+	SettingNameDataEngineDedicatedMainCoreEnabled                       = SettingName("data-engine-dedicated-main-core-enabled")
 	SettingNameFreezeFilesystemForSnapshot                              = SettingName("freeze-filesystem-for-snapshot")
 	SettingNameAutoCleanupSnapshotWhenDeleteBackup                      = SettingName("auto-cleanup-when-delete-backup")
 	SettingNameAutoCleanupSnapshotAfterOnDemandBackupCompleted          = SettingName("auto-cleanup-snapshot-after-on-demand-backup-completed")
@@ -305,6 +310,7 @@ var (
 		SettingNameSnapshotDataIntegrity,
 		SettingNameDataEngineInterruptModeEnabled,
 		SettingNameDataEngineCPUIsolationEnabled,
+		SettingNameDataEngineDedicatedMainCoreEnabled,
 		SettingNameReplicaDiskSoftAntiAffinity,
 		SettingNameAllowEmptyNodeSelectorVolume,
 		SettingNameAllowEmptyDiskSelectorVolume,
@@ -476,6 +482,7 @@ var (
 		SettingNameDataEngineLogFlags:                                       SettingDefinitionDataEngineLogFlags,
 		SettingNameDataEngineInterruptModeEnabled:                           SettingDefinitionDataEngineInterruptModeEnabled,
 		SettingNameDataEngineCPUIsolationEnabled:                            SettingDefinitionDataEngineCPUIsolationEnabled,
+		SettingNameDataEngineDedicatedMainCoreEnabled:                       SettingDefinitionDataEngineDedicatedMainCoreEnabled,
 		SettingNameReplicaDiskSoftAntiAffinity:                              SettingDefinitionReplicaDiskSoftAntiAffinity,
 		SettingNameAllowEmptyNodeSelectorVolume:                             SettingDefinitionAllowEmptyNodeSelectorVolume,
 		SettingNameAllowEmptyDiskSelectorVolume:                             SettingDefinitionAllowEmptyDiskSelectorVolume,
@@ -1254,7 +1261,8 @@ var (
 		DisplayName: "Concurrent Automatic Engine Upgrade Per Node Limit",
 		Description: "This setting controls how Longhorn automatically upgrades volumes' engines after upgrading Longhorn manager. " +
 			"The value of this setting specifies the maximum number of engines per node that are allowed to upgrade to the default engine image at the same time. " +
-			"If the value is 0, Longhorn will not automatically upgrade volumes' engines to default version.",
+			"If the value is 0, Longhorn will not automatically upgrade volumes' engines to default version. " +
+			"This setting applies only to the V1 Data Engine. V2 Data Engine volumes are upgraded per node through the instance manager upgrade.",
 		Category:           SettingCategoryGeneral,
 		Type:               SettingTypeInt,
 		Required:           true,
@@ -1306,10 +1314,12 @@ var (
 			"If it's hard to estimate the usage now, you can leave it with the default value, which is 12%. Then you can tune it when there is no running workload using Longhorn volumes. \n\n" +
 			"WARNING: \n\n" +
 			"  - Value 0 means unsetting CPU requests for instance manager pods. \n\n" +
-			"  - Considering the possible new instance manager pods in the further system upgrade, this float value ranges from 0 to 40. \n\n" +
+			"  - Considering the possible new instance manager pods in the further system upgrade, this float value ranges from 0 to 50. \n\n" +
 			"  - One more set of instance manager pods may need to be deployed when the Longhorn system is upgraded. If current available CPUs of the nodes are not enough for the new instance manager pods, you need to detach the volumes using the oldest instance manager pods so that Longhorn can clean up the old pods automatically and release the CPU resources. And the new pods with the latest instance manager image will be launched then. \n\n" +
 			"  - This global setting will be ignored for a node if the field \"InstanceManagerCPURequest\" on the node is set. \n\n" +
-			"  - After this setting is changed, the instance manager pod using this global setting will be automatically restarted without instances running on the instance manager. \n\n" +
+			"  - After this setting is changed, the instance manager pod using this global setting will be automatically restarted without instances running on the instance manager. " +
+			"For the V1 Data Engine on nodes running Kubernetes v1.35 or later, the CPU request of a running instance manager pod is resized in place instead, without restarting the pod or interrupting its instances. " +
+			"The pod is still restarted when the change sets or removes the CPU request (changing the value from or to 0), or when the resize cannot be performed. \n\n" +
 			"  - For the V2 Data Engine, the Storage Performance Development Kit (SPDK) target daemon inside each instance manager pod uses one or more dedicated CPU cores. " +
 			"It is necessary that the effective instance manager pod CPU request reserve at least as many CPU cores as configured by the V2 Data Engine CPU Mask based on the node's allocatable CPU capacity. " +
 			"For example, reserving 2 CPU cores on a node with 8 allocatable CPUs requires an effective CPU request of at least 25% or 2 CPU cores. " +
@@ -1323,7 +1333,7 @@ var (
 		Default:            fmt.Sprintf("{%q:\"12\",%q:\"12\"}", longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2),
 		ValueFloatRange: map[string]float64{
 			ValueFloatRangeMinimum: 0,
-			ValueFloatRangeMaximum: 40,
+			ValueFloatRangeMaximum: 50,
 		},
 	}
 
@@ -1882,18 +1892,18 @@ var (
 	SettingDefinitionDataEngineIobufLargePoolSize = SettingDefinition{
 		DisplayName: "Data Engine iobuf Large Pool Size",
 		Description: "Applies only to the V2 Data Engine. Sets the SPDK iobuf large buffer pool size (`large_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
-			"  - `1024` (default): SPDK's built-in default `large_pool_count`; behavior is unchanged. \n\n" +
-			"  - A larger value relieves NVMe-oF TCP large-buffer exhaustion (the `large_pool` `retry` / `NEED_BUFFER` stalls) under heavy mixed read/write workloads whose I/O size exceeds the iobuf small buffer size (8 KiB), e.g. 16 KiB database pages. Values not greater than 1024 keep the SPDK default. \n\n" +
-			"  - Larger values consume more hugepage memory: each large buffer is 132 KiB, so the large pool uses `large_pool_count x 132 KiB` (1024 -> 132 MiB, 4096 -> 528 MiB, 16384 -> ~2 GiB). This comes out of the SPDK target's fixed `Data Engine Memory Size` budget, so raise that setting accordingly or fewer volumes will fit per node. \n\n" +
+			"  - `6144` (default): allocates 792 MiB (`6144 x 132 KiB`) from the default `2048` MiB `Data Engine Memory Size` budget, relieving NVMe-oF TCP large-buffer exhaustion (`large_pool` `retry` / `NEED_BUFFER` stalls) on 1-NUMA and 2-NUMA nodes under heavy workloads (> 8 KiB I/O) and concurrent replica rebuilds. \n\n" +
+			"  - `1024` (minimum): SPDK's built-in default `large_pool_count` (132 MiB). \n\n" +
+			"  - Each large buffer consumes 132 KiB (`1024` -> 132 MiB, `4096` -> 528 MiB, `6144` -> 792 MiB, `16384` -> ~2 GiB) from `Data Engine Memory Size`. Because SPDK allocates `large_pool` as one contiguous block within a single NUMA node while Linux divides system-wide huge pages evenly across NUMA nodes, hosts with 4 or more NUMA nodes (for example, `2048` MiB split into `512` MiB per NUMA node) or a reduced `Data Engine Memory Size` must either increase `Data Engine Memory Size` and host huge pages or lower this setting toward `1024` so `spdk_tgt` can start. \n\n" +
 			"  - Changing this setting recreates Instance Manager pods that have no running instances, so the new pool size takes effect.",
 		Category:           SettingCategoryDangerZone,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
-		Default:            fmt.Sprintf("{%q:\"%v\"}", longhorn.DataEngineTypeV2, SpdkDefaultIobufLargePoolSize),
+		Default:            fmt.Sprintf("{%q:\"%v\"}", longhorn.DataEngineTypeV2, DefaultIobufLargePoolSize),
 		ValueIntRange: map[string]int{
-			ValueIntRangeMinimum: SpdkDefaultIobufLargePoolSize,
+			ValueIntRangeMinimum: BuiltinIobufLargePoolSize,
 		},
 	}
 
@@ -1909,9 +1919,9 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
-		Default:            fmt.Sprintf("{%q:\"%v\"}", longhorn.DataEngineTypeV2, SpdkDefaultIobufSmallPoolSize),
+		Default:            fmt.Sprintf("{%q:\"%v\"}", longhorn.DataEngineTypeV2, DefaultIobufSmallPoolSize),
 		ValueIntRange: map[string]int{
-			ValueIntRangeMinimum: SpdkDefaultIobufSmallPoolSize,
+			ValueIntRangeMinimum: BuiltinIobufSmallPoolSize,
 		},
 	}
 
@@ -1977,6 +1987,21 @@ var (
 			"  - When applying the setting, Longhorn will try to restart all V2 instance-manager pods if all volumes are detached and eventually restart the instance manager pod without instances running on the instance manager. \n\n" +
 			"  - In polling mode, this value can be overridden per Instance Manager via `Spec.DataEngineSpec.V2.CPUIsolationEnabled` " +
 			"(set to `\"true\"` or `\"false\"` on a specific instance manager to force the value on that node; leave empty to inherit this setting). \n\n",
+		Category:           SettingCategoryDangerZone,
+		Type:               SettingTypeBool,
+		Required:           true,
+		ReadOnly:           false,
+		DataEngineSpecific: true,
+		Default:            fmt.Sprintf("{%q:\"true\"}", longhorn.DataEngineTypeV2),
+	}
+
+	SettingDefinitionDataEngineDedicatedMainCoreEnabled = SettingDefinition{
+		DisplayName: "Enable Dedicated Main Core for Data Engine",
+		Description: "Applies only to the V2 Data Engine. Specifies whether the first (lowest-numbered) core of the Storage Performance Development Kit (SPDK) target daemon's CPU cores is dedicated to the admin (main) reactor, which handles management RPCs. \n\n" +
+			"  - `true` (default): The admin reactor runs alone on the first core, and the I/O pollers (the NVMe-oF target poll groups and the ublk target) run on the other cores. \n\n" +
+			"  - `false`: The I/O pollers run on every assigned core, and the admin reactor shares the first core with them. In polling mode, every assigned core spins at 100% regardless of load, so dedicating a core reserves a full CPU core that serves no I/O. Disabling this setting keeps that core available for I/O (for example, when 2 cores are assigned). \n\n" +
+			"  - With a single assigned core, the admin reactor always shares the core, regardless of this setting. \n\n" +
+			"  - Changing this setting recreates Instance Manager pods that have no running instances so the change can take effect.",
 		Category:           SettingCategoryDangerZone,
 		Type:               SettingTypeBool,
 		Required:           true,
