@@ -380,16 +380,16 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 			continue
 		}
 
+		// The replica data stores only feed orphan detection, so failing to list them must neither skip the disk,
+		// which would publish the placeholder entry without a disk stat, nor report a disk with a valid config and
+		// stat as not ready. The orphaned set is left nil so that the node controller keeps the existing orphans.
 		replicaDataStores, err := m.getReplicaDataStoresHandler(disk.Type, node, diskName, diskConfig.DiskUUID, disk.Path, string(disk.DiskDriver), diskServiceClient)
 		if err != nil {
 			m.logger.WithError(err).Warnf("Failed to get replica data stores for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
-			continue
-		}
-
-		orphanedReplicaDataStores, err = m.getOrphanedReplicaDataStores(disk.Type, diskConfig.DiskUUID, disk.Path, replicaDataStores)
-		if err != nil {
+			orphanedReplicaDataStores = nil
+		} else if orphanedReplicaDataStores, err = m.getOrphanedReplicaDataStores(disk.Type, diskConfig.DiskUUID, disk.Path, replicaDataStores); err != nil {
 			m.logger.WithError(err).Warnf("Failed to get orphaned replica data stores for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
-			continue
+			orphanedReplicaDataStores = nil
 		}
 
 		diskInfoMap[diskName] = NewDiskInfo(diskConfig.DiskName, diskConfig.DiskUUID, disk.Path, diskConfig.DiskDriver, nodeOrDiskEvicted, stat,

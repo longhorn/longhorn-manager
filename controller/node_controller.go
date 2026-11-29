@@ -1570,8 +1570,16 @@ func (nc *NodeController) syncOrphans(node *longhorn.Node, collectedDataInfo map
 	}
 
 	for diskName, diskInfo := range collectedDataInfo {
-		newOrphanedReplicaDataStores, missingOrphanedReplicaDataStores :=
-			nc.getNewAndMissingOrphanedReplicaDataStores(diskName, diskInfo.DiskUUID, diskInfo.Path, diskInfo.OrphanedReplicaDataStores)
+		// The replica data stores are unknown when the disk is not ready or when the disk monitor failed to list them
+		// (nil set). Diffing against them would treat every existing orphan of the disk as missing and delete it
+		// while DataCleanable is still True, which also deletes its data. Only the setting-based cleanup in
+		// deleteOrphansForReplicaDataStore runs for such a disk. It removes the orphans of a not ready disk once
+		// DataCleanable turns False, which keeps the data.
+		newOrphanedReplicaDataStores, missingOrphanedReplicaDataStores := map[string]string{}, map[string]string{}
+		if diskInfo.Condition == nil && diskInfo.OrphanedReplicaDataStores != nil {
+			newOrphanedReplicaDataStores, missingOrphanedReplicaDataStores =
+				nc.getNewAndMissingOrphanedReplicaDataStores(diskName, diskInfo.DiskUUID, diskInfo.Path, diskInfo.OrphanedReplicaDataStores)
+		}
 
 		if err := nc.createOrphansForReplicaDataStore(node, diskName, diskInfo, newOrphanedReplicaDataStores); err != nil {
 			return errors.Wrapf(err, "failed to create orphans for disk %v", diskName)
