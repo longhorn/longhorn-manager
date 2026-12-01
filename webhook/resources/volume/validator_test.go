@@ -446,3 +446,75 @@ func TestValidateExpansionSizeV2EncryptedHeader(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateRestoreEncryption checks that a backup of an encrypted volume cannot be
+// restored to an unencrypted volume. The backup contains the LUKS2 header, so such a
+// restore would never complete and the volume would be stuck attached.
+func TestValidateRestoreEncryption(t *testing.T) {
+	encryptedBackup := &longhorn.Backup{
+		ObjectMeta: metav1.ObjectMeta{Name: mutatorTestBackupName, Namespace: mutatorTestNamespace},
+		Status: longhorn.BackupStatus{
+			Labels: map[string]string{types.LonghornLabelVolumeEncrypted: types.LonghornLabelValueEnabled},
+		},
+	}
+	unencryptedBackup := &longhorn.Backup{
+		ObjectMeta: metav1.ObjectMeta{Name: mutatorTestBackupName, Namespace: mutatorTestNamespace},
+	}
+
+	testCases := []struct {
+		name       string
+		backups    []*longhorn.Backup
+		fromBackup string
+		encrypted  bool
+		wantErr    bool
+	}{
+		{
+			name: "volume not restored from a backup is accepted",
+		},
+		{
+			name:       "encrypted backup restored to an unencrypted volume is rejected",
+			backups:    []*longhorn.Backup{encryptedBackup},
+			fromBackup: mutatorTestBackupURL,
+			wantErr:    true,
+		},
+		{
+			name:       "encrypted backup restored to an encrypted volume is accepted",
+			backups:    []*longhorn.Backup{encryptedBackup},
+			fromBackup: mutatorTestBackupURL,
+			encrypted:  true,
+		},
+		{
+			name:       "unencrypted backup restored to an unencrypted volume is accepted",
+			backups:    []*longhorn.Backup{unencryptedBackup},
+			fromBackup: mutatorTestBackupURL,
+		},
+		{
+			name:       "missing backup is rejected",
+			fromBackup: mutatorTestBackupURL,
+			wantErr:    true,
+		},
+		{
+			name:       "invalid backup URL is rejected",
+			fromBackup: "invalid-url",
+			wantErr:    true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &volumeValidator{ds: newMutatorTestDataStore(t, tc.backups...)}
+			err := v.validateRestoreEncryption(&longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: "restored-vol", Namespace: mutatorTestNamespace},
+				Spec: longhorn.VolumeSpec{
+					FromBackup: tc.fromBackup,
+					Encrypted:  tc.encrypted,
+				},
+			})
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
