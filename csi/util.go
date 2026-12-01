@@ -414,6 +414,14 @@ func ensureMountPoint(path string, mounter mount.Interface) (bool, error) {
 	}
 
 	IsCorruptedMnt := mount.IsCorruptedMnt(err)
+	if err != nil && !IsCorruptedMnt {
+		return false, err
+	}
+	if !isMnt && !IsCorruptedMnt {
+		// A plain directory is on the node filesystem. Only probe a mounted filesystem.
+		_, err := ensureDirectory(path)
+		return false, err
+	}
 	if !IsCorruptedMnt {
 		logrus.Infof("Mount point %v try opening and syncing dir to make sure it's healthy", path)
 		if err := syncMountPointDirectory(path); err != nil {
@@ -564,10 +572,60 @@ func unmountAndCleanupMountPoint(path string, mounter mount.Interface) error {
 		return errors.Wrapf(err, "failed to stat mount point %v", path)
 	}
 	logrus.WithField("fileMode", info.Mode().String()).Debugf("Mount point %v exists, removing the file", path)
-	if err := os.Remove(path); err != nil {
+	err = os.Remove(path)
+	if info.IsDir() && errors.Is(err, unix.ENOTEMPTY) {
+		removed, cleanupErr := removeStaleMountPointProbe(path, mounter)
+		if cleanupErr != nil {
+			return errors.Wrapf(cleanupErr, "failed to clean up stale mount probe at %v", path)
+		}
+		if removed {
+			err = os.Remove(path)
+		}
+	}
+	if err != nil && !os.IsNotExist(err) {
 		return errors.Wrapf(err, "failed to remove mount point %v", path)
 	}
 	return nil
+}
+
+func removeStaleMountPointProbe(targetPath string, mounter mount.Interface) (bool, error) {
+	// An unmount may have exposed another mount layer. Only clean up the underlying directory.
+	isMounted, err := mounter.IsMountPoint(targetPath)
+	if err != nil || isMounted {
+		return false, err
+	}
+
+	dir, err := os.OpenRoot(targetPath)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if err := dir.Close(); err != nil {
+			logrus.WithError(err).Warnf("Failed to close mount point %v", targetPath)
+		}
+	}()
+
+	probe := tempTestMountPointValidStatusFile
+	probePath := path.Join(targetPath, probe)
+	info, err := dir.Lstat(probe)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// Older drivers wrote the probe's own path as its contents.
+	if !info.Mode().IsRegular() || info.Size() != int64(len(probePath)) {
+		return false, nil
+	}
+	content, err := dir.ReadFile(probe)
+	if err != nil || string(content) != probePath {
+		return false, err
+	}
+	if err := dir.Remove(probe); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // isBlockDevice return true if volumePath file is a block device, false otherwise.

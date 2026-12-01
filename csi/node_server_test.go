@@ -22,6 +22,31 @@ import (
 	longhornclient "github.com/longhorn/longhorn-manager/client"
 )
 
+func TestNodePublishAndUnpublishRejectAnInFlightTarget(t *testing.T) {
+	ns := &NodeServer{log: logrus.NewEntry(logrus.New())}
+	target := filepath.Join(t.TempDir(), "mount")
+	ns.publishTargets.Store(target, struct{}{})
+	ctx := context.Background()
+
+	_, err := ns.NodePublishVolume(ctx, &csipb.NodePublishVolumeRequest{
+		VolumeId:          "volume",
+		TargetPath:        target + "/.",
+		StagingTargetPath: filepath.Join(t.TempDir(), "stage"),
+		VolumeCapability:  &csipb.VolumeCapability{},
+	})
+	if status.Code(err) != codes.Aborted {
+		t.Fatalf("NodePublishVolume returned %v, want Aborted", err)
+	}
+
+	_, err = ns.NodeUnpublishVolume(ctx, &csipb.NodeUnpublishVolumeRequest{
+		VolumeId:   "volume",
+		TargetPath: target,
+	})
+	if status.Code(err) != codes.Aborted {
+		t.Fatalf("NodeUnpublishVolume returned %v, want Aborted", err)
+	}
+}
+
 func TestNodeRequestLogsStripSecrets(t *testing.T) {
 	const secret = "sentinel-csi-secret-value"
 
