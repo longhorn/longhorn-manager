@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1070,6 +1071,76 @@ func TestTermsToCSITopology(t *testing.T) {
 
 	if topologies = termsToCSITopology(nil); len(topologies) != 0 {
 		t.Errorf("expected no entries for nil terms, got %+v", topologies)
+	}
+}
+
+func TestPinToDomain(t *testing.T) {
+	zoneKey := types.KubernetesTopologyZoneLabelKey
+	regionKey := types.KubernetesTopologyRegionLabelKey
+	hostnameKey := corev1.LabelHostname
+	customKey := "node-role.kubernetes.io/storage"
+
+	testCases := map[string]struct {
+		topology []*csi.Topology
+		terms    []longhornclient.VolumeTopologyTerm
+		expected []map[string]string
+	}{
+		"zonal keeps the allowed custom key": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a"}},
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-b"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Zone: "zone-a"}},
+			expected: []map[string]string{{customKey: "true", zoneKey: "zone-a"}},
+		},
+		"zonal drops the hostname": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a", regionKey: "region-1", hostnameKey: "node-1"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Zone: "zone-a", Region: "region-1"}},
+			expected: []map[string]string{{customKey: "true", zoneKey: "zone-a", regionKey: "region-1"}},
+		},
+		"regional drops the zone and the hostname": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a", regionKey: "region-1", hostnameKey: "node-1"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Region: "region-1"}},
+			expected: []map[string]string{{customKey: "true", regionKey: "region-1"}},
+		},
+		"retry picks the first entry inside the stored domain": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a"}},
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-b"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Zone: "zone-b"}},
+			expected: []map[string]string{{customKey: "true", zoneKey: "zone-b"}},
+		},
+		"no entry inside the domain falls back to the domain keys": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Zone: "zone-b"}},
+			expected: []map[string]string{{zoneKey: "zone-b"}},
+		},
+		"multiple terms are returned as they are": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Zone: "zone-a"}, {Zone: "zone-b"}},
+			expected: []map[string]string{{zoneKey: "zone-a"}, {zoneKey: "zone-b"}},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			var segments []map[string]string
+			for _, topology := range pinToDomain(tc.topology, tc.terms) {
+				segments = append(segments, topology.Segments)
+			}
+			if !reflect.DeepEqual(segments, tc.expected) {
+				t.Errorf("expected segments %+v, got %+v", tc.expected, segments)
+			}
+		})
 	}
 }
 
