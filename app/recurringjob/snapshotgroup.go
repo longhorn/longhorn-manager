@@ -81,7 +81,8 @@ func StartSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob, runNam
 			// - 2 groups of this job + 1 other snapshot: nothing is expired, so nothing is
 			// deleted; the volume stays full until the user frees a snapshot.
 			// - 3 groups of this job (one kept earlier for an active backup that has since
-			// finished): the oldest is deleted, and the next run has room once it is purged.
+			// finished): the oldest is deleted, and the next run has room once its member
+			// snapshots are marked removed.
 			retentionJob := &SnapshotGroupJob{Job: job, logger: logrus.NewEntry(job.logger).WithField("job", job.name)}
 			retentionJob.cleanup("")
 			return nil
@@ -147,15 +148,17 @@ func newSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob, runName 
 		return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameAllowRecurringJobWhileVolumeDetached)
 	}
 
-	volumes, foundIneligibleVols, err := resolveSnapshotGroupVolumes(job, recurringJob, allowDetached)
+	volumes, ineligibleVols, err := resolveSnapshotGroupVolumes(job, recurringJob, allowDetached)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve volumes assigned to recurring job %v: %w", job.name, err)
 	}
 	// A snapshot group is meant to be a consistent set. If any assigned volume is left out by
 	// isVolumeEligibleForJob (restoring, faulted, local data engine, or detached while that is not allowed),
 	// skip the run instead of creating a smaller group that would still report Ready.
-	if foundIneligibleVols != 0 {
-		return nil, fmt.Errorf("%w: %d volumes of recurring job %v are either faulted, restoring from backup, local data engine, legacy linked clone or detached is disabled", errRunRejected, foundIneligibleVols, job.name)
+	if len(ineligibleVols) != 0 {
+		return nil,
+			fmt.Errorf("%w: volumes %q of recurring job %v cannot join a snapshot group: faulted, restoring from backup, local data engine, legacy linked clone, or detached while that is not allowed",
+				errRunRejected, ineligibleVols, job.name)
 	}
 	if len(volumes) == 0 || len(volumes) > types.SnapshotGroupMaxMemberCount {
 		return nil,
@@ -220,7 +223,7 @@ func newSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob, runName 
 // were ineligible, so the caller can skip the run rather than create a partial group.
 //
 // The selectors mirror the ones in startVolumeJobs; keep the two in sync.
-func resolveSnapshotGroupVolumes(job *Job, recurringJob *longhorn.RecurringJob, allowDetached bool) ([]*longhorn.Volume, int, error) {
+func resolveSnapshotGroupVolumes(job *Job, recurringJob *longhorn.RecurringJob, allowDetached bool) ([]*longhorn.Volume, []string, error) {
 	var assignedVols []*longhorn.Volume
 	collectAssigned := func(vols []longhorn.Volume) {
 		for i := range vols {
@@ -230,14 +233,14 @@ func resolveSnapshotGroupVolumes(job *Job, recurringJob *longhorn.RecurringJob, 
 
 	volumes, err := getVolumesBySelector(types.LonghornLabelRecurringJob, job.name, job.namespace, job.lhClient)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, err
 	}
 	collectAssigned(volumes)
 
 	for _, jobGroup := range recurringJob.Spec.Groups {
 		volumes, err := getVolumesBySelector(types.LonghornLabelRecurringJobGroup, jobGroup, job.namespace, job.lhClient)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, err
 		}
 		collectAssigned(volumes)
 	}
@@ -249,12 +252,16 @@ func resolveSnapshotGroupVolumes(job *Job, recurringJob *longhorn.RecurringJob, 
 	assignedVols = slices.CompactFunc(assignedVols, func(a, b *longhorn.Volume) bool { return a.Name == b.Name })
 
 	var filteredVols []*longhorn.Volume
+	var ineligibleVols []string
 	for _, volume := range assignedVols {
-		if !types.IsLegacyLinkedCloneVolume(volume) && isVolumeEligibleForJob(allowDetached, volume) {
-			filteredVols = append(filteredVols, volume)
+		if types.IsLegacyLinkedCloneVolume(volume) || !isVolumeEligibleForJob(allowDetached, volume) {
+			ineligibleVols = append(ineligibleVols, volume.Name)
+			continue
 		}
+		filteredVols = append(filteredVols, volume)
 	}
-	return filteredVols, len(assignedVols) - len(filteredVols), nil
+
+	return filteredVols, ineligibleVols, nil
 }
 
 // checkSnapshotLimits returns an error naming the member volumes that have already reached
@@ -280,11 +287,11 @@ func checkSnapshotLimits(job *Job, volumes []*longhorn.Volume, volumeNames []str
 	for _, engine := range engineList.Items {
 		var usage snapshotUsage
 		for _, snapshot := range engine.Status.Snapshots {
-			if snapshot == nil || snapshot.Name == etypes.VolumeHeadName {
+			if snapshot == nil || snapshot.Name == etypes.VolumeHeadName || snapshot.Removed {
 				continue
 			}
 			usage.count++
-			if snapshot.Removed || snapshot.Size == "" {
+			if snapshot.Size == "" {
 				continue
 			}
 			size, err := strconv.ParseInt(snapshot.Size, 10, 64)
