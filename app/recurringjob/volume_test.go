@@ -38,33 +38,6 @@ func (o *volumeOperationsWithGetError) ById(string) (*longhornclient.Volume, err
 	return nil, o.err
 }
 
-// volumeOperationsRebuilding is a VolumeOperations whose ById succeeds and
-// returns a volume with an in-progress replica rebuild. ActionSnapshotPurge
-// fails the test if called, since a purge must not be attempted while
-// rebuilding.
-//type volumeOperationsRebuilding struct {
-//	longhornclient.VolumeOperations
-//	t                 *testing.T
-//	volumes           map[string]*longhornclient.Volume
-//	replicaRebuilding bool
-//}
-//
-//func (o *volumeOperationsRebuilding) ById(id string) (*longhornclient.Volume, error) {
-//	return o.volumes[id], nil
-//}
-//
-//func (o *volumeOperationsRebuilding) ActionSnapshotCRList(*longhornclient.Volume) (*longhornclient.SnapshotCRListOutput, error) {
-//	return &longhornclient.SnapshotCRListOutput{}, nil
-//}
-//
-//func (o *volumeOperationsRebuilding) ActionSnapshotPurge(v *longhornclient.Volume) (*longhornclient.Volume, error) {
-//	if o.replicaRebuilding {
-//		o.t.Error("ActionSnapshotPurge must not be called while a replica is rebuilding")
-//		return nil, nil
-//	}
-//	return v, nil
-//}
-
 // fakeVolumeOperations is a configurable VolumeOperations for recurring-job tests.
 // Embedding the interface leaves every method we don't override unimplemented, so
 // an unexpected call panics instead of silently passing.
@@ -630,8 +603,6 @@ func TestDoSnapshotCleanup(t *testing.T) {
 			logger := logrus.New()
 			logger.SetOutput(io.Discard)
 
-			// ADAPT: construct VolumeJob with the real field names. Only the fields
-			// doSnapshotCleanup and the retention filters read are needed.
 			job := &VolumeJob{
 				Job: &Job{
 					api:             &longhornclient.RancherClient{Volume: ops},
@@ -662,8 +633,7 @@ func TestDoSnapshotCleanup(t *testing.T) {
 	}
 }
 
-// newSnapshotCRForCleanup builds a ready snapshot CR created `age` ago. A
-// non-empty group stamps the SnapshotGroup ownership label.
+// newSnapshotCRForCleanup builds a ready snapshot CR created `age` ago.
 func newSnapshotCRForCleanup(name string, age time.Duration, group string) longhornclient.SnapshotCR {
 	created := time.Now().Add(-age).UTC().Format(time.RFC3339)
 	snapshotCR := longhornclient.SnapshotCR{

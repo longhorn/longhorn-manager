@@ -234,7 +234,7 @@ func TestGetVolumeCurrentEngineFrontendReturnsErrorWhenMissing(t *testing.T) {
 			Name:      testVolumeName,
 			Namespace: testNamespace,
 		},
-	})
+	}) // nolint: staticcheck
 	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
 	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
 	informerFactories := util.NewInformerFactories(testNamespace, kubeClient, lhClient, 0)
