@@ -91,7 +91,8 @@ func StartSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob, runNam
 			// - 2 groups of this job + 1 other snapshot: nothing is expired, so nothing is
 			// deleted; the volume stays full until the user frees a snapshot.
 			// - 3 groups of this job (one kept earlier for an active backup that has since
-			// finished): the oldest is deleted, and the next run has room once it is purged.
+			// finished): the oldest is deleted, and the next run has room once its member
+			// snapshots are marked removed.
 			retentionJob := &SnapshotGroupJob{Job: job, logger: logrus.NewEntry(job.logger).WithField("job", job.name)}
 			retentionJob.cleanup("")
 			return nil
@@ -290,11 +291,11 @@ func checkSnapshotLimits(job *Job, volumes []*longhorn.Volume, volumeNames []str
 	for _, engine := range engineList.Items {
 		var usage snapshotUsage
 		for _, snapshot := range engine.Status.Snapshots {
-			if snapshot == nil || snapshot.Name == etypes.VolumeHeadName {
+			if snapshot == nil || snapshot.Name == etypes.VolumeHeadName || snapshot.Removed {
 				continue
 			}
 			usage.count++
-			if snapshot.Removed || snapshot.Size == "" {
+			if snapshot.Size == "" {
 				continue
 			}
 			size, err := strconv.ParseInt(snapshot.Size, 10, 64)

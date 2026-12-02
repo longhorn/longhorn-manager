@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -188,7 +190,6 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 			wantVolumes: []string{"vol-a", "vol-b"},
 		},
 		{
-			// every assigned volume is ineligible: must report "skipping", not "no volumes are assigned"
 			name: "all assigned volumes are ineligible",
 			volumes: []*longhorn.Volume{
 				assigned("vol-a", []map[string]string{jobLabel}, faulted),
@@ -268,9 +269,15 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 			wantVolumes: []string{"vol-a"},
 		},
 		{
-			name:    "snapshot marked removed but not purged still counts toward snapshotMaxCount",
+			name:        "snapshot marked removed but not purged does not count toward snapshotMaxCount",
+			volumes:     []*longhorn.Volume{assigned("vol-a", []map[string]string{jobLabel}, snapshotMaxCount(2))},
+			engines:     []*longhorn.Engine{engine("vol-a", snap("s1", "10"), removedSnap("s2", "10"))},
+			wantVolumes: []string{"vol-a"},
+		},
+		{
+			name:    "snapshot without a reported size still counts toward snapshotMaxCount",
 			volumes: []*longhorn.Volume{assigned("vol-a", []map[string]string{jobLabel}, snapshotMaxCount(2))},
-			engines: []*longhorn.Engine{engine("vol-a", snap("s1", "10"), removedSnap("s2", "10"))},
+			engines: []*longhorn.Engine{engine("vol-a", snap("s1", "10"), snap("s2", ""))},
 			wantErr: "vol-a (2/2 snapshots)",
 		},
 		{
