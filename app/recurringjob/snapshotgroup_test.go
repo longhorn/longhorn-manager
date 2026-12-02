@@ -2,6 +2,7 @@ package recurringjob
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -9,8 +10,10 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -160,7 +163,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}),
 				assigned("vol-b", []map[string]string{jobLabel}, faulted),
 			},
-			wantErr: "are either faulted, restoring from backup, local data engine, legacy linked clone or detached is disabled",
+			wantErr: "faulted, restoring from backup, local data engine, legacy linked clone, or detached while that is not allowed",
 		},
 		{
 			name: "one assigned volume is restoring",
@@ -176,7 +179,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}),
 				assigned("vol-b", []map[string]string{jobLabel}, detached),
 			},
-			wantErr: "are either faulted, restoring from backup, local data engine, legacy linked clone or detached is disabled",
+			wantErr: "faulted, restoring from backup, local data engine, legacy linked clone, or detached while that is not allowed",
 		},
 		{
 			name:          "detached volume while detached jobs are allowed",
@@ -188,13 +191,12 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 			wantVolumes: []string{"vol-a", "vol-b"},
 		},
 		{
-			// every assigned volume is ineligible: must report "skipping", not "no volumes are assigned"
 			name: "all assigned volumes are ineligible",
 			volumes: []*longhorn.Volume{
 				assigned("vol-a", []map[string]string{jobLabel}, faulted),
 				assigned("vol-b", []map[string]string{jobLabel}, restoring),
 			},
-			wantErr: "are either faulted, restoring from backup, local data engine, legacy linked clone or detached is disabled",
+			wantErr: "faulted, restoring from backup, local data engine, legacy linked clone, or detached while that is not allowed",
 		},
 		{
 			name: "one assigned volume is a legacy linked clone",
@@ -202,12 +204,13 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}),
 				assigned("vol-b", []map[string]string{jobLabel}, legacyLinkedClone),
 			},
-			wantErr: "1 volumes of recurring job",
+			wantErr: fmt.Sprintf(
+				`volumes ["vol-b"] of recurring job %v cannot join a snapshot group: faulted, restoring from backup, local data engine, legacy linked clone, or detached while that is not allowed`, testRecurringJob),
 		},
 		{
 			name:    "a lone legacy linked clone is reported as ineligible, not as no volumes",
 			volumes: []*longhorn.Volume{assigned("vol-a", []map[string]string{jobLabel}, legacyLinkedClone)},
-			wantErr: "1 volumes of recurring job",
+			wantErr: `volumes ["vol-a"] of recurring job`,
 		},
 		{
 			name:   "volume with both labels does not hide a faulted member",
@@ -216,7 +219,7 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 				assigned("vol-a", []map[string]string{jobLabel}, faulted),
 				assigned("vol-b", []map[string]string{jobLabel, groupLabel("g1")}),
 			},
-			wantErr: "are either faulted",
+			wantErr: `volumes ["vol-a"] of recurring job`,
 		},
 		{
 			name: "retain count of job equals snapshotMaxCount of all volumes",
@@ -268,9 +271,15 @@ func TestNewSnapshotGroupJob(t *testing.T) {
 			wantVolumes: []string{"vol-a"},
 		},
 		{
-			name:    "snapshot marked removed but not purged still counts toward snapshotMaxCount",
+			name:        "snapshot marked removed but not purged does not count toward snapshotMaxCount",
+			volumes:     []*longhorn.Volume{assigned("vol-a", []map[string]string{jobLabel}, snapshotMaxCount(2))},
+			engines:     []*longhorn.Engine{engine("vol-a", snap("s1", "10"), removedSnap("s2", "10"))},
+			wantVolumes: []string{"vol-a"},
+		},
+		{
+			name:    "snapshot without a reported size still counts toward snapshotMaxCount",
 			volumes: []*longhorn.Volume{assigned("vol-a", []map[string]string{jobLabel}, snapshotMaxCount(2))},
-			engines: []*longhorn.Engine{engine("vol-a", snap("s1", "10"), removedSnap("s2", "10"))},
+			engines: []*longhorn.Engine{engine("vol-a", snap("s1", "10"), snap("s2", ""))},
 			wantErr: "vol-a (2/2 snapshots)",
 		},
 		{
