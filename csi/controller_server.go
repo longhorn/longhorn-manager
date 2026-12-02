@@ -158,9 +158,9 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 
 	// The volumeTopology parameter pins the volume to a single failure domain
 	// resolved at provisioning time. The resolved terms are stored on the
-	// volume and returned as the accessible topology instead of the full
-	// requirement echo, so the PV node affinity and the replica scheduler
-	// constrain pods and replicas to the same failure domain.
+	// volume, and the accessible topology is pinned to that domain, so the
+	// PV node affinity and the replica scheduler constrain pods and replicas
+	// to the same failure domain.
 	if err := checkVolumeTopologyParameters(volumeParameters); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -168,8 +168,9 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	requestTopology := accessibleTopology
 	if len(topologyTerms) > 0 {
-		accessibleTopology = termsToCSITopology(topologyTerms)
+		accessibleTopology = pinToDomain(accessibleTopology, topologyTerms)
 	} else if vt := volumeParameters["volumeTopology"]; vt == types.VolumeTopologyZonal || vt == types.VolumeTopologyRegional {
 		// The failure domain could not be resolved. Two causes need different
 		// answers: the nodes do not carry the label at all, or they do and the
@@ -297,7 +298,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		// domain on retries (the preferred order is not stable under
 		// immediate binding) and diverge from the stored terms.
 		if len(existVol.TopologyRequirement) > 0 {
-			accessibleTopology = termsToCSITopology(existVol.TopologyRequirement)
+			accessibleTopology = pinToDomain(requestTopology, existVol.TopologyRequirement)
 		}
 
 		exVolSize, err := util.ConvertSize(existVol.Size)
@@ -1821,6 +1822,32 @@ func requirementsHaveTopologyKey(accessibilityReqs *csi.TopologyRequirement, key
 		}
 	}
 	return false
+}
+
+// pinToDomain pins the accessible topology to the failure domain of a
+// volumeTopology term. Well-known keys narrower than the domain are dropped,
+// since they would pin pods tighter than the replicas.
+func pinToDomain(accessibleTopology []*csi.Topology, terms []longhornclient.VolumeTopologyTerm) []*csi.Topology {
+	if len(terms) != 1 {
+		return termsToCSITopology(terms)
+	}
+	term := terms[0]
+	for _, topology := range accessibleTopology {
+		segments := topology.GetSegments()
+		if (term.Zone != "" && segments[types.KubernetesTopologyZoneLabelKey] != term.Zone) ||
+			(term.Region != "" && segments[types.KubernetesTopologyRegionLabelKey] != term.Region) {
+			continue
+		}
+		pinned := map[string]string{}
+		for key, value := range segments {
+			if key == corev1.LabelHostname || (term.Zone == "" && key == types.KubernetesTopologyZoneLabelKey) {
+				continue
+			}
+			pinned[key] = value
+		}
+		return []*csi.Topology{{Segments: pinned}}
+	}
+	return termsToCSITopology(terms)
 }
 
 // termsToCSITopology renders stored volume topology terms back into CSI
