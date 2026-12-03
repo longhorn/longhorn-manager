@@ -396,6 +396,7 @@ func startManager(cmd *cli.Command) error {
 		return err
 	}
 	logger.Infof("REST API auth mode is %v", apiAuthMode)
+	apiAuth.DelegateForwarding(serviceAccount, types.LonghornAPITokenFile)
 
 	server := api.NewServer(m, wsc, apiAuth)
 	router := http.Handler(api.NewRouter(server))

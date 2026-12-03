@@ -82,6 +82,8 @@ type Auth struct {
 	authz     authorizer.UnconditionalAuthorizer
 	logger    logrus.FieldLogger
 	records   *decisionRecorder
+	// forwarding is set by DelegateForwarding.
+	forwarding *forwardingIdentity
 
 	// accessReviewTimeout bounds one permission check, retries included.
 	accessReviewTimeout time.Duration
@@ -111,6 +113,14 @@ func UserFromContext(ctx context.Context) (user.Info, bool) {
 	return caller, ok
 }
 
+const headerAuthorization = "Authorization"
+
+// dropCallerCredential removes the caller's credential from a request that is
+// about to be forwarded to a data-plane pod, which must never see it.
+func dropCallerCredential(req *http.Request) {
+	req.Header.Del(headerAuthorization)
+}
+
 // Middleware authenticates every request that is not for an open route and
 // stores the caller in the request context.
 func (a *Auth) Middleware(next http.Handler) http.Handler {
@@ -124,11 +134,36 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
+		state := &authRequest{auth: a}
+		req = withAuthRequest(req, state)
+
+		// A delegation is read once and never passed on: the request is
+		// either trusted as delegated here, or checked as any other.
+		claimed := delegationHeadersOf(req)
+		encoded := req.Header.Get(headerDelegation)
+		dropDelegationHeaders(req)
 		// Only a manager in disabled mode sets it, and the records would show
 		// what a client sets.
 		req.Header.Del(headerForwardedBy)
 
 		caller, failure := a.authenticate(req)
+		if len(claimed) > 0 {
+			trusted, distrust := a.acceptDelegation(caller, encoded)
+			if trusted != nil {
+				state.mu.Lock()
+				state.delegated = trusted
+				state.mu.Unlock()
+				ctx := req.Context()
+				if original := trusted.claim.originalCaller(); original != nil {
+					ctx = context.WithValue(ctx, authUserKey{}, original)
+				}
+				next.ServeHTTP(rw, req.WithContext(ctx))
+				return
+			}
+			a.logDecision(authDecision{req: req, route: route, caller: caller, check: authCheckDelegation,
+				verdict: authVerdictUntrusted, reason: distrust, headers: claimed})
+		}
+
 		if failure != nil {
 			d := authDecision{req: req, route: route, check: authCheckAuthentication, verdict: failure.verdict, reason: failure.reason}
 			if !a.refuse(rw, d, failure.status, failure.message) {
@@ -366,6 +401,9 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration 
 	if a.mode == AuthModeDisabled {
 		return true
 	}
+	if trusted := authRequestOf(req).delegation(); trusted != nil {
+		return a.applyDelegation(rw, req, trusted)
+	}
 
 	if declaration == nil {
 		// requireDeclaration has logged the decision, and refused the request
@@ -424,6 +462,12 @@ type authDecision struct {
 	check   string
 	verdict string
 	reason  string
+
+	// headers names the delegation headers of an untrusted attempt.
+	headers []string
+	// role and delegated are filled in by logDecision.
+	role      string
+	delegated *trustedDelegation
 }
 
 // refuse logs a verdict against the request and reports whether the request
@@ -443,7 +487,16 @@ func (a *Auth) stop(rw http.ResponseWriter, status int, message string) bool {
 	return true
 }
 
+// logDecision records the verdict: see decisionRecorder. A refusal is kept as
+// the verdict a forwarded request carries.
 func (a *Auth) logDecision(d authDecision) {
+	d.role = authRoleEntry
+	if state := authRequestOf(d.req); state != nil {
+		state.noteDecision(d)
+		if d.delegated = state.delegation(); d.delegated != nil {
+			d.role = authRoleHandler
+		}
+	}
 	a.records.record(a.mode, d)
 }
 

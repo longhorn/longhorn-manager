@@ -43,20 +43,41 @@ const (
 	tokenDefaultAudience   = "default-audience-token"
 	tokenForeignAudience   = "foreign-audience-token"
 	tokenAPIServerDown     = "api-server-down-token"
+	// tokenManager is the projected token of longhorn-manager, for the
+	// dedicated audience.
+	tokenManager = "manager-token"
+)
+
+// authTestManagerServiceAccount is the ServiceAccount longhorn-manager runs as
+// in the tests, and authTestManagerUser the user its token authenticates as.
+const (
+	authTestManagerServiceAccount = "longhorn-service-account"
+	authTestManagerUser           = "system:serviceaccount:" + authTestNamespace + ":" + authTestManagerServiceAccount
 )
 
 // fakeAuthenticator stands in for the Kubernetes API server's TokenReview. Like
 // the real one, it only accepts a token for the audiences the request asks
 // for, and removes the Authorization header once the token is accepted.
 type fakeAuthenticator struct {
+	// managerNodes, when set, are the nodes in the token of longhorn-manager,
+	// as a projected token bound to a pod carries them.
+	managerNodes []string
+	// users are more tokens for the dedicated audience, and their users.
+	users map[string]*user.DefaultInfo
+
 	mu    sync.Mutex
 	calls int
+	// tokens are the tokens reviewed, in order.
+	tokens []string
 }
 
 func (f *fakeAuthenticator) AuthenticateRequest(req *http.Request) (*authenticator.Response, bool, error) {
 	token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
 	f.mu.Lock()
 	f.calls++
+	if ok {
+		f.tokens = append(f.tokens, token)
+	}
 	f.mu.Unlock()
 	if !ok || token == "" {
 		return nil, false, nil
@@ -66,12 +87,23 @@ func (f *fakeAuthenticator) AuthenticateRequest(req *http.Request) (*authenticat
 	accepted := false
 	caller := &user.DefaultInfo{Name: "alice", Groups: []string{"system:authenticated"}}
 	switch token {
+	case tokenManager:
+		accepted = limited && slices.Contains(requested, types.LonghornAPIAudience)
+		caller = &user.DefaultInfo{Name: authTestManagerUser, Groups: []string{"system:serviceaccounts", "system:authenticated"}}
+		if len(f.managerNodes) > 0 {
+			caller.Extra = map[string][]string{tokenExtraNodeName: f.managerNodes}
+		}
 	case tokenDedicatedAudience:
 		accepted = limited && slices.Contains(requested, types.LonghornAPIAudience)
 	case tokenDefaultAudience:
 		accepted = !limited
 	case tokenAPIServerDown:
 		return nil, false, &kubeUnavailableError{}
+	default:
+		if other, ok := f.users[token]; ok {
+			accepted = limited && slices.Contains(requested, types.LonghornAPIAudience)
+			caller = other
+		}
 	}
 	if !accepted {
 		return nil, false, errors.New("invalid bearer token")
@@ -84,6 +116,12 @@ func (f *fakeAuthenticator) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+func (f *fakeAuthenticator) reviewedTokens() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.tokens)
 }
 
 // kubeUnavailableError mimics what client-go returns when the API server
@@ -142,6 +180,10 @@ func (f *fakeAuthorizer) questions() []authorizer.AttributesRecord {
 }
 
 type authTestEnv struct {
+	// locator, when set before build, replaces the node locator of the
+	// forwarder.
+	locator NodeLocator
+
 	server   *Server
 	router   http.Handler
 	lhClient *lhfake.Clientset
@@ -198,6 +240,9 @@ func (e *authTestEnv) build(t *testing.T, newAuth func(logger logrus.FieldLogger
 	e.informers = informerFactories
 	e.logs = logs
 	e.server = NewServer(m, wsc, newAuth(logger))
+	if e.locator != nil {
+		e.server.fwd = NewFwd(e.locator)
+	}
 	e.router = NewRouter(e.server)
 }
 
@@ -477,6 +522,35 @@ func TestAuthAuditModeChecksAndLogsButNeverBlocks(t *testing.T) {
 			assert.Equal(t, tc.expectDecisions, env.decisionLogs())
 		})
 	}
+}
+
+func TestAuthLogsOneLinePerDecision(t *testing.T) {
+	env := newAuthTestEnv(t, AuthModeEnforced, "get")
+
+	env.do("GET", nodeItemPath, tokenDedicatedAudience, "")
+	env.do("PUT", nodeItemPath, tokenDedicatedAudience, disableSchedulingBody)
+
+	var decisions []logrus.Fields
+	for _, entry := range env.logs.AllEntries() {
+		if _, ok := entry.Data["verdict"]; ok {
+			decisions = append(decisions, entry.Data)
+		}
+	}
+	assert.Equal(t, []logrus.Fields{
+		{
+			"mode": "enforced", "route": "GET /v1/nodes/{name}", "caller": "alice",
+			"check": `get nodes.longhorn.io "node-1" in namespace "longhorn-system"`, "verdict": "allow",
+			"groups": "system:authenticated", "method": "GET", "path": nodeItemPath, "peer": "192.0.2.1:1234",
+			"record": "first-seen", "role": "entry",
+		},
+		{
+			"mode": "enforced", "route": "PUT /v1/nodes/{name}", "caller": "alice",
+			"check": `update nodes.longhorn.io "node-1" in namespace "longhorn-system"`, "verdict": "deny",
+			"reason": "no RBAC rule matched",
+			"groups": "system:authenticated", "method": "PUT", "path": nodeItemPath, "peer": "192.0.2.1:1234",
+			"record": "first-seen", "role": "entry",
+		},
+	}, decisions)
 }
 
 func TestAuthPutsCallerIdentityInRequestContext(t *testing.T) {

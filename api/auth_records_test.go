@@ -412,6 +412,37 @@ func TestDecisionRecordDisabledModeLogsNothing(t *testing.T) {
 	}
 }
 
+func TestDecisionRecordForwardedRequestNamesTheForwardingNode(t *testing.T) {
+	targetServer := httptest.NewUnstartedServer(nil)
+	t.Cleanup(targetServer.Close)
+	addresses := map[string]string{forwardTestPeerNode: targetServer.Listener.Addr().String()}
+
+	target, _, _ := newForwardTestEnv(t, AuthModeEnforced, addresses, "get supportbundles")
+	targetServer.Config.Handler = WithPeerAddress(target.router)
+	targetServer.Start()
+	first, _, _ := newForwardTestEnv(t, AuthModeEnforced, addresses, "get supportbundles")
+
+	first.do("GET", supportBundleOnPeerPath, tokenDedicatedAudience, "")
+
+	var records []*logrus.Entry
+	for _, entry := range target.logs.AllEntries() {
+		if entry.Data["record"] == decisionRecordFirstSeen {
+			records = append(records, entry)
+		}
+	}
+	require.Len(t, records, 1)
+	assert.Equal(t, authTestNode, records[0].Data["forwardedBy"])
+	assert.Equal(t, "alice", records[0].Data["caller"])
+	// With delegation, the peer is the client of the manager that forwarded
+	// the request, and that manager is the forwarder peer.
+	assert.Equal(t, "192.0.2.1:1234", records[0].Data["peer"])
+	assert.True(t, strings.HasPrefix(records[0].Data["forwarderPeer"].(string), "127.0.0.1:"), records[0].Data["forwarderPeer"])
+
+	for _, entry := range first.logs.AllEntries() {
+		assert.Nil(t, entry.Data["forwardedBy"], "the request came from the client")
+	}
+}
+
 func TestDecisionRecordDocumentTextMatchesTheValues(t *testing.T) {
 	assert.Equal(t, decisionRecordWindowText, fmt.Sprintf("%d minutes", int(decisionRecordWindow/time.Minute)))
 	assert.Equal(t, decisionRecordCapacityText, fmt.Sprint(decisionRecordCapacity))

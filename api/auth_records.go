@@ -88,6 +88,7 @@ func peerAddressOf(req *http.Request) string {
 // decisionKey is the kind of a decision. A request without an authenticated
 // caller is told apart by the host of its peer address.
 type decisionKey struct {
+	role    string
 	caller  string
 	peer    string
 	route   string
@@ -258,6 +259,7 @@ func (r *decisionRecorder) run(ctx context.Context) {
 // Only the headers named here are read: none of them carries a credential.
 func decisionFieldsOf(mode AuthMode, d authDecision) (decisionKey, logrus.Fields) {
 	key := decisionKey{
+		role:  d.role,
 		route: d.route,
 		// A check can hold an object name from the request.
 		check:   truncateForLog(d.check, decisionMaxCheck),
@@ -273,6 +275,12 @@ func decisionFieldsOf(mode AuthMode, d authDecision) (decisionKey, logrus.Fields
 	if key.reason != "" {
 		fields["reason"] = key.reason
 	}
+	if key.role != "" {
+		fields["role"] = key.role
+	}
+	if len(d.headers) > 0 {
+		fields["delegationHeaders"] = truncateForLog(strings.Join(d.headers, ","), decisionMaxGroups)
+	}
 	if d.caller != nil {
 		key.caller = d.caller.GetName()
 		fields["caller"] = key.caller
@@ -285,7 +293,16 @@ func decisionFieldsOf(mode AuthMode, d authDecision) (decisionKey, logrus.Fields
 		return key, fields
 	}
 
+	// The source is the client, which for a delegated request is the client
+	// of the manager that forwarded it.
 	peer, forwardedFor, forwardedBy, userAgent := peerAddressOf(req), forwardedForOf(req), req.Header.Get(headerForwardedBy), req.UserAgent()
+	if d.delegated != nil {
+		claim := d.delegated.claim
+		fields["forwarderPeer"] = peer
+		fields["forwardedByVerified"] = d.delegated.nodeVerified
+		fields["entryMode"] = truncateForLog(string(claim.Mode), decisionMaxForwardedBy)
+		peer, forwardedFor, forwardedBy, userAgent = claim.Peer, claim.ForwardedFor, claim.Node, claim.UserAgent
+	}
 	if d.caller == nil {
 		key.peer = hostOf(peer)
 	}

@@ -28,6 +28,8 @@ const (
 	kubeTokenDedicated = "sa-token-for-longhorn"
 	kubeTokenDefault   = "sa-token-for-kubernetes"
 	kubeTokenExpired   = "sa-token-expired"
+	// kubeTokenManager is the projected token of longhorn-manager.
+	kubeTokenManager = "sa-token-of-longhorn-manager"
 )
 
 // fakeKubeAPIServer answers the two review calls the way the Kubernetes API
@@ -102,6 +104,9 @@ func (f *fakeKubeAPIServer) reviewToken(spec authenticationv1.TokenReviewSpec) a
 	var tokenAudience string
 	username := "system:serviceaccount:longhorn-system:viewer"
 	switch spec.Token {
+	case kubeTokenManager:
+		tokenAudience = types.LonghornAPIAudience
+		username = authTestManagerUser
 	case kubeTokenDedicated:
 		tokenAudience = types.LonghornAPIAudience
 	case kubeTokenDefault:
