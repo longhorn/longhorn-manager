@@ -142,7 +142,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	// Extract AccessibleTopology from AccessibilityRequirements
 	// This will be used to set PV nodeAffinity via external-provisioner
 
-	var accessibleTopology []*csi.Topology
+	var accessibleTopology, requestTopology []*csi.Topology
 	topologyConsidered := false
 
 	if volumeParameters["dataLocality"] == string(longhorn.DataLocalityStrictLocal) {
@@ -153,6 +153,12 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	} else {
 		strictTopology := volumeParameters["strictTopology"] == "true"
 		accessibleTopology = cs.getAccessibleTopologyFromRequirements(ctx, req.GetAccessibilityRequirements(), strictTopology)
+		requestTopology = accessibleTopology
+		if strictTopology {
+			// Retries look up the stored domain in the whole request, which
+			// strictTopology cuts to the first entry.
+			requestTopology = cs.getAccessibleTopologyFromRequirements(ctx, req.GetAccessibilityRequirements(), false)
+		}
 		topologyConsidered = true
 	}
 
@@ -168,7 +174,6 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	requestTopology := accessibleTopology
 	if len(topologyTerms) > 0 {
 		accessibleTopology = pinToDomain(accessibleTopology, topologyTerms)
 	} else if vt := volumeParameters["volumeTopology"]; vt == types.VolumeTopologyZonal || vt == types.VolumeTopologyRegional {
