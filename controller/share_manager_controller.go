@@ -1412,7 +1412,9 @@ func (c *ShareManagerController) createShareManagerPod(sm *longhorn.ShareManager
 		)
 	}
 
-	resourceReq, err := c.ds.GetNodeComponentResourceRequirements(types.NodeComponentShareManager)
+	// Share manager pods are placed by the scheduler, so only the global block of the
+	// resource requirements setting can apply; node group overrides cannot be resolved here.
+	resourceReq, err := c.ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentShareManager, "")
 	if err != nil {
 		return nil, err
 	}

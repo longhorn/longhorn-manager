@@ -159,7 +159,7 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 			logrus.WithError(err).Warnf("Kubernetes node %v has been deleted", oldNode.Name)
 		} else {
 			// TODO: Support v2 data engine
-			instanceManagerCPUInPercentage, err := n.ds.GetSettingAsFloatByDataEngine(types.SettingNameGuaranteedInstanceManagerCPU, longhorn.DataEngineTypeV1)
+			instanceManagerCPUInPercentage, err := n.ds.GetSettingAsFloatByDataEngineForNode(types.SettingNameGuaranteedInstanceManagerCPU, longhorn.DataEngineTypeV1, oldNode.Name)
 			if err != nil {
 				return werror.NewInvalidError(err.Error(), "")
 			}

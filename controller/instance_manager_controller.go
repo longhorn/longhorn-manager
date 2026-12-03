@@ -725,7 +725,7 @@ func (imc *InstanceManagerController) isDateEngineCPUMaskCoreNumberApplied(im *l
 		return true, nil
 	}
 
-	spdkCoreNumber, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine)
+	spdkCoreNumber, err := imc.ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine, im.Spec.NodeID)
 	if err != nil {
 		return false, errors.Wrapf(err, "failed to get %v setting for checking data engine CPU mask", types.SettingNameDataEngineNumberOfCPUCores)
 	}
@@ -738,7 +738,7 @@ func (imc *InstanceManagerController) isDateEngineCPUMaskCoreNumberApplied(im *l
 		return im.Spec.DataEngineSpec.V2.CPUMask == im.Status.DataEngineStatus.V2.CPUMask, nil
 	}
 
-	value, err := imc.ds.GetSettingValueExistedByDataEngine(types.SettingNameDataEngineCPUMask, im.Spec.DataEngine)
+	value, err := imc.ds.GetSettingValueExistedByDataEngineForNode(types.SettingNameDataEngineCPUMask, im.Spec.DataEngine, im.Spec.NodeID)
 	if err != nil {
 		return true, errors.Wrapf(err, "failed to get %v setting for updating data engine CPU mask", types.SettingNameDataEngineCPUMask)
 	}
@@ -1078,7 +1078,7 @@ func (imc *InstanceManagerController) isSettingNodeSelectorSynced(setting *longh
 	return reflect.DeepEqual(pod.Spec.NodeSelector, newNodeSelector), nil
 }
 
-// isSettingInstanceManagerResourcesSynced compares the resource requirements of the
+// isSettingInstanceManagerResourcesSynced compares the node-resolved resource requirements of the
 // instance manager with the running pod (hugepages aside, see isHugepageSettingApplied).
 func (imc *InstanceManagerController) isSettingInstanceManagerResourcesSynced(im *longhorn.InstanceManager, pod *corev1.Pod) (bool, error) {
 	lhNode, err := imc.ds.GetNodeRO(pod.Spec.NodeName)
@@ -1423,7 +1423,7 @@ func (imc *InstanceManagerController) isSettingMemorySizeArgSynced(im *longhorn.
 		return true, nil
 	}
 
-	memorySize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine)
+	memorySize, err := imc.ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine, im.Spec.NodeID)
 	if err != nil {
 		return false, err
 	}
@@ -1468,7 +1468,7 @@ func (imc *InstanceManagerController) nodeHasEnoughHugepageTotalCapacity(im *lon
 }
 
 // getSPDKStartupConfig renders the spdk_tgt startup config of the instance manager from the
-// data-engine-spdk-startup-options setting, with the deprecated iobuf pool size
+// node-resolved data-engine-spdk-startup-options setting, with the deprecated iobuf pool size
 // settings filling iobuf_set_options parameters the setting leaves unset when they are above
 // their SPDK default. An empty string means no startup config is needed.
 func (imc *InstanceManagerController) getSPDKStartupConfig(im *longhorn.InstanceManager) (string, error) {
@@ -1476,11 +1476,11 @@ func (imc *InstanceManagerController) getSPDKStartupConfig(im *longhorn.Instance
 		return "", nil
 	}
 
-	setting, err := imc.ds.GetSettingWithAutoFillingRO(types.SettingNameDataEngineSPDKStartupOptions)
+	value, err := imc.ds.GetSettingValueForNode(types.SettingNameDataEngineSPDKStartupOptions, im.Spec.NodeID)
 	if err != nil {
 		return "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineSPDKStartupOptions)
 	}
-	options, err := types.UnmarshalSPDKStartupOptions(setting.Value)
+	options, err := types.UnmarshalSPDKStartupOptions(value)
 	if err != nil {
 		return "", errors.Wrapf(err, "failed to parse %v setting", types.SettingNameDataEngineSPDKStartupOptions)
 	}
@@ -2252,7 +2252,7 @@ func (imc *InstanceManagerController) createGenericManagerPodSpec(im *longhorn.I
 		}
 	}
 
-	// Apply the resource requirements to newly created Instance Manager Pods.
+	// Apply the node-resolved resource requirements to newly created Instance Manager Pods.
 	resourceReq, err := GetInstanceManagerResourceRequirements(imc.ds, im)
 	if err != nil {
 		return nil, err
@@ -2370,7 +2370,7 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			logFlags = strings.ToLower(logFlagsSetting)
 		}
 
-		spdkCoreNumber, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine)
+		spdkCoreNumber, err := imc.ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine, im.Spec.NodeID)
 		if err != nil {
 			return nil, err
 		}
@@ -2381,7 +2381,7 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		if !dynamicCPUPinningEnabled {
 			cpuMask = im.Spec.DataEngineSpec.V2.CPUMask
 			if cpuMask == "" {
-				value, err := imc.ds.GetSettingValueExistedByDataEngine(types.SettingNameDataEngineCPUMask, dataEngine)
+				value, err := imc.ds.GetSettingValueExistedByDataEngineForNode(types.SettingNameDataEngineCPUMask, dataEngine, im.Spec.NodeID)
 				if err != nil {
 					return nil, err
 				}
@@ -2397,13 +2397,13 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		im.Status.DataEngineStatus.V2.CPUCoreNumber = spdkCoreNumber
 
 		// Hugepage or legacy memory preallocation is required for SPDK.
-		hugepageEnabled, err := imc.ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineHugepageEnabled, im.Spec.DataEngine)
+		hugepageEnabled, err := imc.ds.GetSettingAsBoolByDataEngineForNode(types.SettingNameDataEngineHugepageEnabled, im.Spec.DataEngine, im.Spec.NodeID)
 		if err != nil {
 			return nil, err
 		}
 
 		memory := int64(0)
-		memory, err = imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine)
+		memory, err = imc.ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine, im.Spec.NodeID)
 		if err != nil {
 			return nil, err
 		}

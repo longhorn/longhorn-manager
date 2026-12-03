@@ -287,7 +287,7 @@ func GetInstanceManagerResourceRequirements(ds *datastore.DataStore, im *longhor
 		return nil, fmt.Errorf("unknown data engine %v", im.Spec.DataEngine)
 	}
 
-	requirements, err := ds.GetNodeComponentResourceRequirements(types.NodeComponentInstanceManagerKey(im.Spec.DataEngine))
+	requirements, err := ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentInstanceManagerKey(im.Spec.DataEngine), im.Spec.NodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +336,7 @@ func legacyInstanceManagerCPURequest(ds *datastore.DataStore, im *longhorn.Insta
 	if err != nil {
 		return 0, err
 	}
-	percentage, err := ds.GetSettingAsFloatByDataEngine(types.SettingNameGuaranteedInstanceManagerCPU, im.Spec.DataEngine)
+	percentage, err := ds.GetSettingAsFloatByDataEngineForNode(types.SettingNameGuaranteedInstanceManagerCPU, im.Spec.DataEngine, im.Spec.NodeID)
 	if err != nil {
 		return 0, err
 	}
@@ -348,7 +348,7 @@ func legacyInstanceManagerCPURequest(ds *datastore.DataStore, im *longhorn.Insta
 // pinning, a memory request, the hugepages-2Mi limit, and with dynamic CPU pinning a memory
 // limit equal to the request so the pod is in the Guaranteed QoS class and gets exclusive CPUs.
 func applyV2InstanceManagerResourceConstraints(ds *datastore.DataStore, im *longhorn.InstanceManager, requirements *corev1.ResourceRequirements) error {
-	spdkCoreNumber, err := ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine)
+	spdkCoreNumber, err := ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine, im.Spec.NodeID)
 	if err != nil {
 		return err
 	}
@@ -398,18 +398,18 @@ func applyV2InstanceManagerResourceConstraints(ds *datastore.DataStore, im *long
 // node and the hugepages-2Mi limit its pod must carry: the reservation derived from the hugepage
 // and memory size settings (0Mi when disabled), unless the resource requirements setting asks for more.
 func GetInstanceManagerHugepageLimit(ds *datastore.DataStore, im *longhorn.InstanceManager) (bool, resource.Quantity, error) {
-	enabled, err := ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineHugepageEnabled, im.Spec.DataEngine)
+	enabled, err := ds.GetSettingAsBoolByDataEngineForNode(types.SettingNameDataEngineHugepageEnabled, im.Spec.DataEngine, im.Spec.NodeID)
 	if err != nil {
 		return false, resource.Quantity{}, err
 	}
 	memorySize := int64(0)
 	if enabled {
-		if memorySize, err = ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine); err != nil {
+		if memorySize, err = ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine, im.Spec.NodeID); err != nil {
 			return false, resource.Quantity{}, err
 		}
 	}
 	limit := resource.MustParse(fmt.Sprintf("%dMi", memorySize))
-	configured, err := ds.GetNodeComponentResourceRequirements(types.NodeComponentInstanceManagerKey(im.Spec.DataEngine))
+	configured, err := ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentInstanceManagerKey(im.Spec.DataEngine), im.Spec.NodeID)
 	if err != nil {
 		return false, resource.Quantity{}, err
 	}
