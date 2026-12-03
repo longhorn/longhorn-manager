@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
@@ -311,6 +312,170 @@ func TestAuthOpenRoutesNeedNoTokenInAnyMode(t *testing.T) {
 				assert.Empty(t, env.decisionLogs())
 			})
 		}
+	}
+}
+
+func TestAuthEnforcedModeChecksNodePermissions(t *testing.T) {
+	testCases := []struct {
+		name         string
+		allowedVerbs []string
+		method       string
+		path         string
+		body         string
+		expectStatus int
+		expectCheck  authorizer.AttributesRecord
+	}{
+		{
+			name:         "list allowed",
+			allowedVerbs: []string{"list"},
+			method:       "GET", path: nodeListPath,
+			expectStatus: http.StatusOK,
+			expectCheck:  authorizer.AttributesRecord{Verb: "list"},
+		},
+		{
+			name:         "list denied",
+			allowedVerbs: []string{"get", "update"},
+			method:       "GET", path: nodeListPath,
+			expectStatus: http.StatusForbidden,
+			expectCheck:  authorizer.AttributesRecord{Verb: "list"},
+		},
+		{
+			name:         "get allowed",
+			allowedVerbs: []string{"get"},
+			method:       "GET", path: nodeItemPath,
+			expectStatus: http.StatusOK,
+			expectCheck:  authorizer.AttributesRecord{Verb: "get", Name: authTestNode},
+		},
+		{
+			name:         "get denied",
+			allowedVerbs: []string{"list", "update"},
+			method:       "GET", path: nodeItemPath,
+			expectStatus: http.StatusForbidden,
+			expectCheck:  authorizer.AttributesRecord{Verb: "get", Name: authTestNode},
+		},
+		{
+			name:         "update allowed",
+			allowedVerbs: []string{"update"},
+			method:       "PUT", path: nodeItemPath, body: disableSchedulingBody,
+			expectStatus: http.StatusOK,
+			expectCheck:  authorizer.AttributesRecord{Verb: "update", Name: authTestNode},
+		},
+		{
+			name:         "update denied for a read-only caller",
+			allowedVerbs: []string{"list", "get"},
+			method:       "PUT", path: nodeItemPath, body: disableSchedulingBody,
+			expectStatus: http.StatusForbidden,
+			expectCheck:  authorizer.AttributesRecord{Verb: "update", Name: authTestNode},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newAuthTestEnv(t, AuthModeEnforced, tc.allowedVerbs...)
+
+			rec := env.do(tc.method, tc.path, tokenDedicatedAudience, tc.body)
+
+			assert.Equal(t, tc.expectStatus, rec.Code, rec.Body.String())
+
+			questions := env.authz.questions()
+			require.Len(t, questions, 1)
+			assert.Equal(t, "alice", questions[0].User.GetName())
+			assert.True(t, questions[0].ResourceRequest)
+			assert.Equal(t, "longhorn.io", questions[0].APIGroup)
+			assert.Equal(t, "nodes", questions[0].Resource)
+			assert.Equal(t, authTestNamespace, questions[0].Namespace)
+			assert.Equal(t, tc.expectCheck.Verb, questions[0].Verb)
+			assert.Equal(t, tc.expectCheck.Name, questions[0].Name)
+
+			if tc.method == "PUT" {
+				handlerRan := !env.nodeAllowsScheduling(t)
+				assert.Equal(t, tc.expectStatus == http.StatusOK, handlerRan)
+			}
+			if tc.expectStatus == http.StatusForbidden {
+				body := rec.Body.String()
+				for _, part := range []string{"alice", tc.expectCheck.Verb, "nodes.longhorn.io", authTestNamespace} {
+					assert.Contains(t, body, part)
+				}
+				if tc.expectCheck.Name != "" {
+					assert.Contains(t, body, `\"`+tc.expectCheck.Name+`\"`)
+				}
+			}
+		})
+	}
+}
+
+func TestAuthEnforcedModeFailsClosedWhenKubernetesIsUnreachable(t *testing.T) {
+	t.Run("token review", func(t *testing.T) {
+		env := newAuthTestEnv(t, AuthModeEnforced, "list", "get", "update")
+
+		rec := env.do("PUT", nodeItemPath, tokenAPIServerDown, disableSchedulingBody)
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.True(t, env.nodeAllowsScheduling(t), "the update handler must not run")
+	})
+	t.Run("access review", func(t *testing.T) {
+		env := newAuthTestEnv(t, AuthModeEnforced, "list", "get", "update")
+		env.authz.err = &kubeUnavailableError{}
+
+		rec := env.do("PUT", nodeItemPath, tokenDedicatedAudience, disableSchedulingBody)
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.True(t, env.nodeAllowsScheduling(t), "the update handler must not run")
+	})
+}
+
+func TestAuthEnforcedModeGivesUpOnAnAccessReviewThatHangs(t *testing.T) {
+	authz := &fakeAuthorizer{hang: true}
+	auth := NewAuth(AuthModeEnforced, authTestNamespace, &fakeAuthenticator{}, authz, logrus.New())
+	auth.accessReviewTimeout = 20 * time.Millisecond
+
+	env := &authTestEnv{}
+	env.build(t, func(logrus.FieldLogger) *Auth { return auth })
+
+	rec := env.do("PUT", nodeItemPath, tokenDedicatedAudience, disableSchedulingBody)
+
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.True(t, env.nodeAllowsScheduling(t), "the update handler must not run")
+}
+
+func TestAuthAuditModeChecksAndLogsButNeverBlocks(t *testing.T) {
+	testCases := []struct {
+		name            string
+		token           string
+		authzErr        error
+		expectDecisions []string
+	}{
+		{
+			name:            "no token",
+			expectDecisions: []string{"authentication -> deny"},
+		},
+		{
+			name:            "token review unavailable",
+			token:           tokenAPIServerDown,
+			expectDecisions: []string{"authentication -> error"},
+		},
+		{
+			name:            "no permission",
+			token:           tokenDedicatedAudience,
+			expectDecisions: []string{`update nodes.longhorn.io "node-1" in namespace "longhorn-system" -> deny`},
+		},
+		{
+			name:            "access review unavailable",
+			token:           tokenDedicatedAudience,
+			authzErr:        &kubeUnavailableError{},
+			expectDecisions: []string{`update nodes.longhorn.io "node-1" in namespace "longhorn-system" -> error`},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newAuthTestEnv(t, AuthModeAudit)
+			env.authz.err = tc.authzErr
+
+			rec := env.do("PUT", nodeItemPath, tc.token, disableSchedulingBody)
+
+			assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.False(t, env.nodeAllowsScheduling(t), "the update handler must have run")
+			assert.Equal(t, tc.expectDecisions, env.decisionLogs())
+		})
 	}
 }
 

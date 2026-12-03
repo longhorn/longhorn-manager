@@ -157,6 +157,38 @@ func TestKubeAuthDisabledModeMakesNoReviewCall(t *testing.T) {
 	assert.Zero(t, kube.callCount(subjectAccessReviewURL))
 }
 
+func TestKubeAuthStatusCodes(t *testing.T) {
+	testCases := []struct {
+		name         string
+		token        string
+		method       string
+		path         string
+		body         string
+		expectStatus int
+	}{
+		{name: "no token", method: "GET", path: nodeListPath, expectStatus: http.StatusUnauthorized},
+		{name: "unknown token", token: "garbage", method: "GET", path: nodeListPath, expectStatus: http.StatusUnauthorized},
+		{name: "expired token", token: kubeTokenExpired, method: "GET", path: nodeListPath, expectStatus: http.StatusUnauthorized},
+		{name: "dedicated audience", token: kubeTokenDedicated, method: "GET", path: nodeListPath, expectStatus: http.StatusOK},
+		{name: "default audience", token: kubeTokenDefault, method: "GET", path: nodeListPath, expectStatus: http.StatusOK},
+		{name: "read allowed", token: kubeTokenDedicated, method: "GET", path: nodeItemPath, expectStatus: http.StatusOK},
+		{name: "write denied", token: kubeTokenDedicated, method: "PUT", path: nodeItemPath, body: disableSchedulingBody, expectStatus: http.StatusForbidden},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := &fakeKubeAPIServer{allowedVerbs: []string{"list", "get"}}
+			env, _ := newKubeAuthTestEnv(t, AuthModeEnforced, kube)
+
+			rec := env.do(tc.method, tc.path, tc.token, tc.body)
+
+			assert.Equal(t, tc.expectStatus, rec.Code, rec.Body.String())
+			if tc.method == "PUT" {
+				assert.True(t, env.nodeAllowsScheduling(t), "the update handler must not run")
+			}
+		})
+	}
+}
+
 func TestKubeAuthFailsClosedWhenReviewsCannotBeMade(t *testing.T) {
 	t.Run("not bound to system:auth-delegator", func(t *testing.T) {
 		kube := &fakeKubeAPIServer{reviewsForbidden: true}
@@ -187,4 +219,16 @@ func TestKubeAuthFailsClosedWhenReviewsCannotBeMade(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assert.Equal(t, []string{"authentication -> error"}, env.decisionLogs())
 	})
+}
+
+func TestKubeAuthCachesReviews(t *testing.T) {
+	kube := &fakeKubeAPIServer{allowedVerbs: []string{"list"}}
+	env, _ := newKubeAuthTestEnv(t, AuthModeEnforced, kube)
+
+	for range 3 {
+		assert.Equal(t, http.StatusOK, env.do("GET", nodeListPath, kubeTokenDedicated, "").Code)
+	}
+
+	assert.Equal(t, 1, kube.callCount(tokenReviewPath))
+	assert.Equal(t, 1, kube.callCount(subjectAccessReviewURL))
 }

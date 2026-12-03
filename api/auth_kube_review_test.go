@@ -45,6 +45,12 @@ type scriptedKubeAPIServer struct {
 	accessReviews []authorizationv1.SubjectAccessReviewSpec
 }
 
+func (f *scriptedKubeAPIServer) fail(path string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failingPath = path
+}
+
 // newHoldingKubeAPIServer returns a server that keeps the reviews of one
 // path unanswered until release is called.
 func newHoldingKubeAPIServer(holdPath string, allowedVerbs ...string) *scriptedKubeAPIServer {
@@ -64,6 +70,12 @@ func (f *scriptedKubeAPIServer) tokenReviewSpecs() []authenticationv1.TokenRevie
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.tokenReviews)
+}
+
+func (f *scriptedKubeAPIServer) accessReviewSpecs() []authorizationv1.SubjectAccessReviewSpec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.accessReviews)
 }
 
 func (f *scriptedKubeAPIServer) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
@@ -198,6 +210,55 @@ func TestKubeAuthAcceptsTokenOnlyForAudienceTheReviewLists(t *testing.T) {
 	}
 }
 
+func TestKubeAuthAccessReviewCarriesCallerIdentity(t *testing.T) {
+	kube := &scriptedKubeAPIServer{
+		allowedVerbs: []string{"get"},
+		reviewToken: func(spec authenticationv1.TokenReviewSpec) authenticationv1.TokenReviewStatus {
+			return authenticationv1.TokenReviewStatus{
+				Authenticated: true,
+				Audiences:     spec.Audiences,
+				User: authenticationv1.UserInfo{
+					Username: "system:serviceaccount:longhorn-system:viewer",
+					UID:      "6f1d3c2a-0d5b-4a7e-9a55-1c2b3d4e5f60",
+					Groups:   []string{"system:serviceaccounts", "system:authenticated"},
+					Extra: map[string]authenticationv1.ExtraValue{
+						"authentication.kubernetes.io/pod-name":       {"viewer-0"},
+						"authentication.kubernetes.io/credential-id":  {"JTI=5a0c"},
+						"example.org/tenants":                         {"blue", "green"},
+						"authentication.kubernetes.io/node-name":      {"node-1"},
+						"authentication.kubernetes.io/pod-uid":        {"0b8f"},
+						"authentication.kubernetes.io/node-uid":       {"77aa"},
+						"authentication.kubernetes.io/unused-example": nil,
+					},
+				},
+			}
+		},
+	}
+	env := newScriptedKubeAuthTestEnv(t, kube, reviewTestTimeout)
+
+	rec := env.do("GET", nodeItemPath, "some-token", "")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	reviews := kube.accessReviewSpecs()
+	require.Len(t, reviews, 1)
+	assert.Equal(t, "system:serviceaccount:longhorn-system:viewer", reviews[0].User)
+	assert.Equal(t, "6f1d3c2a-0d5b-4a7e-9a55-1c2b3d4e5f60", reviews[0].UID)
+	assert.Equal(t, []string{"system:serviceaccounts", "system:authenticated"}, reviews[0].Groups)
+	assert.Equal(t, authorizationv1.ExtraValue{"viewer-0"}, reviews[0].Extra["authentication.kubernetes.io/pod-name"])
+	assert.Equal(t, authorizationv1.ExtraValue{"blue", "green"}, reviews[0].Extra["example.org/tenants"])
+	assert.Len(t, reviews[0].Extra, 7)
+	require.NotNil(t, reviews[0].ResourceAttributes)
+	assert.Equal(t, authorizationv1.ResourceAttributes{
+		Namespace: authTestNamespace,
+		Verb:      "get",
+		Group:     "longhorn.io",
+		Version:   "*",
+		Resource:  "nodes",
+		Name:      authTestNode,
+	}, *reviews[0].ResourceAttributes)
+	assert.Nil(t, reviews[0].NonResourceAttributes)
+}
+
 func TestKubeAuthMergesConcurrentReviewsOfOneToken(t *testing.T) {
 	const callers = 8
 
@@ -220,6 +281,97 @@ func TestKubeAuthMergesConcurrentReviewsOfOneToken(t *testing.T) {
 		assert.Equal(t, http.StatusOK, <-codes)
 	}
 	assert.Len(t, kube.tokenReviewSpecs(), 1)
+}
+
+func TestKubeAuthDoesNotCacheFailedReviews(t *testing.T) {
+	testCases := []struct {
+		name        string
+		failingPath string
+	}{
+		{name: "token review", failingPath: tokenReviewPath},
+		{name: "access review", failingPath: subjectAccessReviewURL},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := &scriptedKubeAPIServer{allowedVerbs: []string{"list"}}
+			// One second is enough for a failed review and too short for its
+			// retries, which keeps the test fast.
+			env := newScriptedKubeAuthTestEnv(t, kube, time.Second)
+
+			kube.fail(tc.failingPath)
+			rec := env.do("GET", nodeListPath, "some-token", "")
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+
+			kube.fail("")
+			rec = env.do("GET", nodeListPath, "some-token", "")
+			assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestKubeAuthCachesDenials(t *testing.T) {
+	kube := &scriptedKubeAPIServer{}
+	env := newScriptedKubeAuthTestEnv(t, kube, reviewTestTimeout)
+
+	for range 3 {
+		rec := env.do("GET", nodeListPath, "some-token", "")
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	}
+
+	assert.Len(t, kube.accessReviewSpecs(), 1)
+}
+
+func TestKubeAuthBoundsReviewsThatAreNotAnswered(t *testing.T) {
+	for _, path := range []string{tokenReviewPath, subjectAccessReviewURL} {
+		t.Run(path, func(t *testing.T) {
+			kube := newHoldingKubeAPIServer(path, "list")
+			env := newScriptedKubeAuthTestEnv(t, kube, 300*time.Millisecond)
+
+			start := time.Now()
+			rec := env.do("GET", nodeListPath, "some-token", "")
+
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			assert.Less(t, time.Since(start), 5*time.Second)
+		})
+	}
+}
+
+// The API server lists the group of all authenticated callers itself. An
+// answer without it must not cost the caller the permissions of that group.
+func TestKubeAuthPutsCallerInGroupOfAuthenticatedCallers(t *testing.T) {
+	kube := &scriptedKubeAPIServer{
+		allowedVerbs: []string{"list"},
+		reviewToken: func(spec authenticationv1.TokenReviewSpec) authenticationv1.TokenReviewStatus {
+			return authenticationv1.TokenReviewStatus{
+				Authenticated: true,
+				Audiences:     spec.Audiences,
+				User:          authenticationv1.UserInfo{Username: "alice", Groups: []string{"storage-admins"}},
+			}
+		},
+	}
+	env := newScriptedKubeAuthTestEnv(t, kube, reviewTestTimeout)
+
+	rec := env.do("GET", nodeListPath, "some-token", "")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	reviews := kube.accessReviewSpecs()
+	require.Len(t, reviews, 1)
+	assert.Equal(t, []string{"storage-admins", "system:authenticated"}, reviews[0].Groups)
+}
+
+// An answer that both allows and denies is no verdict.
+func TestKubeAuthFailsClosedOnContradictoryAccessReview(t *testing.T) {
+	kube := &scriptedKubeAPIServer{
+		reviewAccess: func(authorizationv1.SubjectAccessReviewSpec) authorizationv1.SubjectAccessReviewStatus {
+			return authorizationv1.SubjectAccessReviewStatus{Allowed: true, Denied: true}
+		},
+	}
+	env := newScriptedKubeAuthTestEnv(t, kube, reviewTestTimeout)
+
+	rec := env.do("PUT", nodeItemPath, "some-token", disableSchedulingBody)
+
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assert.True(t, env.nodeAllowsScheduling(t), "the update handler must not run")
 }
 
 // A token is read from the Authorization header only, also on a websocket

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -20,6 +21,8 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 
 	"github.com/longhorn/longhorn-manager/types"
+
+	lhgroup "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn"
 )
 
 // AuthMode selects what the REST API does with the caller's Kubernetes
@@ -67,6 +70,7 @@ const (
 	authVerdictError = "error"
 
 	authCheckAuthentication = "authentication"
+	authCheckDeclaration    = "declaration"
 )
 
 // Auth authenticates REST API callers with their Kubernetes bearer token and
@@ -201,6 +205,215 @@ func isKubeUnavailable(err error) bool {
 	)
 	return errors.As(err, &apiStatus) || errors.As(err, &netErr) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+// check is one Kubernetes permission a route requires of its caller. Unless
+// it says otherwise, its namespace is the Longhorn namespace, so that a
+// RoleBinding there is sufficient.
+type check struct {
+	verb     string
+	group    string
+	resource string
+	// nameVar is the URL variable holding the object name. It is empty for
+	// checks on a whole collection.
+	nameVar string
+
+	// clusterScoped is set for a resource that has no namespace.
+	clusterScoped bool
+	// name is the object name of a check that an input callback returns.
+	name string
+}
+
+// checks is the permission declaration of a route: the caller needs all of
+// them.
+type checks []check
+
+func list(resource string) check {
+	return check{verb: "list", group: lhgroup.GroupName, resource: resource}
+}
+
+func get(resource string) check {
+	return check{verb: "get", group: lhgroup.GroupName, resource: resource}
+}
+
+func watch(resource string) check {
+	return check{verb: "watch", group: lhgroup.GroupName, resource: resource}
+}
+
+// create never names its object: RBAC cannot limit creation by name.
+func create(resource string) check {
+	return check{verb: "create", group: lhgroup.GroupName, resource: resource}
+}
+
+func update(resource string) check {
+	return check{verb: "update", group: lhgroup.GroupName, resource: resource}
+}
+
+func del(resource string) check {
+	return check{verb: "delete", group: lhgroup.GroupName, resource: resource}
+}
+
+// InCoreGroup moves the check from the Longhorn API group to the core group
+// of Kubernetes.
+func (c check) InCoreGroup() check {
+	c.group = ""
+	return c
+}
+
+// NameFromURL limits the check to the object named by a URL variable.
+func (c check) NameFromURL(variable string) check {
+	c.nameVar = variable
+	return c
+}
+
+// ClusterScoped marks the resource of the check as one without a namespace.
+func (c check) ClusterScoped() check {
+	c.clusterScoped = true
+	return c
+}
+
+// resolvedCheck is a check with the object of the current request filled in.
+type resolvedCheck struct {
+	check
+	namespace string
+	name      string
+}
+
+func (c resolvedCheck) String() string {
+	s := c.verb + " " + c.resource
+	if c.group != "" {
+		s += "." + c.group
+	}
+	if c.name != "" {
+		s += fmt.Sprintf(" %q", c.name)
+	}
+	switch {
+	case c.clusterScoped:
+		return s
+	case c.namespace == "":
+		return s + " in every namespace"
+	}
+	return s + fmt.Sprintf(" in namespace %q", c.namespace)
+}
+
+func (c resolvedCheck) attributes(caller user.Info) authorizer.Attributes {
+	return authorizer.AttributesRecord{
+		User:            caller,
+		Verb:            c.verb,
+		Namespace:       c.namespace,
+		APIGroup:        c.group,
+		APIVersion:      "*",
+		Resource:        c.resource,
+		Name:            c.name,
+		ResourceRequest: true,
+	}
+}
+
+// resolve fills in the object of the request.
+func (a *Auth) resolve(req *http.Request, c check) resolvedCheck {
+	resolved := resolvedCheck{check: c, name: c.name}
+	switch {
+	case c.clusterScoped:
+	default:
+		resolved.namespace = a.namespace
+	}
+	if c.nameVar != "" {
+		resolved.name = mux.Vars(req)[c.nameVar]
+	}
+	return resolved
+}
+
+// guard returns a handler that runs h only when the caller holds every
+// permission the route declares.
+func (a *Auth) guard(declaration *routeDeclaration, h HandleFuncWithError) HandleFuncWithError {
+	return func(rw http.ResponseWriter, req *http.Request) error {
+		if !a.authorize(rw, req, declaration) {
+			return nil
+		}
+		return h(rw, req)
+	}
+}
+
+// requireDeclaration refuses every request whose route neither declares its
+// permissions nor is an open route, so that a route registered without a
+// declaration is not served by omission.
+func (a *Auth) requireDeclaration(registry *routeRegistry) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if a.mode == AuthModeDisabled {
+			return next
+		}
+		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			declaration, route := registry.find(req)
+			if declaration != nil || slices.Contains(openRoutes, route) {
+				next.ServeHTTP(rw, req)
+				return
+			}
+
+			caller, _ := UserFromContext(req.Context())
+			d := authDecision{req: req, route: route, caller: caller, check: authCheckDeclaration, verdict: authVerdictDeny, reason: "the route declares no permission"}
+			if !a.refuse(rw, d, http.StatusForbidden, undeclaredRouteMessage) {
+				next.ServeHTTP(rw, req)
+			}
+		})
+	}
+}
+
+const undeclaredRouteMessage = "the route declares no permission and is not served"
+
+// authorize reports whether the handler may run. When it returns false, the
+// response has been written.
+func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration) bool {
+	if a.mode == AuthModeDisabled {
+		return true
+	}
+
+	if declaration == nil {
+		// requireDeclaration has logged the decision, and refused the request
+		// in enforced mode. Refusing here as well keeps the handler closed
+		// should the router be built without it.
+		return !a.stop(rw, http.StatusForbidden, undeclaredRouteMessage)
+	}
+
+	caller, ok := UserFromContext(req.Context())
+	if !ok {
+		// The middleware has logged the failed authentication. In audit mode
+		// the request goes on without an identity, so there is nobody to
+		// authorize.
+		return !a.stop(rw, http.StatusUnauthorized, "missing bearer token")
+	}
+
+	return a.allowed(rw, req, declaration, caller, declaration.required)
+}
+
+// allowed asks for every check and reports whether the handler may run. When
+// it returns false, the response has been written.
+func (a *Auth) allowed(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, caller user.Info, required checks) bool {
+	route := declaration.key()
+	for _, c := range required {
+		resolved := a.resolve(req, c)
+
+		ctx, cancel := context.WithTimeout(req.Context(), a.accessReviewTimeout)
+		decision, reason, err := a.authz.Authorize(ctx, resolved.attributes(caller))
+		cancel()
+		d := authDecision{req: req, route: route, caller: caller, check: resolved.String(), verdict: authVerdictAllow}
+		if decision == authorizer.DecisionAllow {
+			a.logDecision(d)
+			continue
+		}
+
+		status := http.StatusForbidden
+		d.verdict, d.reason = authVerdictDeny, reason
+		message := fmt.Sprintf("user %q is not allowed to %v", caller.GetName(), resolved)
+		if err != nil {
+			status = http.StatusServiceUnavailable
+			d.verdict, d.reason = authVerdictError, err.Error()
+			message = fmt.Sprintf("cannot verify that user %q is allowed to %v: the access review by the Kubernetes API server failed", caller.GetName(), resolved)
+		}
+		if a.refuse(rw, d, status, message) {
+			return false
+		}
+	}
+	return true
 }
 
 // authDecision is one verdict on a request, as it is logged.
