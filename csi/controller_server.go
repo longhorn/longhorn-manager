@@ -227,15 +227,9 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 					if len(bvs) == 0 {
 						return nil, status.Errorf(codes.NotFound, "failed to restore CSI snapshot %v of volume %v: there is no backup volume", snapshot.SnapshotId, sourceVolumeName)
 					}
-					var backup *longhornclient.Backup
-					for _, bv := range bvs {
-						backup, err = cs.apiClient.BackupVolume.ActionBackupGet(bv, &longhornclient.BackupInput{Name: backupName})
-						if err != nil {
-							return nil, status.Errorf(codes.NotFound, "failed to restore CSI snapshot %v : failed to get backup %v: %v", snapshot.SnapshotId, backupName, err)
-						}
-						if backup != nil {
-							break
-						}
+					backup, err := cs.getBackupFromBackupVolumes(bvs, backupName)
+					if err != nil {
+						return nil, status.Errorf(codes.NotFound, "failed to restore CSI snapshot %v : failed to get backup %v: %v", snapshot.SnapshotId, backupName, err)
 					}
 					if backup == nil {
 						return nil, status.Errorf(codes.NotFound, "failed to restore CSI snapshot %v backup %s unavailable", snapshot.SnapshotId, backupName)
@@ -401,6 +395,26 @@ func (cs *ControllerServer) getBackupVolumes(volumeName string) ([]*longhornclie
 		log.Debugf("cannot find backup volume for volume %s", volumeName)
 	}
 	return bvs, nil
+}
+
+// getBackupFromBackupVolumes asks each backup volume of a volume for the
+// backup. The volume has one backup volume per backup target, and with API
+// authorization the BackupGet API refuses a backup of another backup volume
+// than the one it is called on. It returns no backup, and the error of each
+// backup volume, when no backup volume has it.
+func (cs *ControllerServer) getBackupFromBackupVolumes(bvs []*longhornclient.BackupVolume, backupName string) (*longhornclient.Backup, error) {
+	var errs []error
+	for _, bv := range bvs {
+		backup, err := cs.apiClient.BackupVolume.ActionBackupGet(bv, &longhornclient.BackupInput{Name: backupName})
+		if err != nil {
+			errs = append(errs, errors.Wrapf(err, "failed to get backup %v from backup volume %v", backupName, bv.Name))
+			continue
+		}
+		if backup != nil {
+			return backup, nil
+		}
+	}
+	return nil, errors.Join(errs...)
 }
 
 func (cs *ControllerServer) checkAndPrepareBackingImage(volumeName, backingImageName string, volumeParameters map[string]string, dataEngine string) error {
@@ -1379,22 +1393,25 @@ func (cs *ControllerServer) cleanupBackup(sourceVolumeName, id string) error {
 	if err != nil {
 		return err
 	}
+	// The volume has one backup volume per backup target. With API
+	// authorization, the BackupDelete API refuses a backup of another backup
+	// volume than the one it is called on, so try each until one accepts.
+	// A backup that is already gone is accepted by the first.
+	var errs []error
 	for _, bv := range backupVolumes {
-		// The BackupDelete API actually doesn't care about bv when deleting a backup.
-		// The bv is there for backward compatibility.
-		// Any bv will work
-		if bv.Name != "" {
-			_, err = cs.apiClient.BackupVolume.ActionBackupDelete(bv, &longhornclient.BackupInput{
-				Name: backupName,
-			})
-			if err != nil {
-				return err
-			}
+		if bv.Name == "" {
+			continue
+		}
+		_, err := cs.apiClient.BackupVolume.ActionBackupDelete(bv, &longhornclient.BackupInput{
+			Name: backupName,
+		})
+		if err == nil {
 			return nil
 		}
+		errs = append(errs, errors.Wrapf(err, "failed to delete backup %v through backup volume %v", backupName, bv.Name))
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (cs *ControllerServer) ListSnapshots(context.Context, *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
