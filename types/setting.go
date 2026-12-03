@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -175,6 +176,7 @@ const (
 	SettingNameDataEngineIobufLargePoolSize                             = SettingName("data-engine-iobuf-large-pool-size")
 	SettingNameDataEngineIobufSmallPoolSize                             = SettingName("data-engine-iobuf-small-pool-size")
 	SettingNameDataEngineCPUMask                                        = SettingName("data-engine-cpu-mask")
+	SettingNameDataEngineSPDKStartupOptions                             = SettingName("data-engine-spdk-startup-options")
 	SettingNameDataEngineNumberOfCPUCores                               = SettingName("data-engine-number-of-cpu-cores")
 	SettingNameDataEngineLogLevel                                       = SettingName("data-engine-log-level")
 	SettingNameDataEngineLogFlags                                       = SettingName("data-engine-log-flags")
@@ -308,6 +310,7 @@ var (
 		SettingNameDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize,
 		SettingNameDataEngineIobufSmallPoolSize,
+		SettingNameDataEngineSPDKStartupOptions,
 		SettingNameDataEngineCPUMask,
 		SettingNameDataEngineNumberOfCPUCores,
 		SettingNameDataEngineLogLevel,
@@ -483,6 +486,7 @@ var (
 		SettingNameDataEngineMemorySize:                                     SettingDefinitionDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize:                             SettingDefinitionDataEngineIobufLargePoolSize,
 		SettingNameDataEngineIobufSmallPoolSize:                             SettingDefinitionDataEngineIobufSmallPoolSize,
+		SettingNameDataEngineSPDKStartupOptions:                             SettingDefinitionDataEngineSPDKStartupOptions,
 		SettingNameDataEngineCPUMask:                                        SettingDefinitionDataEngineCPUMask,
 		SettingNameDataEngineNumberOfCPUCores:                               SettingDefinitionDataEngineNumberOfCPUCores,
 		SettingNameDataEngineLogLevel:                                       SettingDefinitionDataEngineLogLevel,
@@ -1940,7 +1944,7 @@ var (
 
 	SettingDefinitionDataEngineIobufLargePoolSize = SettingDefinition{
 		DisplayName: "Data Engine iobuf Large Pool Size",
-		Description: "Applies only to the V2 Data Engine. Sets the SPDK iobuf large buffer pool size (`large_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
+		Description: "DEPRECATED: use the Data Engine SPDK Startup Options setting (iobuf_set_options) instead; this setting still fills the parameter when that setting does not set it. Applies only to the V2 Data Engine. Sets the SPDK iobuf large buffer pool size (`large_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
 			"  - `6144` (default): allocates 792 MiB (`6144 x 132 KiB`) from the default `2048` MiB `Data Engine Memory Size` budget, relieving NVMe-oF TCP large-buffer exhaustion (`large_pool` `retry` / `NEED_BUFFER` stalls) on 1-NUMA and 2-NUMA nodes under heavy workloads (> 8 KiB I/O) and concurrent replica rebuilds. \n\n" +
 			"  - `1024` (minimum): SPDK's built-in default `large_pool_count` (132 MiB). \n\n" +
 			"  - Each large buffer consumes 132 KiB (`1024` -> 132 MiB, `4096` -> 528 MiB, `6144` -> 792 MiB, `16384` -> ~2 GiB) from `Data Engine Memory Size`. Because SPDK allocates `large_pool` as one contiguous block within a single NUMA node while Linux divides system-wide huge pages evenly across NUMA nodes, hosts with 4 or more NUMA nodes (for example, `2048` MiB split into `512` MiB per NUMA node) or a reduced `Data Engine Memory Size` must either increase `Data Engine Memory Size` and host huge pages or lower this setting toward `1024` so `spdk_tgt` can start. \n\n" +
@@ -1958,7 +1962,7 @@ var (
 
 	SettingDefinitionDataEngineIobufSmallPoolSize = SettingDefinition{
 		DisplayName: "Data Engine iobuf Small Pool Size",
-		Description: "Applies only to the V2 Data Engine. Sets the SPDK iobuf small buffer pool size (`small_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
+		Description: "DEPRECATED: use the Data Engine SPDK Startup Options setting (iobuf_set_options) instead; this setting still fills the parameter when that setting does not set it. Applies only to the V2 Data Engine. Sets the SPDK iobuf small buffer pool size (`small_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
 			"  - `8192` (default): SPDK's built-in default `small_pool_count`; behavior is unchanged. \n\n" +
 			"  - A larger value relieves NVMe-oF TCP small-buffer exhaustion (the `small_pool` `retry` / `NEED_BUFFER` stalls) under workloads whose I/O size fits within the iobuf small buffer size (8 KiB), e.g. 4 KiB random reads at high queue depth across many volumes. Values not greater than 8192 keep the SPDK default. \n\n" +
 			"  - Larger values consume more hugepage memory: each small buffer is 8 KiB, so the small pool uses `small_pool_count x 8 KiB` (8192 -> 64 MiB, 16384 -> 128 MiB, 65536 -> 512 MiB). This comes out of the SPDK target's fixed `Data Engine Memory Size` budget, so raise that setting accordingly or fewer volumes will fit per node. \n\n" +
@@ -1972,6 +1976,27 @@ var (
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: BuiltinIobufSmallPoolSize,
 		},
+	}
+
+	SettingDefinitionDataEngineSPDKStartupOptions = SettingDefinition{
+		DisplayName: "Data Engine SPDK Startup Options",
+		Description: "Applies only to the V2 Data Engine. Options of the SPDK target daemon in each V2 Instance Manager pod that can only be set " +
+			"before spdk_tgt starts, as a JSON object keyed by SPDK RPC method with the method parameters as values, for example iobuf_set_options " +
+			"or bdev_set_options (see https://spdk.io/doc/jsonrpc.html). Longhorn renders the object into the --json startup configuration of spdk_tgt " +
+			"without checking the methods or parameters: an option SPDK rejects makes spdk_tgt exit at startup and the Instance Manager pod restart " +
+			"until the setting is fixed. \n\n" +
+			"Changing the options recreates each V2 Instance Manager pod once no instance runs in it. " +
+			"It supersedes the deprecated Data Engine iobuf Large/Small Pool Size settings, which still fill large_pool_count and small_pool_count when not set here. \n\n" +
+			"Example:\n\n" +
+			"```json\n" +
+			"{\"iobuf_set_options\": {\"small_pool_count\": 16384, \"large_pool_count\": 2048}, \"bdev_set_options\": {\"bdev_io_pool_size\": 65536}}\n" +
+			"```",
+		Category:           SettingCategoryDangerZone,
+		Type:               SettingTypeString,
+		Required:           false,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		Default:            "",
 	}
 
 	SettingDefinitionDataEngineCPUMask = SettingDefinition{
@@ -3089,6 +3114,11 @@ func validateSettingString(name SettingName, definition SettingDefinition, value
 				return errors.Wrapf(err, "the value of %v is invalid", name)
 			}
 
+		case SettingNameDataEngineSPDKStartupOptions:
+			if _, err := UnmarshalSPDKStartupOptions(strValue); err != nil {
+				return errors.Wrapf(err, "the value of %v is invalid", name)
+			}
+
 		case SettingNameStorageNetwork:
 			fallthrough
 		case SettingNameEndpointNetworkForRWXVolume:
@@ -3371,4 +3401,71 @@ func validateResourceRequirements(requirements *corev1.ResourceRequirements) err
 		}
 	}
 	return nil
+}
+
+// SPDKStartupConfigEnvName is the instance manager pod env var that carries the rendered
+// spdk_tgt --json startup config; the launch wrapper writes it to a file for spdk_tgt.
+const SPDKStartupConfigEnvName = "SPDK_STARTUP_CONFIG"
+
+// SPDKStartupOptions is the parsed value of the data-engine-spdk-startup-options setting:
+// the params of each SPDK RPC method, keyed by method name. The methods and params are not
+// checked against SPDK; spdk_tgt rejects what it does not know and exits at startup.
+type SPDKStartupOptions map[string]map[string]interface{}
+
+// UnmarshalSPDKStartupOptions parses the setting value: a JSON object of method name to
+// parameter object. An empty value is an empty map.
+func UnmarshalSPDKStartupOptions(value string) (SPDKStartupOptions, error) {
+	options := SPDKStartupOptions{}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return options, nil
+	}
+	if err := json.Unmarshal([]byte(trimmed), &options); err != nil {
+		return nil, errors.Wrapf(err, "SPDK startup options must be a JSON object of method name to parameter object, got %v", trimmed)
+	}
+	// A null parameter only means "remove" in a merge patch; it is not a value for spdk_tgt.
+	for _, params := range options {
+		maps.DeleteFunc(params, func(_ string, value interface{}) bool { return value == nil })
+	}
+	return options, nil
+}
+
+// RenderSPDKStartupConfig renders the options as the spdk_tgt --json startup config:
+//
+//	{"subsystems": [{"subsystem": "iobuf", "config": [{"method": "iobuf_set_options", "params": {...}}]}, ...]}
+//
+// The subsystem is the method name up to its first underscore; spdk_tgt only uses it to skip
+// methods of subsystems that are not linked in. Methods without parameters are left out; an
+// empty result is the empty string, meaning no startup config is needed. Methods are sorted so
+// the output can be compared with a pod env.
+func RenderSPDKStartupConfig(options SPDKStartupOptions) (string, error) {
+	type configEntry struct {
+		Method string                 `json:"method"`
+		Params map[string]interface{} `json:"params"`
+	}
+	type subsystemEntry struct {
+		Subsystem string        `json:"subsystem"`
+		Config    []configEntry `json:"config"`
+	}
+
+	subsystems := []subsystemEntry{}
+	for _, method := range slices.Sorted(maps.Keys(options)) {
+		if len(options[method]) == 0 {
+			continue
+		}
+		subsystem, _, _ := strings.Cut(method, "_")
+		subsystems = append(subsystems, subsystemEntry{
+			Subsystem: subsystem,
+			Config:    []configEntry{{Method: method, Params: options[method]}},
+		})
+	}
+	if len(subsystems) == 0 {
+		return "", nil
+	}
+
+	configBytes, err := json.Marshal(map[string]interface{}{"subsystems": subsystems})
+	if err != nil {
+		return "", err
+	}
+	return string(configBytes), nil
 }

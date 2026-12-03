@@ -1097,16 +1097,16 @@ func (s *TestSuite) TestInterruptModeSettingRecreatesPodWithoutCPUIsolation(c *C
 		c.Assert(err, IsNil)
 
 		// The default large pool size is above SPDK's built-in default, so a pod created
-		// with the default setting carries the flag and is considered synced.
+		// with the default settings carries the rendered SPDK startup config and is considered synced.
 		podArgs := append([]string{
 			"--spdk-memory-size", "1024",
-			"--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", types.DefaultIobufLargePoolSize),
 		}, isolationArgs...)
 		pod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, im.Name, im.Namespace, im.Spec.NodeID)
 		pod.Spec.Containers = []corev1.Container{{
 			Name:    "instance-manager",
 			Command: []string{"instance-manager"},
 			Args:    podArgs,
+			Env:     []corev1.EnvVar{{Name: types.SPDKStartupConfigEnvName, Value: defaultSPDKStartupConfig(c)}},
 			Resources: corev1.ResourceRequirements{
 				// A V2 instance manager pod always carries the memory request the controller fills in.
 				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
@@ -1235,7 +1235,6 @@ func (s *TestSuite) TestDedicatedMainCoreSettingRecreatesPod(c *C) {
 		// Every other danger zone setting is at its default, which these args match.
 		podArgs := []string{
 			"--spdk-memory-size", "1024",
-			"--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", types.DefaultIobufLargePoolSize),
 			"--enable-irq-affinity", "--enable-workqueue-affinity", "--enable-rps",
 		}
 		if tc.podHasFlag {
@@ -1246,6 +1245,7 @@ func (s *TestSuite) TestDedicatedMainCoreSettingRecreatesPod(c *C) {
 			Name:    "instance-manager",
 			Command: []string{"instance-manager"},
 			Args:    podArgs,
+			Env:     []corev1.EnvVar{{Name: types.SPDKStartupConfigEnvName, Value: defaultSPDKStartupConfig(c)}},
 			Resources: corev1.ResourceRequirements{
 				// A V2 instance manager pod always carries the memory request the controller fills in.
 				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
@@ -1350,9 +1350,9 @@ func (s *TestSuite) TestHandlePodRecreatesPodWithOutdatedCPURequest(c *C) {
 			Command: []string{"instance-manager"},
 			Args: []string{
 				"--spdk-memory-size", "1024",
-				"--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", types.DefaultIobufLargePoolSize),
 				"--enable-irq-affinity", "--enable-workqueue-affinity", "--enable-rps",
 			},
+			Env: []corev1.EnvVar{{Name: types.SPDKStartupConfigEnvName, Value: defaultSPDKStartupConfig(c)}},
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{"cpu": resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
 				Limits: corev1.ResourceList{
@@ -1432,6 +1432,16 @@ func (s *TestSuite) TestHandleErrRetriesNotServingInstanceManager(c *C) {
 			c.Assert(imc.queue.NumRequeues(key), Equals, 0, Commentf(name))
 		}
 	}
+}
+
+// defaultSPDKStartupConfig is the SPDK startup config rendered for the default settings: the
+// deprecated large pool size default is above SPDK's built-in default and fills iobuf_set_options.
+func defaultSPDKStartupConfig(c *C) string {
+	config, err := types.RenderSPDKStartupConfig(types.SPDKStartupOptions{
+		"iobuf_set_options": {"large_pool_count": int64(types.DefaultIobufLargePoolSize)},
+	})
+	c.Assert(err, IsNil)
+	return config
 }
 
 func newInstanceManagerPodWithCPURequest(name, nodeID, cpuRequest string, phase corev1.PodPhase, dataEngine longhorn.DataEngineType) *corev1.Pod {

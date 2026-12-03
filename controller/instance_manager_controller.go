@@ -269,6 +269,7 @@ func (imc *InstanceManagerController) isResponsibleForSetting(obj interface{}) b
 		types.SettingName(setting.Name) == types.SettingNameDataEngineCPUMask ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineIobufLargePoolSize ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineIobufSmallPoolSize ||
+		types.SettingName(setting.Name) == types.SettingNameDataEngineSPDKStartupOptions ||
 		types.SettingName(setting.Name) == types.SettingNameOrphanResourceAutoDeletion ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineHugepageEnabled ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineMemorySize ||
@@ -1026,10 +1027,8 @@ func (imc *InstanceManagerController) areDangerZoneSettingsSyncedToIMPod(im *lon
 			}
 		case types.SettingNameDataEngineInterruptModeEnabled:
 			isSettingSynced, err = imc.isSettingInterruptModeEnabledSynced(setting, im)
-		case types.SettingNameDataEngineIobufLargePoolSize:
-			isSettingSynced, err = imc.isSettingIobufLargePoolSizeSynced(im, pod)
-		case types.SettingNameDataEngineIobufSmallPoolSize:
-			isSettingSynced, err = imc.isSettingIobufSmallPoolSizeSynced(im, pod)
+		case types.SettingNameDataEngineIobufLargePoolSize, types.SettingNameDataEngineIobufSmallPoolSize, types.SettingNameDataEngineSPDKStartupOptions:
+			isSettingSynced, err = imc.isSettingSPDKStartupConfigSynced(im, pod)
 		case types.SettingNameDataEngineCPUIsolationEnabled:
 			isSettingSynced, err = imc.isSettingCPUIsolationEnabledSynced(setting, im, pod)
 		case types.SettingNameDataEngineDedicatedMainCoreEnabled:
@@ -1468,37 +1467,55 @@ func (imc *InstanceManagerController) nodeHasEnoughHugepageTotalCapacity(im *lon
 	return hugepages2MiAllocatable.Cmp(hugepageRequested) >= 0, nil
 }
 
-// isSettingIobufLargePoolSizeSynced checks whether the pod's --spdk-iobuf-large-pool-size
-// argument matches the current setting. A value not greater than SPDK's built-in default
-// (types.BuiltinIobufLargePoolSize) means the flag is omitted from the pod args, so an
-// absent flag is considered synced; this prevents recreating existing pods that predate the setting
-// when the setting is at SPDK's built-in default.
-func (imc *InstanceManagerController) isSettingIobufLargePoolSizeSynced(im *longhorn.InstanceManager, pod *corev1.Pod) (bool, error) {
+// getSPDKStartupConfig renders the spdk_tgt startup config of the instance manager from the
+// data-engine-spdk-startup-options setting, with the deprecated iobuf pool size
+// settings filling iobuf_set_options parameters the setting leaves unset when they are above
+// their SPDK default. An empty string means no startup config is needed.
+func (imc *InstanceManagerController) getSPDKStartupConfig(im *longhorn.InstanceManager) (string, error) {
 	if types.IsDataEngineV1(im.Spec.DataEngine) {
-		return true, nil
+		return "", nil
 	}
 
-	if len(pod.Spec.Containers) == 0 {
-		return false, nil
+	setting, err := imc.ds.GetSettingWithAutoFillingRO(types.SettingNameDataEngineSPDKStartupOptions)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineSPDKStartupOptions)
+	}
+	options, err := types.UnmarshalSPDKStartupOptions(setting.Value)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to parse %v setting", types.SettingNameDataEngineSPDKStartupOptions)
 	}
 
 	iobufLargePoolSize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineIobufLargePoolSize, im.Spec.DataEngine)
 	if err != nil {
-		return false, err
+		return "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineIobufLargePoolSize)
 	}
+	iobufSmallPoolSize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineIobufSmallPoolSize, im.Spec.DataEngine)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineIobufSmallPoolSize)
+	}
+	// The deprecated pool size settings fill iobuf_set_options when above the SPDK default.
+	fillLegacy := func(param string, size, spdkDefault int64) {
+		if size <= spdkDefault {
+			return
+		}
+		if options["iobuf_set_options"] == nil {
+			options["iobuf_set_options"] = map[string]interface{}{}
+		}
+		if _, ok := options["iobuf_set_options"][param]; !ok {
+			options["iobuf_set_options"][param] = size
+		}
+	}
+	fillLegacy("large_pool_count", iobufLargePoolSize, types.BuiltinIobufLargePoolSize)
+	fillLegacy("small_pool_count", iobufSmallPoolSize, types.BuiltinIobufSmallPoolSize)
 
-	expected := ""
-	if iobufLargePoolSize > types.BuiltinIobufLargePoolSize {
-		expected = fmt.Sprintf("%d", iobufLargePoolSize)
-	}
-	current := getContainerArgValue(pod.Spec.Containers[0].Args, "--spdk-iobuf-large-pool-size")
-	return current == expected, nil
+	return types.RenderSPDKStartupConfig(options)
 }
 
-// isSettingIobufSmallPoolSizeSynced checks the pod's --spdk-iobuf-small-pool-size against the
-// setting. At or below SPDK's built-in default (types.BuiltinIobufSmallPoolSize) the flag
-// is omitted, so an absent flag is synced.
-func (imc *InstanceManagerController) isSettingIobufSmallPoolSizeSynced(im *longhorn.InstanceManager, pod *corev1.Pod) (bool, error) {
+// isSettingSPDKStartupConfigSynced checks whether the SPDK_STARTUP_CONFIG env of the pod matches the
+// startup config rendered from the current settings. A pod created by an older manager carries the
+// iobuf pool sizes as --spdk-iobuf-*-pool-size args instead; it is synced when no config is needed
+// and the args are absent, and otherwise recreated once no instance runs in it.
+func (imc *InstanceManagerController) isSettingSPDKStartupConfigSynced(im *longhorn.InstanceManager, pod *corev1.Pod) (bool, error) {
 	if types.IsDataEngineV1(im.Spec.DataEngine) {
 		return true, nil
 	}
@@ -1507,16 +1524,17 @@ func (imc *InstanceManagerController) isSettingIobufSmallPoolSizeSynced(im *long
 		return false, nil
 	}
 
-	iobufSmallPoolSize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineIobufSmallPoolSize, im.Spec.DataEngine)
+	expected, err := imc.getSPDKStartupConfig(im)
 	if err != nil {
 		return false, err
 	}
 
-	expected := ""
-	if iobufSmallPoolSize > types.BuiltinIobufSmallPoolSize {
-		expected = fmt.Sprintf("%d", iobufSmallPoolSize)
+	current := getContainerEnvValue(pod.Spec.Containers[0].Env, types.SPDKStartupConfigEnvName)
+	if current == "" && expected == "" {
+		// TODO: remove once no instance manager pod built by a manager without the SPDK startup config can be running.
+		return getContainerArgValue(pod.Spec.Containers[0].Args, "--spdk-iobuf-large-pool-size") == "" &&
+			getContainerArgValue(pod.Spec.Containers[0].Args, "--spdk-iobuf-small-pool-size") == "", nil
 	}
-	current := getContainerArgValue(pod.Spec.Containers[0].Args, "--spdk-iobuf-small-pool-size")
 	return current == expected, nil
 }
 
@@ -1536,6 +1554,15 @@ func (imc *InstanceManagerController) isSettingDedicatedMainCoreEnabledSynced(im
 
 	hasFlag := slices.Contains(pod.Spec.Containers[0].Args, "--spdk-no-dedicated-main-core")
 	return hasFlag == !dedicatedMainCoreEnabled, nil
+}
+
+func getContainerEnvValue(env []corev1.EnvVar, name string) string {
+	for _, variable := range env {
+		if variable.Name == name {
+			return variable.Value
+		}
+	}
+	return ""
 }
 
 func (imc *InstanceManagerController) syncInstanceManagerAPIVersion(im *longhorn.InstanceManager) error {
@@ -2329,6 +2356,7 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		return nil, err
 	}
 
+	spdkStartupConfig := ""
 	if types.IsDataEngineV2(dataEngine) {
 		// spdk_tgt doesn't support log level option, so we don't need to pass the log level to the instance manager.
 		// The log level will be applied in the reconciliation of instance manager controller.
@@ -2380,20 +2408,12 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			return nil, err
 		}
 
-		// iobuf large pool size (large_pool_count) for the SPDK target. A value not
-		// greater than SPDK's built-in default (types.BuiltinIobufLargePoolSize) is
-		// a no-op, so the flag is omitted and behavior is unchanged. A larger value is
-		// consumed by the instance-manager launch wrapper, which generates an SPDK
-		// startup JSON config (the iobuf pool can only be sized during spdk_tgt startup).
-		iobufLargePoolSize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineIobufLargePoolSize, dataEngine)
+		// The SPDK startup-only options (iobuf pool sizes and the other methods of the
+		// data-engine-spdk-startup-options setting) travel in the SPDK_STARTUP_CONFIG env var,
+		// which the launch wrapper writes to the --json startup config of spdk_tgt.
+		spdkStartupConfig, err = imc.getSPDKStartupConfig(im)
 		if err != nil {
-			return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineIobufLargePoolSize)
-		}
-
-		// iobuf small pool size (small_pool_count), handled the same way as the large pool above.
-		iobufSmallPoolSize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineIobufSmallPoolSize, dataEngine)
-		if err != nil {
-			return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineIobufSmallPoolSize)
+			return nil, err
 		}
 
 		dedicatedMainCoreEnabled, err := imc.ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineDedicatedMainCoreEnabled, dataEngine)
@@ -2409,12 +2429,6 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			"--spdk-memory-size", fmt.Sprintf("%d", memory),
 		}
 		// Must precede "daemon" so the launch wrapper consumes it as an SPDK option.
-		if iobufLargePoolSize > types.BuiltinIobufLargePoolSize {
-			args = append(args, "--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", iobufLargePoolSize))
-		}
-		if iobufSmallPoolSize > types.BuiltinIobufSmallPoolSize {
-			args = append(args, "--spdk-iobuf-small-pool-size", fmt.Sprintf("%d", iobufSmallPoolSize))
-		}
 		if !dedicatedMainCoreEnabled {
 			args = append(args, "--spdk-no-dedicated-main-core")
 		}
@@ -2516,6 +2530,13 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			Value: tz,
 		})
 	}
+	if types.IsDataEngineV2(dataEngine) && spdkStartupConfig != "" {
+		podEnv = append(podEnv, corev1.EnvVar{
+			Name:  types.SPDKStartupConfigEnvName,
+			Value: spdkStartupConfig,
+		})
+	}
+
 	podSpec.Spec.Containers[0].Env = podEnv
 
 	// Set volume mounts
