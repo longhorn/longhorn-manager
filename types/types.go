@@ -356,6 +356,11 @@ const (
 	KubeAPIQPS   = 50
 	KubeAPIBurst = 100
 
+	// LonghornAPIAudience is the audience of the ServiceAccount tokens issued
+	// for the Longhorn REST API. Such a token is of no use against the
+	// Kubernetes API server.
+	LonghornAPIAudience = "longhorn-manager"
+
 	CSISidecarMetricsPort         = 8000
 	CSISidecarPortNameAttacher    = "csi-attacher"
 	CSISidecarPortNameProvisioner = "csi-provisioner"

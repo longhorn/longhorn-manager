@@ -58,6 +58,8 @@ func NewRouter(s *Server) *mux.Router {
 	// Apply manager-url middleware to all API routes (including previously registered routes)
 	r.Use(ManagerURLMiddleware(s))
 
+	r.Use(s.auth.Middleware)
+
 	r.Methods("GET").Path("/v1").Handler(versionHandler)
 	r.Methods("GET").Path("/v1/apiversions").Handler(versionsHandler)
 	r.Methods("GET").Path("/v1/apiversions/v1").Handler(versionHandler)
