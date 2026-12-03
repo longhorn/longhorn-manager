@@ -1032,12 +1032,17 @@ func (s *TestSuite) TestReplicaScheduler(c *C) {
 	}
 	node1 = newNode(TestNode1, TestNamespace, TestZone1, true, longhorn.ConditionStatusTrue)
 	tc.engineImage.Status.NodeDeploymentMap[node1.Name] = true
+	// The replica is being evicted from disk1, so the scheduler may move it to disk2 on the same node.
+	evictingDisk := newDisk(TestDefaultDataPath, false, 0)
+	evictingDisk.EvictionRequested = true
 	disk = newDisk(TestDefaultDataPath, true, 0)
 	node1.Spec.Disks = map[string]longhorn.DiskSpec{
-		getDiskID(TestNode1, "1"): disk,
+		getDiskID(TestNode1, "1"): evictingDisk,
+		getDiskID(TestNode1, "2"): disk,
 	}
 	alreadyScheduledReplica := newReplicaForVolume(tc.volume)
 	alreadyScheduledReplica.Spec.NodeID = TestNode1
+	alreadyScheduledReplica.Spec.DiskID = getDiskID(TestNode1, "1")
 	alreadyScheduledReplica.Spec.EvictionRequested = true
 	tc.allReplicas[alreadyScheduledReplica.Name] = alreadyScheduledReplica
 	node1.Status.DiskStatus = map[string]*longhorn.DiskStatus{
@@ -1052,15 +1057,25 @@ func (s *TestSuite) TestReplicaScheduler(c *C) {
 			Type:             longhorn.DiskTypeFilesystem,
 			ScheduledReplica: map[string]int64{alreadyScheduledReplica.Name: TestVolumeSize},
 		},
+		getDiskID(TestNode1, "2"): {
+			StorageAvailable: TestDiskAvailableSize,
+			StorageScheduled: 0,
+			StorageMaximum:   TestDiskSize,
+			Conditions: []longhorn.Condition{
+				newCondition(longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusTrue),
+			},
+			DiskUUID: getDiskID(TestNode1, "2"),
+			Type:     longhorn.DiskTypeFilesystem,
+		},
 	}
 	expectNode1 = newNode(TestNode1, TestNamespace, TestZone1, true, longhorn.ConditionStatusTrue)
 	expectNode1.Spec.Disks = map[string]longhorn.DiskSpec{
-		getDiskID(TestNode1, "1"): disk,
+		getDiskID(TestNode1, "2"): disk,
 	}
 	disk = newDisk(TestDefaultDataPath, true, 0)
 	expectNode1 = newNode(TestNode1, TestNamespace, TestZone1, true, longhorn.ConditionStatusTrue)
 	expectNode1.Spec.Disks = map[string]longhorn.DiskSpec{
-		getDiskID(TestNode1, "1"): disk,
+		getDiskID(TestNode1, "2"): disk,
 	}
 	disk = newDisk(TestDefaultDataPath, true, 0)
 	node2 = newNode(TestNode2, TestNamespace, TestZone2, true, longhorn.ConditionStatusTrue)
@@ -1114,12 +1129,16 @@ func (s *TestSuite) TestReplicaScheduler(c *C) {
 	}
 	node1 = newNode(TestNode1, TestNamespace, TestZone1, true, longhorn.ConditionStatusTrue)
 	tc.engineImage.Status.NodeDeploymentMap[node1.Name] = true
+	evictingDisk = newDisk(TestDefaultDataPath, false, 0)
+	evictingDisk.EvictionRequested = true
 	disk = newDisk(TestDefaultDataPath, true, 0)
 	node1.Spec.Disks = map[string]longhorn.DiskSpec{
-		getDiskID(TestNode1, "1"): disk,
+		getDiskID(TestNode1, "1"): evictingDisk,
+		getDiskID(TestNode1, "2"): disk,
 	}
 	alreadyScheduledReplica = newReplicaForVolume(tc.volume)
 	alreadyScheduledReplica.Spec.NodeID = TestNode1
+	alreadyScheduledReplica.Spec.DiskID = getDiskID(TestNode1, "1")
 	alreadyScheduledReplica.Spec.EvictionRequested = true
 	tc.allReplicas[alreadyScheduledReplica.Name] = alreadyScheduledReplica
 	node1.Status.DiskStatus = map[string]*longhorn.DiskStatus{
@@ -1133,6 +1152,16 @@ func (s *TestSuite) TestReplicaScheduler(c *C) {
 			DiskUUID:         getDiskID(TestNode1, "1"),
 			Type:             longhorn.DiskTypeFilesystem,
 			ScheduledReplica: map[string]int64{alreadyScheduledReplica.Name: TestVolumeSize},
+		},
+		getDiskID(TestNode1, "2"): {
+			StorageAvailable: TestDiskAvailableSize,
+			StorageScheduled: 0,
+			StorageMaximum:   TestDiskSize,
+			Conditions: []longhorn.Condition{
+				newCondition(longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusTrue),
+			},
+			DiskUUID: getDiskID(TestNode1, "2"),
+			Type:     longhorn.DiskTypeFilesystem,
 		},
 	}
 	disk = newDisk(TestDefaultDataPath, true, 0)
@@ -1192,6 +1221,47 @@ func (s *TestSuite) TestReplicaScheduler(c *C) {
 	tc.replicaNodeSoftAntiAffinity = "false" // Do not allow replicas to schedule to the same node.
 	tc.replicaZoneSoftAntiAffinity = "false" // Do not allow replicas to schedule to the same zone.
 	testCases["fail scheduling when doing so would reuse an invalid evicting node"] = tc
+
+	// Test fail scheduling to the node of a replica whose EvictionRequested is stale. The node controller clears
+	// replica.Spec.EvictionRequested asynchronously, so right after a node eviction is cancelled (and scheduling
+	// re-enabled) the replica may still be flagged although neither its node nor its disk requests eviction.
+	// Ref: https://github.com/longhorn/longhorn/issues/14208
+	tc = generateSchedulerTestCase()
+	daemon1 = newDaemonPod(corev1.PodRunning, TestDaemon1, TestNamespace, TestNode1, TestIP1)
+	tc.daemons = []*corev1.Pod{
+		daemon1,
+	}
+	node1 = newNode(TestNode1, TestNamespace, TestZone1, true, longhorn.ConditionStatusTrue)
+	tc.engineImage.Status.NodeDeploymentMap[node1.Name] = true
+	disk = newDisk(TestDefaultDataPath, true, 0)
+	node1.Spec.Disks = map[string]longhorn.DiskSpec{
+		getDiskID(TestNode1, "1"): disk,
+	}
+	alreadyScheduledReplica = newReplicaForVolume(tc.volume)
+	alreadyScheduledReplica.Spec.NodeID = TestNode1
+	alreadyScheduledReplica.Spec.DiskID = getDiskID(TestNode1, "1")
+	alreadyScheduledReplica.Spec.EvictionRequested = true
+	tc.allReplicas[alreadyScheduledReplica.Name] = alreadyScheduledReplica
+	node1.Status.DiskStatus = map[string]*longhorn.DiskStatus{
+		getDiskID(TestNode1, "1"): {
+			StorageAvailable: TestDiskAvailableSize,
+			StorageScheduled: TestVolumeSize,
+			StorageMaximum:   TestDiskSize,
+			Conditions: []longhorn.Condition{
+				newCondition(longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusTrue),
+			},
+			DiskUUID:         getDiskID(TestNode1, "1"),
+			Type:             longhorn.DiskTypeFilesystem,
+			ScheduledReplica: map[string]int64{alreadyScheduledReplica.Name: TestVolumeSize},
+		},
+	}
+	tc.nodes = map[string]*longhorn.Node{TestNode1: node1}
+	tc.err = false
+	tc.firstNilReplica = 0                   // The node already holds a replica that is no longer evicting.
+	tc.replicaNodeSoftAntiAffinity = "false" // Do not allow replicas to schedule to the same node.
+	tc.replicaZoneSoftAntiAffinity = "true"  // Allow replicas to schedule to the same zone.
+	tc.replicaDiskSoftAntiAffinity = "true"  // Allow replicas to schedule to the same disk.
+	testCases["fail scheduling to a node whose replica has a stale eviction request"] = tc
 
 	// Test potentially reusable replica before interval expires
 	// We should fail to schedule a new replica to this node until the interval expires.
@@ -1855,6 +1925,23 @@ func (s *TestSuite) TestGetCurrentNodesAndZones(c *C) {
 		return replicaMap
 	}
 
+	generateNodeWithDisk := func(nodeName, zoneName string, diskEvictionRequested bool) *longhorn.Node {
+		node := generateNodeInZone(nodeName, zoneName)
+		node.Spec.Disks = map[string]longhorn.DiskSpec{
+			getDiskID(nodeName, "1"): {EvictionRequested: diskEvictionRequested},
+		}
+		node.Status.DiskStatus = map[string]*longhorn.DiskStatus{
+			getDiskID(nodeName, "1"): {DiskUUID: getDiskID(nodeName, "1")},
+		}
+		return node
+	}
+
+	generateReplicaOnDisk := func(replicaName, nodeName string, evictionRequested bool) *longhorn.Replica {
+		replica := generateReplica(replicaName, nodeName, evictionRequested)
+		replica.Spec.DiskID = getDiskID(nodeName, "1")
+		return replica
+	}
+
 	verifyNodeNames := func(usedNodeNames []string, usedNodes map[string]*longhorn.Node) {
 		c.Assert(len(usedNodes), Equals, len(usedNodeNames))
 		for _, usedNodeName := range usedNodeNames {
@@ -1914,9 +2001,9 @@ func (s *TestSuite) TestGetCurrentNodesAndZones(c *C) {
 			// A previous attempt at refactoring the scheduler gave different results depending on the loop order of
 			// replicas. We can't guarantee the loop order in this test case, but generally, it sees the evicting
 			// replica first.
-			nodeInfo: generateNodeMap(generateNodeInZone(TestNode1, TestZone1)),
-			replicas: generateReplicaMap(generateReplica(TestReplica1, TestNode1, true),
-				generateReplica(TestReplica2, TestNode1, false)),
+			nodeInfo: generateNodeMap(generateNodeWithDisk(TestNode1, TestZone1, true)),
+			replicas: generateReplicaMap(generateReplicaOnDisk(TestReplica1, TestNode1, true),
+				generateReplicaOnDisk(TestReplica2, TestNode1, false)),
 			expectUsedNodeNames:         []string{TestNode1},
 			expectUsedZoneNames:         []string{TestZone1},
 			expectOnlyEvictingNodeNames: []string{},
@@ -1926,9 +2013,9 @@ func (s *TestSuite) TestGetCurrentNodesAndZones(c *C) {
 			// A previous attempt at refactoring the scheduler gave different results depending on the loop order of
 			// replicas. We can't guarantee the loop order in this test case, but generally, it sees the not evicting
 			// replica first.
-			nodeInfo: generateNodeMap(generateNodeInZone(TestNode1, TestZone1)),
-			replicas: generateReplicaMap(generateReplica(TestReplica1, TestNode1, false),
-				generateReplica(TestReplica2, TestNode1, true)),
+			nodeInfo: generateNodeMap(generateNodeWithDisk(TestNode1, TestZone1, true)),
+			replicas: generateReplicaMap(generateReplicaOnDisk(TestReplica1, TestNode1, false),
+				generateReplicaOnDisk(TestReplica2, TestNode1, true)),
 			expectUsedNodeNames:         []string{TestNode1},
 			expectUsedZoneNames:         []string{TestZone1},
 			expectOnlyEvictingNodeNames: []string{},
