@@ -42,9 +42,8 @@ func CollectHealthDataForBlockDevice(devicePath, diskName string, logger logrus.
 // CollectHealthDataForBlockDevices collects health data for a disk made of
 // several block devices, such as an lvm disk. Each entry is keyed by the disk
 // name and the physical device, so the devices coexist in the disk status. A
-// path that does not resolve to a block device (a volume group name, or a
-// device that is gone) is skipped; collection fails only when no device
-// could be sampled.
+// path that does not resolve to a block device (a device that is gone) is
+// skipped; collection fails only when no device could be sampled.
 func CollectHealthDataForBlockDevices(devicePaths []string, diskName string, logger logrus.FieldLogger) (map[string]longhorn.HealthData, error) {
 	log := logger.WithField("diskName", diskName)
 	devices := map[string]string{}
