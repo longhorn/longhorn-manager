@@ -1841,11 +1841,11 @@ func IsInstanceManagerUpgradeAuthorizedByControl(imu *longhorn.InstanceManagerUp
 }
 
 // lvmDiskPathSeparator separates the block devices of a local data engine
-// disk path: `dev[;dev...]`, or a volume group name on its own.
+// disk path: `dev[;dev...]`.
 const lvmDiskPathSeparator = ";"
 
 // SplitLVMDiskPath returns the cleaned, non-empty elements of a local data
-// engine disk path: its block devices, or the single volume group name.
+// engine disk path: its block devices.
 func SplitLVMDiskPath(diskPath string) []string {
 	var elements []string
 	for _, element := range strings.Split(diskPath, lvmDiskPathSeparator) {

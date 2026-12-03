@@ -132,8 +132,7 @@ func getHealthDataFromBlockDevice(diskName, diskPath string, logger logrus.Field
 }
 
 // getLVMDiskHealth collects the health of every block device of a local data
-// engine disk. A disk registered by volume group name lists no device, so
-// collection fails and the disk carries no health data.
+// engine disk.
 func getLVMDiskHealth(diskName, diskPath string, logger logrus.FieldLogger) (map[string]longhorn.HealthData, error) {
 	return util.CollectHealthDataForBlockDevices(types.SplitLVMDiskPath(diskPath), diskName, logger)
 }

@@ -28,8 +28,8 @@ type DiskSpecApplyConfiguration struct {
 	Type *longhornv1beta2.DiskType `json:"diskType,omitempty"`
 	// Path is the mount point of a filesystem disk, the block device of a
 	// block disk, or, for an lvm disk, the block devices to make a volume
-	// group from (separated by ";") or the name of an existing empty volume
-	// group. The path of an lvm disk cannot change once set.
+	// group from (separated by ";"). The path of an lvm disk cannot change
+	// once set.
 	Path       *string                     `json:"path,omitempty"`
 	DiskDriver *longhornv1beta2.DiskDriver `json:"diskDriver,omitempty"`
 	// ProvisioningMode is the immutable allocation mode of the disk's

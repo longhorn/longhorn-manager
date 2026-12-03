@@ -292,8 +292,8 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 	}
 
 	// Validate immutable disk fields: the type and provisioning mode of every
-	// disk, and the path of an LVM disk, which names the volume group it was
-	// registered from
+	// disk, and the path of an LVM disk, which lists the devices its volume
+	// group was created from
 	for name, disk := range oldNode.Spec.Disks {
 		if newDisk, ok := newNode.Spec.Disks[name]; ok {
 			if disk.Type != "" && disk.Type != newDisk.Type {
