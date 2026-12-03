@@ -693,6 +693,61 @@ func TestValidateSettingNodeGroupOverridesInDataStore(t *testing.T) {
 	require.ErrorContains(t, err, "node-storage")
 }
 
+func TestValidateV2InstanceManagerMemoryPerNode(t *testing.T) {
+	const testNamespace = "longhorn-system"
+	ds, _, _, informerFactories := newNodeGroupTestDataStore(t)
+	settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	require.NoError(t, informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-storage", Labels: map[string]string{types.NodeSettingGroupLabelKey: "storage"}}}))
+	require.NoError(t, informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(
+		&longhorn.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-storage", Namespace: testNamespace}}))
+
+	requirements := string(types.SettingNameSystemManagedNodeComponentsResourceRequirements)
+
+	// With hugepages enabled (the default), SPDK memory comes from hugepages, so the memory
+	// limit is not held against data-engine-memory-size.
+	_, err := ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "1Gi"}}}`, nil)
+	require.NoError(t, err)
+
+	// With hugepages disabled, SPDK allocates data-engine-memory-size (default 2048Mi) of
+	// regular memory, so a limit below that would get the instance manager OOM-killed.
+	require.NoError(t, settingIndexer.Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataEngineHugepageEnabled), Namespace: testNamespace},
+		Value:      `{"v2":"false"}`,
+	}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "1Gi"}}}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "4Gi"}}}`, nil)
+	require.NoError(t, err)
+
+	// The check resolves per node: a too-low group override is rejected even when the global
+	// block is fine.
+	_, err = ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "4Gi"}}}`,
+		map[string]string{"storage": `{"instance-manager-v2": {"limits": {"memory": "1Gi"}}}`})
+	require.ErrorContains(t, err, "node-storage")
+
+	// Changing the other settings involved is checked against the stored memory limit too:
+	// raising data-engine-memory-size above the limit is rejected.
+	require.NoError(t, settingIndexer.Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: requirements, Namespace: testNamespace},
+		Value:      `{"instance-manager-v2": {"limits": {"memory": "4Gi"}}}`,
+	}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineMemorySize), `{"v2":"8192"}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineMemorySize), `{"v2":"1024"}`, nil)
+	require.NoError(t, err)
+
+	// And so is disabling hugepages while the stored limit is below the stored memory size.
+	require.NoError(t, settingIndexer.Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataEngineMemorySize), Namespace: testNamespace},
+		Value:      `{"v2":"8192"}`,
+	}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineHugepageEnabled), `{"v2":"false"}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineHugepageEnabled), `{"v2":"true"}`, nil)
+	require.NoError(t, err)
+}
+
 func TestGetNodeComponentResourceRequirementsForNode(t *testing.T) {
 	const testNamespace = "longhorn-system"
 	ds, lhClient, kubeClient, informerFactories := newNodeGroupTestDataStore(t)

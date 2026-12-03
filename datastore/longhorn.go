@@ -8555,6 +8555,14 @@ func (s *DataStore) ValidateSettingNodeGroupOverrides(name, value string, overri
 			return nil, errors.Wrapf(err, "failed to validate setting %v", name)
 		}
 	}
+	switch types.SettingName(name) {
+	case types.SettingNameSystemManagedNodeComponentsResourceRequirements,
+		types.SettingNameDataEngineMemorySize,
+		types.SettingNameDataEngineHugepageEnabled:
+		if err := s.validateV2InstanceManagerMemoryPerNode(types.SettingName(name), value, normalized); err != nil {
+			return nil, errors.Wrapf(err, "failed to validate setting %v", name)
+		}
+	}
 	return normalized, nil
 }
 
@@ -8597,6 +8605,92 @@ func (s *DataStore) validateDataEngineCoreNumberPerNode(value string, overrides 
 			if err := validateDataEngineCoreNumber(int(coreNumber.(int64)), dataEngine, []*longhorn.Node{node}, mask); err != nil {
 				return errors.Wrapf(err, "node %v", node.Name)
 			}
+		}
+	}
+	return nil
+}
+
+// validateV2InstanceManagerMemoryPerNode rejects a memory limit of the v2 instance manager below
+// data-engine-memory-size on nodes with hugepages disabled: SPDK then allocates that much regular
+// memory, so a lower limit gets the pod OOM-killed. The setting being changed is passed as
+// value/overrides; the other settings involved are read from the store. Like the per-node CPU core
+// check, this runs on setting updates only; relabeling a node into another group is not re-checked.
+func (s *DataStore) validateV2InstanceManagerMemoryPerNode(changed types.SettingName, value string, overrides map[string]string) error {
+	resolve := func(name types.SettingName) (string, map[string]string, error) {
+		if name == changed {
+			return value, overrides, nil
+		}
+		setting, err := s.GetSettingWithAutoFillingRO(name)
+		if err != nil {
+			return "", nil, err
+		}
+		return setting.Value, setting.NodeGroupOverrides, nil
+	}
+	requirementsValue, requirementsOverrides, err := resolve(types.SettingNameSystemManagedNodeComponentsResourceRequirements)
+	if err != nil {
+		return err
+	}
+	memorySizeValue, memorySizeOverrides, err := resolve(types.SettingNameDataEngineMemorySize)
+	if err != nil {
+		return err
+	}
+	hugepageValue, hugepageOverrides, err := resolve(types.SettingNameDataEngineHugepageEnabled)
+	if err != nil {
+		return err
+	}
+	nodes, err := s.ListNodesRO()
+	if err != nil {
+		return errors.Wrap(err, "failed to list nodes")
+	}
+	for _, node := range nodes {
+		group, err := s.getNodeSettingGroup(node.Name)
+		if err != nil {
+			return err
+		}
+		groupValue, err := types.GetSettingValueForNodeGroup(requirementsValue, requirementsOverrides, group)
+		if err != nil {
+			return err
+		}
+		requirements, err := types.UnmarshalNodeComponentResourceRequirements(groupValue)
+		if err != nil {
+			return err
+		}
+		imRequirements := requirements[types.NodeComponentInstanceManagerV2]
+		if imRequirements == nil {
+			continue
+		}
+		memoryLimit, ok := imRequirements.Limits[corev1.ResourceMemory]
+		if !ok {
+			continue
+		}
+		if groupValue, err = types.GetSettingValueForNodeGroup(hugepageValue, hugepageOverrides, group); err != nil {
+			return err
+		}
+		enabledValue, err := s.getSettingValueByDataEngineFromValue(types.SettingNameDataEngineHugepageEnabled, longhorn.DataEngineTypeV2, groupValue)
+		if err != nil {
+			return err
+		}
+		enabled, err := strconv.ParseBool(enabledValue)
+		if err != nil {
+			return err
+		}
+		if enabled {
+			continue
+		}
+		if groupValue, err = types.GetSettingValueForNodeGroup(memorySizeValue, memorySizeOverrides, group); err != nil {
+			return err
+		}
+		sizeValue, err := s.getSettingValueByDataEngineFromValue(types.SettingNameDataEngineMemorySize, longhorn.DataEngineTypeV2, groupValue)
+		if err != nil {
+			return err
+		}
+		memorySize, err := strconv.ParseInt(sizeValue, 10, 64)
+		if err != nil {
+			return err
+		}
+		if required := resource.MustParse(fmt.Sprintf("%dMi", memorySize)); memoryLimit.Cmp(required) < 0 {
+			return fmt.Errorf("memory limit %v of %v on node %v is below %v (%vMi) while hugepages are disabled; SPDK allocates that much regular memory, so the instance manager would be OOM-killed",
+				memoryLimit.String(), types.NodeComponentInstanceManagerV2, node.Name, types.SettingNameDataEngineMemorySize, memorySize)
 		}
 	}
 	return nil

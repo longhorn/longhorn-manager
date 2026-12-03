@@ -3537,6 +3537,9 @@ func UnmarshalNodeComponentResourceRequirements(value string) (NodeComponentReso
 	if err := decoder.Decode(&result); err != nil {
 		return nil, errors.Wrapf(err, "failed to parse node component resource requirements %v", trimmed)
 	}
+	if result == nil {
+		return nil, fmt.Errorf("node component resource requirements must be a JSON object, got %v", trimmed)
+	}
 
 	for key, requirements := range result {
 		if !slices.Contains(NodeComponentKeys, key) {
@@ -3589,6 +3592,9 @@ func UnmarshalSPDKStartupOptions(value string) (SPDKStartupOptions, error) {
 	}
 	if err := json.Unmarshal([]byte(trimmed), &options); err != nil {
 		return nil, errors.Wrapf(err, "SPDK startup options must be a JSON object of method name to parameter object, got %v", trimmed)
+	}
+	if options == nil {
+		return nil, fmt.Errorf("SPDK startup options must be a JSON object of method name to parameter object, got %v", trimmed)
 	}
 	// A null parameter only means "remove" in a merge patch; it is not a value for spdk_tgt.
 	for _, params := range options {

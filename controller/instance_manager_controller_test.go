@@ -1466,6 +1466,46 @@ func newKubernetesNodeWithKubeletVersion(name, kubeletVersion string) *corev1.No
 	return node
 }
 
+func (s *TestSuite) TestGetInstanceManagerResourceRequirementsDefaultsCPURequestToLimit(c *C) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	kubeNodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+
+	imc, err := newTestInstanceManagerController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+	c.Assert(err, IsNil)
+
+	// The API server defaults a missing CPU request to the CPU limit, so a block carrying only
+	// the limit must resolve to request == limit, or the running pod would never compare equal
+	// and the idle instance manager would be recreated over and over.
+	c.Assert(sIndexer.Add(newSetting(string(types.SettingNameSystemManagedNodeComponentsResourceRequirements),
+		`{"instance-manager-v1": {"limits": {"cpu": "500m"}}}`)), IsNil)
+	c.Assert(kubeNodeIndexer.Add(newKubernetesNodeWithKubeletVersion(TestNode1, "v1.35.0")), IsNil)
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1, nil, nil, nil,
+		longhorn.DataEngineTypeV1, TestInstanceManagerImage, false)
+	requirements, err := GetInstanceManagerResourceRequirements(imc.ds, im)
+	c.Assert(err, IsNil)
+	c.Assert(requirements, NotNil)
+	cpuRequest := requirements.Requests[corev1.ResourceCPU]
+	c.Assert(cpuRequest.String(), Equals, "500m")
+	c.Assert(IsSameInstanceManagerResources(requirements, &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+	}), Equals, true)
+
+	// An explicit request is kept rather than overwritten by the limit.
+	c.Assert(sIndexer.Update(newSetting(string(types.SettingNameSystemManagedNodeComponentsResourceRequirements),
+		`{"instance-manager-v1": {"requests": {"cpu": "100m"}, "limits": {"cpu": "500m"}}}`)), IsNil)
+	requirements, err = GetInstanceManagerResourceRequirements(imc.ds, im)
+	c.Assert(err, IsNil)
+	cpuRequest = requirements.Requests[corev1.ResourceCPU]
+	c.Assert(cpuRequest.String(), Equals, "100m")
+}
+
 func drainFakeRecorderEvents(recorder *record.FakeRecorder) []string {
 	events := []string{}
 	for {
