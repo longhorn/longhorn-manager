@@ -1829,28 +1829,38 @@ func requirementsHaveTopologyKey(accessibilityReqs *csi.TopologyRequirement, key
 	return false
 }
 
-// pinToDomain pins the accessible topology to the failure domain of a
-// volumeTopology term. Well-known keys narrower than the domain are dropped,
-// since they would pin pods tighter than the replicas.
+// pinToDomain keeps the accessible topology entries inside the failure domain
+// of a volumeTopology term. Well-known keys narrower than the domain are
+// dropped, since they would pin pods tighter than the replicas.
 func pinToDomain(accessibleTopology []*csi.Topology, terms []longhornclient.VolumeTopologyTerm) []*csi.Topology {
 	if len(terms) != 1 {
 		return termsToCSITopology(terms)
 	}
 	term := terms[0]
+	var pinned []*csi.Topology
+	seen := map[string]bool{}
 	for _, topology := range accessibleTopology {
 		segments := topology.GetSegments()
 		if (term.Zone != "" && segments[types.KubernetesTopologyZoneLabelKey] != term.Zone) ||
 			(term.Region != "" && segments[types.KubernetesTopologyRegionLabelKey] != term.Region) {
 			continue
 		}
-		pinned := map[string]string{}
+		kept := map[string]string{}
 		for key, value := range segments {
 			if key == corev1.LabelHostname || (term.Zone == "" && key == types.KubernetesTopologyZoneLabelKey) {
 				continue
 			}
-			pinned[key] = value
+			kept[key] = value
 		}
-		return []*csi.Topology{{Segments: pinned}}
+		keptKey, _ := json.Marshal(kept)
+		if seen[string(keptKey)] {
+			continue
+		}
+		seen[string(keptKey)] = true
+		pinned = append(pinned, &csi.Topology{Segments: kept})
+	}
+	if len(pinned) > 0 {
+		return pinned
 	}
 	return termsToCSITopology(terms)
 }
