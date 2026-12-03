@@ -12,6 +12,88 @@ import (
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
 
+func engineMap(t *testing.T, value string) map[longhorn.DataEngineType]string {
+	t.Helper()
+	result := map[longhorn.DataEngineType]string{}
+	require.NoError(t, json.Unmarshal([]byte(value), &result))
+	return result
+}
+
+func TestMergeNodeGroupOverrideDataEngineSpecific(t *testing.T) {
+	// Values arrive normalized (per-engine maps); a partial override keeps the other engines.
+	merged, err := MergeNodeGroupOverride(`{"v1":"12","v2":"12"}`, `{"v2":"5"}`)
+	require.NoError(t, err)
+	assert.Equal(t, map[longhorn.DataEngineType]string{"v1": "12", "v2": "5"}, engineMap(t, merged))
+
+	// An engine the setting does not support fails the effective value's validation.
+	_, err = ValidateSettingNodeGroupOverrides(string(SettingNameDataEngineCPUMask), `{"v2":"0x3"}`, map[string]string{"g": `{"v1":"0x1"}`})
+	require.Error(t, err)
+}
+
+func TestMergeNodeGroupOverrideJSONObjectAndPlain(t *testing.T) {
+	// Two JSON objects merge as a JSON merge patch: deep, and null removes a key.
+	merged, err := MergeNodeGroupOverride(
+		`{"a":{"x":1,"y":2},"b":{"z":3}}`,
+		`{"a":{"x":9},"b":null}`)
+	require.NoError(t, err)
+	result := map[string]map[string]int{}
+	require.NoError(t, json.Unmarshal([]byte(merged), &result))
+	assert.Equal(t, map[string]map[string]int{"a": {"x": 9, "y": 2}}, result)
+
+	// A plain string override replaces the global value.
+	merged, err = MergeNodeGroupOverride("global", "override")
+	require.NoError(t, err)
+	assert.Equal(t, "override", merged)
+
+	// A JSON override over an empty global value is the override itself.
+	merged, err = MergeNodeGroupOverride("", `{"a":{"x":1}}`)
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":{"x":1}}`, merged)
+}
+
+func TestGetSettingValueForNodeGroup(t *testing.T) {
+	overrides := map[string]string{"compute": `{"v2":"0x1"}`, "storage": `{"v2":"0xf"}`}
+
+	for group, expected := range map[string]string{"": "0x3", "unknown": "0x3", "compute": "0x1", "storage": "0xf"} {
+		value, err := GetSettingValueForNodeGroup(`{"v2":"0x3"}`, overrides, group)
+		require.NoError(t, err, group)
+		assert.Equal(t, expected, engineMap(t, value)["v2"], group)
+	}
+}
+
+func TestValidateSettingNodeGroupOverrides(t *testing.T) {
+	// No overrides is always fine.
+	_, err := ValidateSettingNodeGroupOverrides(string(SettingNameBackupTarget), "", nil)
+	require.NoError(t, err)
+
+	// Overrides on a setting that is not node specific are rejected.
+	_, err = ValidateSettingNodeGroupOverrides(string(SettingNameReplicaSoftAntiAffinity), "true", map[string]string{"compute": "false"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not node specific")
+
+	// A valid override of a node specific setting passes.
+	merged, err := ValidateSettingNodeGroupOverrides(string(SettingNameGuaranteedInstanceManagerCPU), `{"v1":"12","v2":"12"}`, map[string]string{"compute": `{"v2":"5"}`})
+	require.NoError(t, err)
+	assert.Equal(t, map[longhorn.DataEngineType]string{"v1": "12", "v2": "5"}, engineMap(t, merged["compute"]))
+
+	// The merged effective value is validated with the setting's own rules (range 0-40).
+	_, err = ValidateSettingNodeGroupOverrides(string(SettingNameGuaranteedInstanceManagerCPU), `{"v1":"12","v2":"12"}`, map[string]string{"compute": `{"v2":"90"}`})
+	require.Error(t, err)
+
+	// Group names must be valid label values.
+	_, err = ValidateSettingNodeGroupOverrides(string(SettingNameGuaranteedInstanceManagerCPU), `{"v1":"12","v2":"12"}`, map[string]string{"bad group!": `{"v2":"5"}`})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "label value")
+	_, err = ValidateSettingNodeGroupOverrides(string(SettingNameGuaranteedInstanceManagerCPU), `{"v1":"12","v2":"12"}`, map[string]string{"": `{"v2":"5"}`})
+	require.Error(t, err)
+
+	// A CPU mask override is validated as a CPU mask.
+	_, err = ValidateSettingNodeGroupOverrides(string(SettingNameDataEngineCPUMask), `{"v2":"0x3"}`, map[string]string{"storage": `{"v2":"0-3"}`})
+	require.NoError(t, err)
+	_, err = ValidateSettingNodeGroupOverrides(string(SettingNameDataEngineCPUMask), `{"v2":"0x3"}`, map[string]string{"storage": `{"v2":"abc"}`})
+	require.Error(t, err)
+}
+
 func TestUnmarshalNodeComponentResourceRequirements(t *testing.T) {
 	// Empty is an empty map.
 	requirements, err := UnmarshalNodeComponentResourceRequirements("")
@@ -49,6 +131,20 @@ func TestUnmarshalNodeComponentResourceRequirements(t *testing.T) {
 	// The setting validator uses the same parser.
 	require.NoError(t, ValidateSetting(string(SettingNameSystemManagedNodeComponentsResourceRequirements), `{"backing-image-manager": {"requests": {"cpu": "50m"}}}`))
 	require.Error(t, ValidateSetting(string(SettingNameSystemManagedNodeComponentsResourceRequirements), `{"nope": {}}`))
+
+	// A node group override merges per component.
+	definition, ok := GetSettingDefinition(SettingNameSystemManagedNodeComponentsResourceRequirements)
+	require.True(t, ok)
+	assert.True(t, definition.NodeSpecific)
+	merged, err := MergeNodeGroupOverride(
+		`{"instance-manager-v2": {"requests": {"cpu": "2"}}, "share-manager": {"requests": {"cpu": "50m"}}}`,
+		`{"instance-manager-v2": {"requests": {"cpu": "4", "memory": "1Gi"}}}`)
+	require.NoError(t, err)
+	mergedRequirements, err := UnmarshalNodeComponentResourceRequirements(merged)
+	require.NoError(t, err)
+	assert.Equal(t, "4", mergedRequirements[NodeComponentInstanceManagerV2].Requests.Cpu().String())
+	assert.Equal(t, "1Gi", mergedRequirements[NodeComponentInstanceManagerV2].Requests.Memory().String())
+	assert.Equal(t, "50m", mergedRequirements[NodeComponentShareManager].Requests.Cpu().String())
 
 	assert.Equal(t, NodeComponentInstanceManagerV1, NodeComponentInstanceManagerKey(longhorn.DataEngineTypeV1))
 	assert.Equal(t, NodeComponentInstanceManagerV2, NodeComponentInstanceManagerKey(longhorn.DataEngineTypeV2))
@@ -131,4 +227,18 @@ func TestRenderSPDKStartupConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, rendered, again)
 
+	// A node group override is a merge patch: one parameter can be changed, the rest is kept.
+	definition, ok := GetSettingDefinition(SettingNameDataEngineSPDKStartupOptions)
+	require.True(t, ok)
+	assert.True(t, definition.NodeSpecific)
+	merged, err := MergeNodeGroupOverride(
+		`{"iobuf_set_options": {"small_pool_count": 8192, "large_pool_count": 1024}, "bdev_set_options": {"bdev_io_pool_size": 65536}}`,
+		`{"iobuf_set_options": {"small_pool_count": 32768}, "bdev_set_options": null}`)
+	require.NoError(t, err)
+	mergedOptions, err := UnmarshalSPDKStartupOptions(merged)
+	require.NoError(t, err)
+	assert.Equal(t, float64(32768), mergedOptions["iobuf_set_options"]["small_pool_count"])
+	assert.Equal(t, float64(1024), mergedOptions["iobuf_set_options"]["large_pool_count"])
+	_, bdevKept := mergedOptions["bdev_set_options"]
+	assert.False(t, bdevKept, "null removes the method")
 }

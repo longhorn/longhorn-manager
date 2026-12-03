@@ -994,7 +994,7 @@ func (c *BackingImageManagerController) generateBackingImageManagerPodManifest(b
 		},
 	}
 
-	resourceReq, err := c.ds.GetNodeComponentResourceRequirements(types.NodeComponentBackingImageManager)
+	resourceReq, err := c.ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentBackingImageManager, bim.Spec.NodeID)
 	if err != nil {
 		return nil, err
 	}

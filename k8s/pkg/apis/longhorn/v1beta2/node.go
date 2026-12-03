@@ -230,8 +230,9 @@ type NodeSpec struct {
 	// +optional
 	Tags []string `json:"tags"`
 	// Deprecated: configure the instance manager CPU request through the
-	// system-managed-node-components-resource-requirements setting. The field is still
-	// honored when that setting has no instance-manager block.
+	// system-managed-node-components-resource-requirements setting, with a node group
+	// override for nodes that differ. The field is still honored when that setting has no
+	// instance-manager block for the node.
 	// +optional
 	InstanceManagerCPURequest int `json:"instanceManagerCPURequest"`
 }

@@ -16,7 +16,10 @@ import (
 	"github.com/robfig/cron"
 	"github.com/sirupsen/logrus"
 
+	jsonpatch "gopkg.in/evanphx/json-patch.v4"
+
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -393,6 +396,11 @@ type SettingDefinition struct {
 	// If DataEngineSpecific is false, the setting is applicable to both V1 and V2 Data Engine, and Default is a non-JSON string.
 	// If DataEngineSpecific is true, the setting is only applicable to V1 or V2 Data Engine, and Default is a JSON string.
 	DataEngineSpecific bool `json:"dataEngineSpecific,omitempty"` // +optional
+
+	// If NodeSpecific is true, the setting accepts per-node-group overrides in Setting.NodeGroupOverrides,
+	// keyed by the group a Kubernetes Node declares with the label node.longhorn.io/setting-group.
+	// The effective value on a node is resolved by GetSettingValueForNodeGroup.
+	NodeSpecific bool `json:"nodeSpecific,omitempty"` // +optional
 }
 
 var settingDefinitionsLock sync.RWMutex
@@ -943,10 +951,12 @@ var (
 			"as a JSON object keyed by component with Kubernetes ResourceRequirements as values. " +
 			"Supported components: instance-manager-v1, instance-manager-v2, share-manager, backing-image-manager, backing-image-data-source. " +
 			"A component missing from the object keeps Longhorn's built-in resources. \n\n" +
+			"This setting is node specific: a node group override (selected by the node label node.longhorn.io/setting-group) is applied as a JSON merge patch (a group may set one field of one component). " +
 			"For instance managers the configured block takes precedence over the Guaranteed Instance Manager CPU setting and the deprecated node field " +
 			"instanceManagerCPURequest; the V2 Data Engine hugepage limit and, with Data Engine Number of CPU Cores set, the whole-core CPU request and " +
 			"Guaranteed QoS limits are added on top and only raise or fill values. Instance manager pods are recreated once no instance runs in them; " +
-			"share manager and backing image pods pick a change up at their next creation. WARNING: a memory limit on an instance manager is dangerous, because an OOM kill takes down " +
+			"share manager and backing image pods pick a change up at their next creation. Share manager pods are placed by the Kubernetes scheduler, so only " +
+			"the global share-manager block applies to them. WARNING: a memory limit on an instance manager is dangerous, because an OOM kill takes down " +
 			"every volume instance on the node. \n\n" +
 			"Example:\n\n" +
 			"```json\n" +
@@ -960,6 +970,7 @@ var (
 		Required:           false,
 		ReadOnly:           false,
 		DataEngineSpecific: false,
+		NodeSpecific:       true,
 		Default:            "",
 	}
 
@@ -1383,6 +1394,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"12\",%q:\"12\"}", longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2),
 		ValueFloatRange: map[string]float64{
 			ValueFloatRangeMinimum: 0,
@@ -1925,6 +1937,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"true\"}", longhorn.DataEngineTypeV2),
 	}
 
@@ -1936,6 +1949,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"2048\"}", longhorn.DataEngineTypeV2),
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: 0,
@@ -1985,7 +1999,8 @@ var (
 			"or bdev_set_options (see https://spdk.io/doc/jsonrpc.html). Longhorn renders the object into the --json startup configuration of spdk_tgt " +
 			"without checking the methods or parameters: an option SPDK rejects makes spdk_tgt exit at startup and the Instance Manager pod restart " +
 			"until the setting is fixed. \n\n" +
-			"Changing the options recreates each V2 Instance Manager pod once no instance runs in it. " +
+			"This setting is node specific: a node group override (selected by the node label node.longhorn.io/setting-group) is applied as a JSON merge patch. " +
+			"Changing the effective options of a node recreates its V2 Instance Manager pod once no instance runs in it. " +
 			"It supersedes the deprecated Data Engine iobuf Large/Small Pool Size settings, which still fill large_pool_count and small_pool_count when not set here. \n\n" +
 			"Example:\n\n" +
 			"```json\n" +
@@ -1996,6 +2011,7 @@ var (
 		Required:           false,
 		ReadOnly:           false,
 		DataEngineSpecific: false,
+		NodeSpecific:       true,
 		Default:            "",
 	}
 
@@ -2017,6 +2033,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"0x3\"}", longhorn.DataEngineTypeV2),
 	}
 
@@ -2029,6 +2046,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"0\"}", longhorn.DataEngineTypeV2),
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: 0,
@@ -3323,6 +3341,62 @@ func NormalizeCPUMask(value string) (string, error) {
 
 	// Try to parse as CPU list and convert to hex mask
 	return CPUListToHexMask(value)
+}
+
+// GetSettingValueForNodeGroup resolves the effective value of a setting for a node group:
+// the group's override merged over the global value, or the global value when the group
+// is empty or has no override.
+func GetSettingValueForNodeGroup(globalValue string, overrides map[string]string, group string) (string, error) {
+	override, ok := overrides[group]
+	if group == "" || !ok {
+		return globalValue, nil
+	}
+	return MergeNodeGroupOverride(globalValue, override)
+}
+
+// MergeNodeGroupOverride applies one node group override to the global value as a JSON merge
+// patch (RFC 7386): objects merge recursively, other values are replaced, null removes a key.
+// A value that is not JSON replaces the global value. Values reach here normalized by the
+// setting mutator, so a data-engine-specific value is already its per-engine map.
+func MergeNodeGroupOverride(globalValue, override string) (string, error) {
+	if IsJSONFormat(globalValue) && IsJSONFormat(override) {
+		merged, err := jsonpatch.MergePatch([]byte(globalValue), []byte(override))
+		return string(merged), err
+	}
+	return override, nil
+}
+
+// ValidateSettingNodeGroupOverrides checks the node group overrides of a setting: the setting
+// must be node specific, group names must be valid label values, and every effective value
+// (override merged over the global value) must pass the setting's own validation. It returns
+// the effective value per group so callers can run further checks without merging again.
+func ValidateSettingNodeGroupOverrides(name, value string, overrides map[string]string) (map[string]string, error) {
+	if len(overrides) == 0 {
+		return nil, nil
+	}
+	definition, ok := GetSettingDefinition(SettingName(name))
+	if !ok {
+		return nil, fmt.Errorf("setting %v is not supported", name)
+	}
+	if !definition.NodeSpecific {
+		return nil, fmt.Errorf("setting %v is not node specific and does not accept node group overrides", name)
+	}
+
+	merged := make(map[string]string, len(overrides))
+	for group, override := range overrides {
+		if errs := validation.IsValidLabelValue(group); group == "" || len(errs) > 0 {
+			return nil, fmt.Errorf("node group name %q of a %v override is not a valid label value: %v", group, name, strings.Join(errs, "; "))
+		}
+		effective, err := MergeNodeGroupOverride(value, override)
+		if err != nil {
+			return nil, errors.Wrapf(err, "node group %q override of setting %v is invalid", group, name)
+		}
+		if err := ValidateSetting(name, effective); err != nil {
+			return nil, errors.Wrapf(err, "node group %q override of setting %v yields an invalid effective value", group, name)
+		}
+		merged[group] = effective
+	}
+	return merged, nil
 }
 
 // Component keys of the system-managed-node-components-resource-requirements setting.

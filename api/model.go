@@ -223,10 +223,11 @@ type BackupBackingImage struct {
 
 type Setting struct {
 	client.Resource
-	Applied    bool                    `json:"applied"`
-	Name       string                  `json:"name"`
-	Value      string                  `json:"value"`
-	Definition types.SettingDefinition `json:"definition"`
+	Applied            bool                    `json:"applied"`
+	Name               string                  `json:"name"`
+	Value              string                  `json:"value"`
+	NodeGroupOverrides map[string]string       `json:"nodeGroupOverrides,omitempty"`
+	Definition         types.SettingDefinition `json:"definition"`
 }
 
 type Instance struct {
@@ -1671,9 +1672,10 @@ func toSettingResource(setting *longhorn.Setting) *Setting {
 			Type:  "setting",
 			Links: map[string]string{},
 		},
-		Applied: setting.Status.Applied,
-		Name:    setting.Name,
-		Value:   setting.Value,
+		Applied:            setting.Status.Applied,
+		Name:               setting.Name,
+		Value:              setting.Value,
+		NodeGroupOverrides: setting.NodeGroupOverrides,
 
 		Definition: definition,
 	}

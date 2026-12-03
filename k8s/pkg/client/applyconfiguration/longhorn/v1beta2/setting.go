@@ -35,6 +35,15 @@ type SettingApplyConfiguration struct {
 	// - It can be a non-JSON formatted string that is applied to all the applicable data engines listed in the setting definition.
 	// - It can be a JSON formatted string that contains values for applicable data engines listed in the setting definition's Default.
 	Value *string `json:"value,omitempty"`
+	// Per-node-group overrides of the value, keyed by the node group name.
+	// A Kubernetes Node declares its group with the label node.longhorn.io/setting-group=<name>.
+	// Overrides are accepted only for settings whose definition is node specific.
+	// - For a non-data-engine-specific setting, the override replaces the value on the nodes of that group.
+	// - For a data-engine-specific setting, the override is a (possibly partial) JSON map of data engine
+	//   values merged over the global value, so a missing data engine inherits the global value.
+	// - For a setting whose value is a JSON object (such as a per-component resource setting), the override
+	//   is merged one level deep: a top-level key in the override replaces the global entry for that key.
+	NodeGroupOverrides map[string]string `json:"nodeGroupOverrides,omitempty"`
 	// The status of the setting.
 	Status *SettingStatusApplyConfiguration `json:"status,omitempty"`
 }
@@ -215,6 +224,20 @@ func (b *SettingApplyConfiguration) ensureObjectMetaApplyConfigurationExists() {
 // If called multiple times, the Value field is set to the value of the last call.
 func (b *SettingApplyConfiguration) WithValue(value string) *SettingApplyConfiguration {
 	b.Value = &value
+	return b
+}
+
+// WithNodeGroupOverrides puts the entries into the NodeGroupOverrides field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the NodeGroupOverrides field,
+// overwriting an existing map entries in NodeGroupOverrides field with the same key.
+func (b *SettingApplyConfiguration) WithNodeGroupOverrides(entries map[string]string) *SettingApplyConfiguration {
+	if b.NodeGroupOverrides == nil && len(entries) > 0 {
+		b.NodeGroupOverrides = make(map[string]string, len(entries))
+	}
+	for k, v := range entries {
+		b.NodeGroupOverrides[k] = v
+	}
 	return b
 }
 

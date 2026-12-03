@@ -2624,6 +2624,13 @@ func (in *Setting) DeepCopyInto(out *Setting) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
 	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
+	if in.NodeGroupOverrides != nil {
+		in, out := &in.NodeGroupOverrides, &out.NodeGroupOverrides
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	out.Status = in.Status
 	return
 }

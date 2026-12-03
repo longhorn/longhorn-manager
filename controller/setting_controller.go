@@ -1450,7 +1450,7 @@ func hasInstanceManagerResourcesChanged(oldPod, curPod *corev1.Pod) bool {
 		!IsSameInstanceManagerResources(curResources, oldResources)
 }
 
-// instanceManagerResourcesApplied reports whether the pod resources derived from
+// instanceManagerResourcesApplied reports whether the node-resolved pod resources derived from
 // the setting are applied to every instance manager pod of the data engine. The instance
 // manager controller applies them: it resizes the CPU request of a running v1 pod in place
 // on nodes supporting in-place pod resize, and otherwise recreates the pod once no instance

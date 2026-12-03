@@ -194,6 +194,10 @@ const (
 	InstanceManagerV2DefaultMemoryRequest = "128Mi"
 	HugepagesResourceName                 = corev1.ResourceName("hugepages-2Mi")
 
+	// NodeSettingGroupLabelKey names the node group a Kubernetes Node belongs to for the
+	// per-node-group overrides of node specific settings. A node belongs to at most one group.
+	NodeSettingGroupLabelKey = "node.longhorn.io/setting-group"
+
 	LastAppliedTolerationAnnotationKeySuffix        = "last-applied-tolerations"
 	BackingImageManagerStartedAtAnnotationKeySuffix = "backing-image-manager-started-at"
 

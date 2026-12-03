@@ -855,7 +855,7 @@ func (c *BackingImageDataSourceController) generateBackingImageDataSourcePodMani
 		},
 	}
 
-	resourceReq, err := c.ds.GetNodeComponentResourceRequirements(types.NodeComponentBackingImageDataSource)
+	resourceReq, err := c.ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentBackingImageDataSource, bids.Spec.NodeID)
 	if err != nil {
 		return nil, err
 	}

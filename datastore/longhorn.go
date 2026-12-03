@@ -141,6 +141,10 @@ func (s *DataStore) filterCustomizedDefaultSettings(customizedDefaultSettings ma
 			logrus.WithError(err).Warnf("Invalid customized default setting %v with value %v, will continue applying other customized settings", name, value)
 			continue
 		}
+		if _, err := s.ValidateSettingNodeGroupOverrides(string(name), value, nil); err != nil {
+			logrus.WithError(err).Warnf("Invalid customized default setting %v with value %v, will continue applying other customized settings", name, value)
+			continue
+		}
 
 		availableCustomizedDefaultSettings[name] = value
 	}
@@ -785,83 +789,29 @@ func (s *DataStore) ValidateSetting(name, value string) (err error) {
 				return errors.Errorf("cannot update %v setting while upgrade is actively in progress for node %v (IMU %v)", name, imu.Spec.NodeID, imu.Name)
 			}
 		}
-	case types.SettingNameDataEngineNumberOfCPUCores:
-		trimmed := strings.TrimSpace(value)
-
-		var values map[longhorn.DataEngineType]string
-		if err := json.Unmarshal([]byte(trimmed), &values); err != nil {
-			// Allow single values (for example, "2") the same way types.ValidateSetting does.
-			coreNumber, convErr := strconv.Atoi(trimmed)
-			if convErr != nil {
-				return errors.Wrapf(convErr, "failed to convert CPU core number setting value %q to integer", value)
-			}
-
-			if err := s.ValidateDataEngineCoreNumber(coreNumber, longhorn.DataEngineTypeV2); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		for dataEngine, v := range values {
-			coreNumber, err := strconv.Atoi(v)
-			if err != nil {
-				return errors.Wrapf(err, "failed to convert CPU core number %s for data engine %s to integer", v, dataEngine)
-			}
-			if err := s.ValidateDataEngineCoreNumber(coreNumber, dataEngine); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
 
-func (s *DataStore) ValidateDataEngineCoreNumber(coreNum int, dataEngine longhorn.DataEngineType) error {
+// validateDataEngineCoreNumber checks a core number against the nodes it applies to and the CPU
+// mask in effect for them: a positive core number needs the CPU manager static policy on every
+// node, and zero is rejected while the CPU mask is zero.
+func validateDataEngineCoreNumber(coreNum int, dataEngine longhorn.DataEngineType, nodes []*longhorn.Node, cpuMask string) error {
 	switch {
 	case coreNum < 0:
 		return errors.Errorf("CPU core number for data engine %s cannot be negative", dataEngine)
 	case coreNum > 0:
-		allNodesCPUPolicyConfigured, err := s.isAllNodesCPUPolicyConfigured()
-		if err != nil {
-			return errors.Wrapf(err, "failed to check if all nodes have CPU manager policy configured")
-		}
-		if !allNodesCPUPolicyConfigured {
-			return errors.Errorf("CPU core number for data engine %s cannot be set to %d when not all nodes have CPU manager policy configured", dataEngine, coreNum)
+		for _, node := range nodes {
+			if !strings.EqualFold(string(node.Status.CPUPolicy), string(longhorn.CPUManagerPolicyStatic)) {
+				return errors.Errorf("CPU core number for data engine %s cannot be set to %d when node %v has no CPU manager static policy", dataEngine, coreNum, node.Name)
+			}
 		}
 	case coreNum == 0:
-		allNodesCPUMaskZero, err := s.isDataEngineCPUMaskZero(dataEngine)
-		if err != nil {
-			return errors.Wrapf(err, "failed to check if data engine CPU mask is set to 0")
-		}
-		if allNodesCPUMaskZero {
+		if cpuMask == "0" || cpuMask == "0x0" {
 			return errors.Errorf("CPU core number for data engine %s cannot be set to 0 when data engine CPU mask is set to 0", dataEngine)
 		}
 	}
 	return nil
-}
-
-func (s *DataStore) isAllNodesCPUPolicyConfigured() (bool, error) {
-	lhnodes, err := s.ListNodesRO()
-	if err != nil {
-		return false, errors.Wrapf(err, "failed to get all nodes")
-	}
-
-	for _, node := range lhnodes {
-		if !strings.EqualFold(string(node.Status.CPUPolicy), string(longhorn.CPUManagerPolicyStatic)) {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-func (s *DataStore) isDataEngineCPUMaskZero(dataEngine longhorn.DataEngineType) (bool, error) {
-	value, err := s.GetSettingValueExistedByDataEngine(types.SettingNameDataEngineCPUMask, dataEngine)
-	if err != nil {
-		return false, errors.Wrapf(err, "failed to get %v setting for updating data engine CPU mask", types.SettingNameDataEngineCPUMask)
-	}
-	if value == "0" || value == "0x0" {
-		return true, nil
-	}
-	return false, nil
 }
 
 func (s *DataStore) ValidateV1DataEngineEnabled(dataEngineEnabled bool) (ims []*longhorn.InstanceManager, err error) {
@@ -893,23 +843,6 @@ func (s *DataStore) ValidateV2DataEngineEnabled(dataEngineEnabled bool) (ims []*
 		}
 	}
 
-	hugepageEnabled, err := s.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineHugepageEnabled, longhorn.DataEngineTypeV2)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check if there is enough hugepages-2Mi capacity for all nodes
-	hugepageRequestedInMiB, err := s.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, longhorn.DataEngineTypeV2)
-	if err != nil {
-		return nil, err
-	}
-
-	// hugepageRequestedInMiB is integer
-	hugepageRequested, err := resource.ParseQuantity(fmt.Sprintf("%dMi", hugepageRequestedInMiB))
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to parse hugepage value %qMi", hugepageRequestedInMiB)
-	}
-
 	lhNodes, err := s.ListNodes()
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to list instance managers for %v setting update", types.SettingNameV2DataEngine)
@@ -934,6 +867,20 @@ func (s *DataStore) ValidateV2DataEngineEnabled(dataEngineEnabled bool) (ims []*
 		if val, ok := kubeNode.Labels[types.NodeDisableV2DataEngineLabelKey]; ok && val == types.NodeDisableV2DataEngineLabelKeyTrue {
 			// V2 data engine is disabled on this node, don't worry about hugepages
 			continue
+		}
+
+		// The hugepage settings are node specific: check each node against the value resolved for it.
+		hugepageEnabled, err := s.GetSettingAsBoolByDataEngineForNode(types.SettingNameDataEngineHugepageEnabled, longhorn.DataEngineTypeV2, lhNode.Name)
+		if err != nil {
+			return nil, err
+		}
+		hugepageRequestedInMiB, err := s.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineMemorySize, longhorn.DataEngineTypeV2, lhNode.Name)
+		if err != nil {
+			return nil, err
+		}
+		hugepageRequested, err := resource.ParseQuantity(fmt.Sprintf("%dMi", hugepageRequestedInMiB))
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to parse hugepage value %qMi", hugepageRequestedInMiB)
 		}
 
 		if dataEngineEnabled && hugepageEnabled {
@@ -1204,38 +1151,7 @@ func (s *DataStore) getSettingValueByDataEngineFromValue(settingName types.Setti
 // GetSettingValueExistedByDataEngine returns the value of the given setting name for a specific data engine.
 // Returns error if the setting does not have a value for the given data engine.
 func (s *DataStore) GetSettingValueExistedByDataEngine(settingName types.SettingName, dataEngine longhorn.DataEngineType) (string, error) {
-	definition, ok := types.GetSettingDefinition(settingName)
-	if !ok {
-		return "", fmt.Errorf("setting %v is not supported", settingName)
-	}
-
-	if !definition.DataEngineSpecific {
-		return s.GetSettingValueExisted(settingName)
-	}
-
-	if !types.IsJSONFormat(definition.Default) {
-		return "", fmt.Errorf("setting %v does not have a JSON-formatted default value", settingName)
-	}
-
-	setting, err := s.GetSettingWithAutoFillingRO(settingName)
-	if err != nil {
-		return "", err
-	}
-
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
-	if err != nil {
-		return "", err
-	}
-
-	value, ok := values[dataEngine]
-	if ok {
-		if strValue, ok := value.(string); ok {
-			return strValue, nil
-		}
-		return fmt.Sprintf("%v", value), nil
-	}
-
-	return "", fmt.Errorf("setting %v does not have a value for data engine %v", settingName, dataEngine)
+	return s.GetSettingValueExistedByDataEngineForNode(settingName, dataEngine, "")
 }
 
 // ListSettings lists all Settings in the namespace, and fill with default
@@ -4630,54 +4546,9 @@ func (s *DataStore) GetSettingAsFloat(settingName types.SettingName) (float64, e
 }
 
 // GetSettingAsFloatByDataEngine retrieves the float64 value of the given setting for the specified
-// DataEngineType. If the setting is not data-engine-specific, it falls back to GetSettingAsFloat.
-// For data-engine-specific settings, it expects the setting value to be in JSON format mapping
-// data engine types to float values.
-//
-// If the setting is not defined, not in the expected format, or the value for the given data engine
-// is missing or not a float, an error is returned.
-//
-// Example JSON format for a data-engine-specific setting:
-//
-//	{"v1": 50.0, "v2": 100.0}
-//
-// Returns the float value for the provided data engine type, or an error if validation or parsing fails.
+// DataEngineType. If the setting is not data-engine-specific, the single value is returned.
 func (s *DataStore) GetSettingAsFloatByDataEngine(settingName types.SettingName, dataEngine longhorn.DataEngineType) (float64, error) {
-	definition, ok := types.GetSettingDefinition(settingName)
-	if !ok {
-		return -1, fmt.Errorf("setting %v is not supported", settingName)
-	}
-
-	if !definition.DataEngineSpecific {
-		return s.GetSettingAsFloat(settingName)
-	}
-	if !types.IsJSONFormat(definition.Default) {
-		return -1, fmt.Errorf("setting %v does not have a JSON-formatted default value", settingName)
-	}
-
-	// Get the setting value, which may be auto-filled
-	setting, err := s.GetSettingWithAutoFillingRO(settingName)
-	if err != nil {
-		return -1, err
-	}
-
-	// Parse the setting value as a map of floats map[dataEngine]float64]{...}
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
-	if err != nil {
-		return -1, err
-	}
-
-	value, ok := values[dataEngine]
-	if !ok {
-		return -1, fmt.Errorf("the %v setting value for data engine %v is not defined, value is %v", string(settingName), dataEngine, values)
-	}
-
-	floatValue, ok := value.(float64)
-	if !ok {
-		return -1, fmt.Errorf("the %v setting value for data engine %v is not a float, value is %v", string(settingName), dataEngine, value)
-	}
-
-	return floatValue, nil
+	return s.GetSettingAsFloatByDataEngineForNode(settingName, dataEngine, "")
 }
 
 // GetSettingAsInt gets the setting for the given name, returns as integer
@@ -4705,52 +4576,9 @@ func (s *DataStore) GetSettingAsInt(settingName types.SettingName) (int64, error
 }
 
 // GetSettingAsIntByDataEngine retrieves the int64 value of the given setting for the specified
-// DataEngineType. If the setting is not data-engine-specific, it falls back to GetSettingAsInt.
-// For data-engine-specific settings, it expects the setting value to be in JSON format mapping
-// data engine types to integer values.
-//
-// If the setting is not defined, not in the expected format, or the value for the given data engine
-// is missing or not an integer, an error is returned.
-//
-// Example JSON format for a data-engine-specific setting:
-//
-//	{"v1": 1024, "v2": 2048}
-//
-// Returns the int64 value for the provided data engine type, or an error if validation or parsing fails.
+// DataEngineType. If the setting is not data-engine-specific, the single value is returned.
 func (s *DataStore) GetSettingAsIntByDataEngine(settingName types.SettingName, dataEngine longhorn.DataEngineType) (int64, error) {
-	definition, ok := types.GetSettingDefinition(settingName)
-	if !ok {
-		return -1, fmt.Errorf("setting %v is not supported", settingName)
-	}
-
-	if !definition.DataEngineSpecific {
-		return s.GetSettingAsInt(settingName)
-	}
-	if !types.IsJSONFormat(definition.Default) {
-		return -1, fmt.Errorf("setting %v does not have a JSON-formatted default value", settingName)
-	}
-
-	setting, err := s.GetSettingWithAutoFillingRO(settingName)
-	if err != nil {
-		return -1, err
-	}
-
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
-	if err != nil {
-		return -1, err
-	}
-
-	value, ok := values[dataEngine]
-	if !ok {
-		return -1, fmt.Errorf("the %v setting value for data engine %v is not defined, value is %v", string(settingName), dataEngine, values)
-	}
-
-	intValue, ok := value.(int64)
-	if !ok {
-		return -1, fmt.Errorf("the %v setting value for data engine %v is not an integer, value is %v", string(settingName), dataEngine, value)
-	}
-
-	return intValue, nil
+	return s.GetSettingAsIntByDataEngineForNode(settingName, dataEngine, "")
 }
 
 // GetSettingAsBool gets the setting for the given name, returns as boolean
@@ -4778,52 +4606,9 @@ func (s *DataStore) GetSettingAsBool(settingName types.SettingName) (bool, error
 }
 
 // GetSettingAsBoolByDataEngine retrieves the bool value of the given setting for the specified
-// DataEngineType. If the setting is not data-engine-specific, it falls back to GetSettingAsBool.
-// For data-engine-specific settings, it expects the setting value to be in JSON format mapping
-// data engine types to boolean values.
-//
-// If the setting is not defined, not in the expected format, or the value for the given data engine
-// is missing or not a boolean, an error is returned.
-//
-// Example JSON format for a data-engine-specific setting:
-//
-//	{"v1": true, "v2": false}
-//
-// Returns the boolean value for the provided data engine type, or an error if validation or parsing fails.
+// DataEngineType. If the setting is not data-engine-specific, the single value is returned.
 func (s *DataStore) GetSettingAsBoolByDataEngine(settingName types.SettingName, dataEngine longhorn.DataEngineType) (bool, error) {
-	definition, ok := types.GetSettingDefinition(settingName)
-	if !ok {
-		return false, fmt.Errorf("setting %v is not supported", settingName)
-	}
-
-	if !definition.DataEngineSpecific {
-		return s.GetSettingAsBool(settingName)
-	}
-	if !types.IsJSONFormat(definition.Default) {
-		return false, fmt.Errorf("setting %v does not have a JSON-formatted default value", settingName)
-	}
-
-	setting, err := s.GetSettingWithAutoFillingRO(settingName)
-	if err != nil {
-		return false, err
-	}
-
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
-	if err != nil {
-		return false, err
-	}
-
-	value, ok := values[dataEngine]
-	if !ok {
-		return false, fmt.Errorf("the %v setting value for data engine %v is not defined, value is %v", string(settingName), dataEngine, values)
-	}
-
-	boolValue, ok := value.(bool)
-	if !ok {
-		return false, fmt.Errorf("the %v setting value for data engine %v is not an boolean, value is %v", string(settingName), dataEngine, value)
-	}
-
-	return boolValue, nil
+	return s.GetSettingAsBoolByDataEngineForNode(settingName, dataEngine, "")
 }
 
 // GetSettingImagePullPolicy get the setting and return one of Kubernetes ImagePullPolicy definition
@@ -8569,20 +8354,208 @@ func (s *DataStore) DeleteInstanceManagerUpgradeControl(name string) error {
 	return s.lhClient.LonghornV1beta2().InstanceManagerUpgradeControls(s.namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
 }
 
-// GetNodeComponentResourceRequirements returns the resources the
-// system-managed-node-components-resource-requirements setting configures for a component, or
-// nil when the setting does not configure the component.
-func (s *DataStore) GetNodeComponentResourceRequirements(component string) (*corev1.ResourceRequirements, error) {
-	setting, err := s.GetSettingWithAutoFillingRO(types.SettingNameSystemManagedNodeComponentsResourceRequirements)
+// getNodeSettingGroup returns the setting group a Kubernetes node declares with the
+// node.longhorn.io/setting-group label; "" for an unlabeled, unknown or empty node name.
+func (s *DataStore) getNodeSettingGroup(nodeName string) (string, error) {
+	if nodeName == "" {
+		return "", nil
+	}
+	kubeNode, err := s.GetKubernetesNodeRO(nodeName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", errors.Wrapf(err, "failed to get Kubernetes node %v for its setting group", nodeName)
+	}
+	return kubeNode.Labels[types.NodeSettingGroupLabelKey], nil
+}
+
+// getSettingValueForNode returns the setting definition and the value resolved for a node: the
+// override of the node's group merged over the global value, or the global value when the
+// node has no group or the group has no override. An empty node name yields the global value.
+func (s *DataStore) getSettingValueForNode(sName types.SettingName, nodeName string) (types.SettingDefinition, string, error) {
+	definition, ok := types.GetSettingDefinition(sName)
+	if !ok {
+		return definition, "", fmt.Errorf("setting %v is not supported", sName)
+	}
+	setting, err := s.GetSettingWithAutoFillingRO(sName)
+	if err != nil {
+		return definition, "", err
+	}
+	if !definition.NodeSpecific || len(setting.NodeGroupOverrides) == 0 {
+		return definition, setting.Value, nil
+	}
+	group, err := s.getNodeSettingGroup(nodeName)
+	if err != nil {
+		return definition, "", err
+	}
+	value, err := types.GetSettingValueForNodeGroup(setting.Value, setting.NodeGroupOverrides, group)
+	if err != nil {
+		return definition, "", errors.Wrapf(err, "failed to resolve setting %v for node %v in group %q", sName, nodeName, group)
+	}
+	return definition, value, nil
+}
+
+// GetSettingValueForNode returns the value of a setting resolved for the given node.
+func (s *DataStore) GetSettingValueForNode(sName types.SettingName, nodeName string) (string, error) {
+	_, value, err := s.getSettingValueForNode(sName, nodeName)
+	return value, err
+}
+
+// GetSettingValueExistedByDataEngineForNode is the node-aware GetSettingValueExistedByDataEngine.
+func (s *DataStore) GetSettingValueExistedByDataEngineForNode(sName types.SettingName, dataEngine longhorn.DataEngineType, nodeName string) (string, error) {
+	_, value, err := s.getSettingValueForNode(sName, nodeName)
+	if err != nil {
+		return "", err
+	}
+	if value == "" {
+		return "", fmt.Errorf("setting %v is empty", sName)
+	}
+	return s.getSettingValueByDataEngineFromValue(sName, dataEngine, value)
+}
+
+// getSettingAsByDataEngineForNode resolves a setting for a node and returns its typed value
+// for the data engine (the value itself for a setting that is not data-engine-specific).
+func getSettingAsByDataEngineForNode[T any](s *DataStore, sName types.SettingName, dataEngine longhorn.DataEngineType, nodeName string) (T, error) {
+	var zero T
+	definition, value, err := s.getSettingValueForNode(sName, nodeName)
+	if err != nil {
+		return zero, err
+	}
+	if definition.DataEngineSpecific {
+		value, err = s.getSettingValueByDataEngineFromValue(sName, dataEngine, value)
+		if err != nil {
+			return zero, err
+		}
+	}
+	values, err := types.ParseSettingSingleValue(definition, value)
+	if err != nil {
+		return zero, errors.Wrapf(err, "failed to parse setting %v value %q for data engine %v on node %q", sName, value, dataEngine, nodeName)
+	}
+	for _, parsed := range values {
+		if typed, ok := parsed.(T); ok {
+			return typed, nil
+		}
+		return zero, fmt.Errorf("setting %v value %q is not a %T", sName, value, zero)
+	}
+	return zero, fmt.Errorf("setting %v value %q could not be parsed", sName, value)
+}
+
+// GetSettingAsIntByDataEngineForNode is the node-aware GetSettingAsIntByDataEngine.
+func (s *DataStore) GetSettingAsIntByDataEngineForNode(sName types.SettingName, dataEngine longhorn.DataEngineType, nodeName string) (int64, error) {
+	return getSettingAsByDataEngineForNode[int64](s, sName, dataEngine, nodeName)
+}
+
+// GetSettingAsFloatByDataEngineForNode is the node-aware GetSettingAsFloatByDataEngine.
+func (s *DataStore) GetSettingAsFloatByDataEngineForNode(sName types.SettingName, dataEngine longhorn.DataEngineType, nodeName string) (float64, error) {
+	return getSettingAsByDataEngineForNode[float64](s, sName, dataEngine, nodeName)
+}
+
+// GetSettingAsBoolByDataEngineForNode is the node-aware GetSettingAsBoolByDataEngine.
+func (s *DataStore) GetSettingAsBoolByDataEngineForNode(sName types.SettingName, dataEngine longhorn.DataEngineType, nodeName string) (bool, error) {
+	return getSettingAsByDataEngineForNode[bool](s, sName, dataEngine, nodeName)
+}
+
+// GetNodeComponentResourceRequirementsForNode returns the resources the
+// system-managed-node-components-resource-requirements setting configures for a component on a
+// node, or nil when the setting does not configure the component. An empty node name yields the
+// global block, which is what components placed by the scheduler (the share manager) get.
+func (s *DataStore) GetNodeComponentResourceRequirementsForNode(component, nodeName string) (*corev1.ResourceRequirements, error) {
+	value, err := s.GetSettingValueForNode(types.SettingNameSystemManagedNodeComponentsResourceRequirements, nodeName)
 	if err != nil {
 		return nil, err
 	}
-	requirements, err := types.UnmarshalNodeComponentResourceRequirements(setting.Value)
+	requirements, err := types.UnmarshalNodeComponentResourceRequirements(value)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to parse setting %v", types.SettingNameSystemManagedNodeComponentsResourceRequirements)
+		return nil, errors.Wrapf(err, "failed to parse setting %v for node %v", types.SettingNameSystemManagedNodeComponentsResourceRequirements, nodeName)
 	}
 	if requirements[component] == nil {
 		return nil, nil
 	}
 	return requirements[component].DeepCopy(), nil
+}
+
+// normalizeSettingValue turns a setting value or override into the form the setting mutator
+// stores: a data-engine-specific value as its per-engine map, a CPU mask as hexadecimal.
+func normalizeSettingValue(name types.SettingName, definition types.SettingDefinition, value string) (string, error) {
+	value, err := GetSettingValidValue(definition, value)
+	if err != nil {
+		return "", err
+	}
+	return NormalizeSettingValue(name, value)
+}
+
+// ValidateSettingNodeGroupOverrides validates a setting update against the cluster: the type-level
+// checks of its node group overrides, and for data-engine-number-of-cpu-cores the effective value
+// of every node. Value and overrides are normalized first, the way the setting mutator stores
+// them (per-engine maps, hexadecimal CPU masks); the normalized overrides are returned.
+func (s *DataStore) ValidateSettingNodeGroupOverrides(name, value string, overrides map[string]string) (normalized map[string]string, err error) {
+	definition, ok := types.GetSettingDefinition(types.SettingName(name))
+	if !ok {
+		return nil, fmt.Errorf("setting %v is not supported", name)
+	}
+	if value, err = normalizeSettingValue(types.SettingName(name), definition, value); err != nil {
+		return nil, errors.Wrapf(err, "invalid value of setting %v", name)
+	}
+	if len(overrides) > 0 {
+		normalized = make(map[string]string, len(overrides))
+		for group, override := range overrides {
+			if normalized[group], err = normalizeSettingValue(types.SettingName(name), definition, override); err != nil {
+				return nil, errors.Wrapf(err, "invalid node group %q override of setting %v", group, name)
+			}
+		}
+		if _, err := types.ValidateSettingNodeGroupOverrides(name, value, normalized); err != nil {
+			return nil, err
+		}
+	}
+	if types.SettingName(name) == types.SettingNameDataEngineNumberOfCPUCores {
+		if err := s.validateDataEngineCoreNumberPerNode(value, normalized); err != nil {
+			return nil, errors.Wrapf(err, "failed to validate setting %v", name)
+		}
+	}
+	return normalized, nil
+}
+
+// validateDataEngineCoreNumberPerNode checks data-engine-number-of-cpu-cores node by node: the
+// effective core number of a node (its group's override, else the global value) needs the CPU
+// manager static policy on that node when positive, and cannot be zero while the node's
+// effective CPU mask is zero. Value and overrides are normalized per-engine maps.
+func (s *DataStore) validateDataEngineCoreNumberPerNode(value string, overrides map[string]string) error {
+	coreDefinition, _ := types.GetSettingDefinition(types.SettingNameDataEngineNumberOfCPUCores)
+	maskSetting, err := s.GetSettingWithAutoFillingRO(types.SettingNameDataEngineCPUMask)
+	if err != nil {
+		return err
+	}
+	nodes, err := s.ListNodesRO()
+	if err != nil {
+		return errors.Wrap(err, "failed to list nodes")
+	}
+	for _, node := range nodes {
+		group, err := s.getNodeSettingGroup(node.Name)
+		if err != nil {
+			return err
+		}
+		coreValue, err := types.GetSettingValueForNodeGroup(value, overrides, group)
+		if err != nil {
+			return err
+		}
+		coreNumbers, err := types.ParseDataEngineSpecificSetting(coreDefinition, coreValue)
+		if err != nil {
+			return err
+		}
+		maskValue, err := types.GetSettingValueForNodeGroup(maskSetting.Value, maskSetting.NodeGroupOverrides, group)
+		if err != nil {
+			return err
+		}
+		for dataEngine, coreNumber := range coreNumbers {
+			mask, err := s.getSettingValueByDataEngineFromValue(types.SettingNameDataEngineCPUMask, dataEngine, maskValue)
+			if err != nil {
+				return err
+			}
+			if err := validateDataEngineCoreNumber(int(coreNumber.(int64)), dataEngine, []*longhorn.Node{node}, mask); err != nil {
+				return errors.Wrapf(err, "node %v", node.Name)
+			}
+		}
+	}
+	return nil
 }
