@@ -228,6 +228,29 @@ func TestStartVolumeJobs(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("does not select detached volumes for snapshot-cleanup when detached jobs are allowed", func(t *testing.T) {
+		// longhorn/longhorn#14700: allow-recurring-job-while-volume-detached only
+		// applies to snapshot and backup tasks. Any volume API call fails here, so
+		// the sweep only succeeds if the detached volume is not selected.
+		allowDetached := newSetting()
+		allowDetached.Value = "true"
+		volume := &longhorn.Volume{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      volumeName,
+				Namespace: namespace,
+				Labels:    types.GetRecurringJobLabelValueMap(types.LonghornLabelRecurringJob, jobName),
+			},
+			Status: longhorn.VolumeStatus{State: longhorn.VolumeStateDetached},
+		}
+		job := newJob(&longhornclient.RancherClient{
+			Volume: &volumeOperationsWithGetError{err: errors.New("detached volume must not be processed")},
+		}, allowDetached, volume)
+
+		err := StartVolumeJobs(job, recurringJob)
+
+		assert.NoError(t, err)
+	})
+
 	t.Run("skips a volume with a rebuilding replica without failing the sweep", func(t *testing.T) {
 		// a rebuild-in-progress error must be treated as a skip, not a per-volume failure,
 		// so it must not cause StartVolumeJobs to return a non-nil error.
@@ -349,4 +372,122 @@ func seedVolumesForJob(names []string, recurringJob *longhorn.RecurringJob, rebu
 		}
 	}
 	return objs, clientVols
+}
+
+// stateVolumeOperations serves a volume in a fixed state and records the
+// engine-only actions. Like the real API, those actions fail unless the volume
+// is attached.
+type stateVolumeOperations struct {
+	longhornclient.VolumeOperations
+	state   longhorn.VolumeState
+	actions []string
+}
+
+var errTestEngineAction = errors.New("engine action reached")
+
+func (o *stateVolumeOperations) ById(name string) (*longhornclient.Volume, error) {
+	return &longhornclient.Volume{Name: name, State: string(o.state)}, nil
+}
+
+func (o *stateVolumeOperations) ActionSnapshotCRList(*longhornclient.Volume) (*longhornclient.SnapshotCRListOutput, error) {
+	o.actions = append(o.actions, "snapshotCRList")
+	return &longhornclient.SnapshotCRListOutput{}, nil
+}
+
+func (o *stateVolumeOperations) engineAction(action string) error {
+	o.actions = append(o.actions, action)
+	if o.state != longhorn.VolumeStateAttached {
+		return errors.New("Action [" + action + "] not available")
+	}
+	// Stop here so the test does not wait for the purge status poll.
+	return errTestEngineAction
+}
+
+func (o *stateVolumeOperations) ActionSnapshotPurge(*longhornclient.Volume) (*longhornclient.Volume, error) {
+	return &longhornclient.Volume{}, o.engineAction("snapshotPurge")
+}
+
+func (o *stateVolumeOperations) ActionTrimFilesystem(*longhornclient.Volume) (*longhornclient.Volume, error) {
+	return &longhornclient.Volume{}, o.engineAction("trimFilesystem")
+}
+
+// TestVolumeJobRunSkipsDetachedVolumeForEngineTasks covers longhorn/longhorn#14700:
+// with allow-recurring-job-while-volume-detached enabled, a detached volume must
+// not fail snapshot-cleanup or filesystem-trim.
+func TestVolumeJobRunSkipsDetachedVolumeForEngineTasks(t *testing.T) {
+	tests := []struct {
+		name        string
+		task        longhorn.RecurringJobType
+		state       longhorn.VolumeState
+		wantErr     error
+		wantActions []string
+	}{
+		{
+			name:  "snapshot-cleanup skips detached volume",
+			task:  longhorn.RecurringJobTypeSnapshotCleanup,
+			state: longhorn.VolumeStateDetached,
+		},
+		{
+			name:  "filesystem-trim skips detached volume",
+			task:  longhorn.RecurringJobTypeFilesystemTrim,
+			state: longhorn.VolumeStateDetached,
+		},
+		{
+			name:  "filesystem-trim skips detaching volume",
+			task:  longhorn.RecurringJobTypeFilesystemTrim,
+			state: longhorn.VolumeStateDetaching,
+		},
+		{
+			name:        "snapshot-cleanup purges attached volume",
+			task:        longhorn.RecurringJobTypeSnapshotCleanup,
+			state:       longhorn.VolumeStateAttached,
+			wantErr:     errTestEngineAction,
+			wantActions: []string{"snapshotCRList", "snapshotPurge"},
+		},
+		{
+			name:        "filesystem-trim trims attached volume",
+			task:        longhorn.RecurringJobTypeFilesystemTrim,
+			state:       longhorn.VolumeStateAttached,
+			wantErr:     errTestEngineAction,
+			wantActions: []string{"trimFilesystem"},
+		},
+		{
+			name:        "snapshot-delete still runs on detached volume",
+			task:        longhorn.RecurringJobTypeSnapshotDelete,
+			state:       longhorn.VolumeStateDetached,
+			wantActions: []string{"snapshotCRList"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := logrus.New()
+			logger.SetOutput(io.Discard)
+			operations := &stateVolumeOperations{state: tt.state}
+			job := &VolumeJob{
+				Job: &Job{
+					api:             &longhornclient.RancherClient{Volume: operations},
+					lhClient:        lhfake.NewSimpleClientset(), // nolint: staticcheck
+					eventRecorder:   record.NewFakeRecorder(10),
+					logger:          logger,
+					name:            testVolumeJob,
+					namespace:       "longhorn-system",
+					retentionPolicy: longhorn.RecurringJobRetentionPolicyCountBased,
+					task:            tt.task,
+				},
+				logger:     logger.WithField("volume", "test-volume"),
+				volumeName: "test-volume",
+				specLabels: map[string]string{types.RecurringJobLabel: testVolumeJob},
+			}
+
+			err := job.run()
+
+			if tt.wantErr != nil {
+				assert.ErrorIs(t, err, tt.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantActions, operations.actions)
+		})
+	}
 }

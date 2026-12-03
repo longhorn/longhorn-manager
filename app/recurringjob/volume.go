@@ -51,6 +51,8 @@ func startVolumeJobs(job *Job, recurringJob *longhorn.RecurringJob, startJob sta
 		return errors.Wrapf(err, "failed to get %v setting", allowDetachedSetting)
 	}
 	job.logger.Infof("Setting %v is %v", allowDetachedSetting, allowDetached)
+	// The setting only auto-attaches volumes for snapshot and backup tasks.
+	allowDetached = allowDetached && !taskRequiresAttachedVolume(job.task)
 
 	volumes, err := getVolumesBySelector(types.LonghornLabelRecurringJob, job.name, job.namespace, job.lhClient)
 	if err != nil {
@@ -215,6 +217,14 @@ func (job *VolumeJob) run() (err error) {
 		return fmt.Errorf("cannot run job for volume %v that is using %v engines", volume.Name, len(volume.Controllers))
 	}
 
+	// Tasks that need a running engine have nothing to do on a volume that is not
+	// attached, and the API rejects their actions. The volume may have been
+	// detached after it was selected for this run.
+	if volume.State != string(longhorn.VolumeStateAttached) && taskRequiresAttachedVolume(job.task) {
+		job.logger.Infof("Skipped %v for volume %v in state %v because the task requires an attached volume", job.task, volumeName, volume.State)
+		return nil
+	}
+
 	if volume.State != string(longhorn.VolumeStateAttached) && volume.State != string(longhorn.VolumeStateDetached) {
 		return fmt.Errorf("volume %v is in an invalid state for recurring job: %v. Volume must be in state Attached or Detached", volumeName, volume.State)
 	}
@@ -239,6 +249,17 @@ func (job *VolumeJob) run() (err error) {
 	default:
 		job.logger.Infof("Running recurring snapshot for volume %v", volumeName)
 		return job.doRecurringSnapshot()
+	}
+}
+
+// taskRequiresAttachedVolume reports whether the task calls volume actions that
+// the API only offers on an attached volume (snapshotPurge, trimFilesystem).
+func taskRequiresAttachedVolume(task longhorn.RecurringJobType) bool {
+	switch task {
+	case longhorn.RecurringJobTypeSnapshotCleanup, longhorn.RecurringJobTypeFilesystemTrim:
+		return true
+	default:
+		return false
 	}
 }
 
