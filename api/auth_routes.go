@@ -130,6 +130,15 @@ func (g *routeRegistry) declareByAction(method, path string, requiredByAction ma
 	}
 }
 
+// inOrder returns the declarations in the order of registration.
+func (g *routeRegistry) inOrder() []*routeDeclaration {
+	declarations := make([]*routeDeclaration, 0, len(g.keys))
+	for _, key := range g.keys {
+		declarations = append(declarations, g.declarations[key])
+	}
+	return declarations
+}
+
 // find returns the declaration of the route the request matched, or nil, and
 // the key of that route. For a route whose handler dispatches on the action
 // query, the action is read the way that handler reads it.
