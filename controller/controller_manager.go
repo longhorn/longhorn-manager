@@ -307,6 +307,12 @@ func GetInstanceManagerResourceRequirements(ds *datastore.DataStore, im *longhor
 	if requirements.Limits == nil {
 		requirements.Limits = corev1.ResourceList{}
 	}
+	// The API server defaults a missing CPU request to the CPU limit.
+	if cpuLimit, ok := requirements.Limits[corev1.ResourceCPU]; ok {
+		if _, ok := requirements.Requests[corev1.ResourceCPU]; !ok {
+			requirements.Requests[corev1.ResourceCPU] = cpuLimit
+		}
+	}
 
 	if types.IsDataEngineV2(im.Spec.DataEngine) {
 		if err := applyV2InstanceManagerResourceConstraints(ds, im, requirements); err != nil {

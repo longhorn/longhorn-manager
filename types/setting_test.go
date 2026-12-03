@@ -169,6 +169,10 @@ func TestUnmarshalNodeComponentResourceRequirements(t *testing.T) {
 	assert.Equal(t, "4Gi", requirements[NodeComponentInstanceManagerV2].Limits.Memory().String())
 	assert.Nil(t, requirements[NodeComponentInstanceManagerV1])
 
+	// JSON null is not an object.
+	_, err = UnmarshalNodeComponentResourceRequirements(`null`)
+	require.Error(t, err)
+
 	// Unknown component.
 	_, err = UnmarshalNodeComponentResourceRequirements(`{"csi-attacher": {"requests": {"cpu": "1"}}}`)
 	require.Error(t, err)
@@ -237,6 +241,8 @@ func TestUnmarshalSPDKStartupOptions(t *testing.T) {
 		"not an object":        `[1,2]`,
 		"params not an object": `{"iobuf_set_options": 1}`,
 		"not json":             `iobuf`,
+		"null":                 `null`,
+		"null with spaces":     `  null  `,
 	} {
 		_, err := UnmarshalSPDKStartupOptions(value)
 		require.Error(t, err, name)
