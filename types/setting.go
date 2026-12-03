@@ -2462,30 +2462,45 @@ func isValidChoice(choices []any, value any) bool {
 	return len(choices) == 0
 }
 
-// GetCustomizedDefaultSettings retrieves the customized default settings from the provided ConfigMap.
-func GetCustomizedDefaultSettings(defaultSettingCM *corev1.ConfigMap) (defaultSettings map[string]string, err error) {
+// GetCustomizedDefaultSettings retrieves the customized default settings from the provided
+// ConfigMap: the value of every valid entry, and the node group overrides of the entries written
+// in the nested form {"value": ..., "nodeGroupOverrides": {"<group>": ...}}. A nested entry owns
+// its overrides (an empty map clears them); a plain entry leaves the stored overrides untouched
+// and is absent from the overrides result.
+func GetCustomizedDefaultSettings(defaultSettingCM *corev1.ConfigMap) (defaultSettings map[string]string, nodeGroupOverrides map[string]map[string]string, err error) {
 	defaultSettingYAMLData := []byte(defaultSettingCM.Data[DefaultSettingYAMLFileName])
 
-	defaultSettings, err = util.GetDataContentFromYAML(defaultSettingYAMLData)
+	entries, err := util.GetDataContentFromYAML(defaultSettingYAMLData)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
+	defaultSettings = map[string]string{}
+	nodeGroupOverrides = map[string]map[string]string{}
 	// won't accept partially valid result
-	for name, value := range defaultSettings {
-		value = strings.Trim(value, " ")
+	for name, raw := range entries {
 		definition, exist := GetSettingDefinition(SettingName(name))
 		if !exist {
 			logrus.Errorf("Customized settings are invalid, will give up using them: undefined setting %v", name)
 			continue
 		}
-		if value == "" {
+		value, overrides, err := parseCustomizedDefaultSettingEntry(raw)
+		if err != nil {
+			logrus.WithError(err).Warnf("Customized setting %v has an invalid nested entry, will skip using it", name)
+			continue
+		}
+		// A plain empty entry is ignored; a nested entry may be empty and still carry overrides
+		// (the natural form for a setting whose default is empty).
+		if value == "" && (overrides == nil || definition.Required) {
+			if overrides != nil {
+				logrus.Warnf("Customized setting %v is required and its nested entry has no value, will skip it and its node group overrides", name)
+			}
 			continue
 		}
 		// Make sure the value of boolean setting is always "true" or "false" in Longhorn.
 		// Otherwise the Longhorn UI cannot display the boolean setting correctly.
-		if definition.Type == SettingTypeBool {
-			if IsJSONFormat(strings.TrimSpace(value)) {
+		if definition.Type == SettingTypeBool && value != "" {
+			if IsJSONFormat(value) {
 				values, err := ParseDataEngineSpecificSetting(definition, value)
 				if err != nil {
 					logrus.WithError(err).Warnf("Failed to parse the data engine specific boolean setting %v with value %v, will skip using the customized default settings", name, value)
@@ -2514,9 +2529,87 @@ func GetCustomizedDefaultSettings(defaultSettingCM *corev1.ConfigMap) (defaultSe
 			continue
 		}
 		defaultSettings[name] = value
+		if overrides != nil {
+			nodeGroupOverrides[name] = overrides
+		}
 	}
 
-	return defaultSettings, nil
+	return defaultSettings, nodeGroupOverrides, nil
+}
+
+// jsonMemberString renders one JSON member of a nested ConfigMap entry as the string Longhorn
+// stores: a string as is, a number or boolean as its literal, and an object (a per data engine
+// map) as compact JSON with its scalar members rendered as strings, so {"v2": 2048} as the Helm
+// chart emits it reads like {"v2": "2048"}.
+func jsonMemberString(raw json.RawMessage) (string, error) {
+	var loose interface{}
+	if err := json.Unmarshal(raw, &loose); err != nil {
+		return "", err
+	}
+	switch value := loose.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return strings.TrimSpace(value), nil
+	case bool:
+		return strconv.FormatBool(value), nil
+	case float64:
+		return strconv.FormatFloat(value, 'f', -1, 64), nil
+	case map[string]interface{}:
+		for key, member := range value {
+			switch leaf := member.(type) {
+			case bool:
+				value[key] = strconv.FormatBool(leaf)
+			case float64:
+				value[key] = strconv.FormatFloat(leaf, 'f', -1, 64)
+			}
+		}
+		encoded, err := json.Marshal(value)
+		return string(encoded), err
+	default:
+		return "", fmt.Errorf("unsupported JSON member %s", string(raw))
+	}
+}
+
+// parseCustomizedDefaultSettingEntry splits one default-setting ConfigMap entry into its value
+// and, for the nested form {"value": ..., "nodeGroupOverrides": {...}}, its node group
+// overrides (nil for a plain entry). Members may be strings, per data engine maps, numbers or
+// booleans, as the Helm chart renders them.
+func parseCustomizedDefaultSettingEntry(raw string) (value string, overrides map[string]string, err error) {
+	raw = strings.TrimSpace(raw)
+	entry := map[string]json.RawMessage{}
+	if !IsJSONFormat(raw) || json.Unmarshal([]byte(raw), &entry) != nil {
+		return raw, nil, nil
+	}
+	rawValue, hasValue := entry["value"]
+	rawOverrides, hasOverrides := entry["nodeGroupOverrides"]
+	if !hasValue && !hasOverrides {
+		return raw, nil, nil
+	}
+	for key := range entry {
+		if key != "value" && key != "nodeGroupOverrides" {
+			return "", nil, fmt.Errorf("nested default setting entry %v may only have the keys value and nodeGroupOverrides", raw)
+		}
+	}
+
+	if hasValue {
+		if value, err = jsonMemberString(rawValue); err != nil {
+			return "", nil, errors.Wrapf(err, "invalid value in nested default setting entry %v", raw)
+		}
+	}
+	overrides = map[string]string{}
+	rawOverrideMap := map[string]json.RawMessage{}
+	if hasOverrides && string(rawOverrides) != "null" {
+		if err := json.Unmarshal(rawOverrides, &rawOverrideMap); err != nil {
+			return "", nil, errors.Wrapf(err, "invalid node group overrides in nested default setting entry %v", raw)
+		}
+	}
+	for group, rawOverride := range rawOverrideMap {
+		if overrides[group], err = jsonMemberString(rawOverride); err != nil {
+			return "", nil, errors.Wrapf(err, "invalid node group %q override in nested default setting entry %v", group, raw)
+		}
+	}
+	return value, overrides, nil
 }
 
 // ParseCSIAllowedTopologyKeys parses a comma-separated topology key list into a set.

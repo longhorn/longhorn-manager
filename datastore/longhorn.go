@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"net/url"
@@ -62,12 +63,12 @@ func (s *DataStore) UpdateCustomizedSettings(defaultImages map[types.SettingName
 		return err
 	}
 
-	customizedDefaultSettings, err := types.GetCustomizedDefaultSettings(defaultSettingCM)
+	customizedDefaultSettings, customizedNodeGroupOverrides, err := types.GetCustomizedDefaultSettings(defaultSettingCM)
 	if err != nil {
 		return err
 	}
 
-	availableCustomizedDefaultSettings := s.filterCustomizedDefaultSettings(customizedDefaultSettings, defaultSettingCM.ResourceVersion)
+	availableCustomizedDefaultSettings, availableNodeGroupOverrides := s.filterCustomizedDefaultSettings(customizedDefaultSettings, customizedNodeGroupOverrides, defaultSettingCM.ResourceVersion)
 
 	if err := s.applyCustomizedDefaultSettingsToDefinitions(availableCustomizedDefaultSettings); err != nil {
 		return err
@@ -97,7 +98,7 @@ func (s *DataStore) UpdateCustomizedSettings(defaultImages map[types.SettingName
 		return err
 	}
 
-	if err := s.syncSettingCRsWithCustomizedDefaultSettings(availableCustomizedDefaultSettings, defaultSettingCM.ResourceVersion); err != nil {
+	if err := s.syncSettingCRsWithCustomizedDefaultSettings(availableCustomizedDefaultSettings, availableNodeGroupOverrides, defaultSettingCM.ResourceVersion); err != nil {
 		return err
 	}
 
@@ -129,11 +130,22 @@ func (s *DataStore) createNonExistingSettingCRsWithDefaultSetting(configMapResou
 	return nil
 }
 
-func (s *DataStore) filterCustomizedDefaultSettings(customizedDefaultSettings map[string]string, defaultSettingCMResourceVersion string) map[string]string {
+// filterCustomizedDefaultSettings keeps the customized settings that should be applied and are
+// valid, with their node group overrides normalized the way the setting mutator stores them, so
+// the CR compares equal to the ConfigMap afterwards.
+func (s *DataStore) filterCustomizedDefaultSettings(customizedDefaultSettings map[string]string, customizedNodeGroupOverrides map[string]map[string]string, defaultSettingCMResourceVersion string) (map[string]string, map[string]map[string]string) {
 	availableCustomizedDefaultSettings := make(map[string]string)
+	availableNodeGroupOverrides := make(map[string]map[string]string)
 
 	for name, value := range customizedDefaultSettings {
-		if !s.shouldApplyCustomizedSettingValue(types.SettingName(name), value, defaultSettingCMResourceVersion) {
+		// Compare and store the overrides in the form the setting mutator keeps, so an unchanged
+		// ConfigMap reads as unchanged.
+		overrides, err := normalizeSettingNodeGroupOverrides(types.SettingName(name), customizedNodeGroupOverrides[name])
+		if err != nil {
+			logrus.WithError(err).Warnf("Invalid node group overrides %v of customized default setting %v, will continue applying other customized settings", customizedNodeGroupOverrides[name], name)
+			continue
+		}
+		if !s.shouldApplyCustomizedSettingValue(types.SettingName(name), value, overrides, defaultSettingCMResourceVersion) {
 			continue
 		}
 
@@ -141,17 +153,20 @@ func (s *DataStore) filterCustomizedDefaultSettings(customizedDefaultSettings ma
 			logrus.WithError(err).Warnf("Invalid customized default setting %v with value %v, will continue applying other customized settings", name, value)
 			continue
 		}
-		if _, err := s.ValidateSettingNodeGroupOverrides(string(name), value, nil); err != nil {
-			logrus.WithError(err).Warnf("Invalid customized default setting %v with value %v, will continue applying other customized settings", name, value)
+		if _, err := s.ValidateSettingNodeGroupOverrides(string(name), value, overrides); err != nil {
+			logrus.WithError(err).Warnf("Invalid customized default setting %v with value %v and node group overrides %v, will continue applying other customized settings", name, value, overrides)
 			continue
 		}
 
 		availableCustomizedDefaultSettings[name] = value
+		if overrides != nil {
+			availableNodeGroupOverrides[name] = overrides
+		}
 	}
-	return availableCustomizedDefaultSettings
+	return availableCustomizedDefaultSettings, availableNodeGroupOverrides
 }
 
-func (s *DataStore) shouldApplyCustomizedSettingValue(name types.SettingName, value string, defaultSettingCMResourceVersion string) bool {
+func (s *DataStore) shouldApplyCustomizedSettingValue(name types.SettingName, value string, nodeGroupOverrides map[string]string, defaultSettingCMResourceVersion string) bool {
 	setting, err := s.GetSettingExactRO(name)
 	if err != nil {
 		if !ErrorIsNotFound(err) {
@@ -173,12 +188,13 @@ func (s *DataStore) shouldApplyCustomizedSettingValue(name types.SettingName, va
 		return true
 	}
 
-	return (setting.Value != value || configMapResourceVersion != defaultSettingCMResourceVersion || definition.Default != value)
+	overridesDrifted := nodeGroupOverrides != nil && !maps.Equal(setting.NodeGroupOverrides, nodeGroupOverrides)
+	return setting.Value != value || configMapResourceVersion != defaultSettingCMResourceVersion || definition.Default != value || overridesDrifted
 }
 
 func (s *DataStore) syncSettingsWithDefaultImages(defaultImages map[types.SettingName]string) error {
 	for name, value := range defaultImages {
-		if err := s.createOrUpdateSetting(name, value, ""); err != nil {
+		if err := s.createOrUpdateSetting(name, value, nil, ""); err != nil {
 			return err
 		}
 	}
@@ -207,7 +223,7 @@ func (s *DataStore) syncSettingOrphanResourceAutoDeletionSettings() error {
 		}
 	}
 	value := strings.Join(enabledResourceType, ";")
-	return s.createOrUpdateSetting(types.SettingNameOrphanResourceAutoDeletion, value, "")
+	return s.createOrUpdateSetting(types.SettingNameOrphanResourceAutoDeletion, value, nil, "")
 }
 
 func (s *DataStore) syncConsolidatedV2DataEngineSetting(oldSettingName, newSettingName types.SettingName) error {
@@ -220,7 +236,7 @@ func (s *DataStore) syncConsolidatedV2DataEngineSetting(oldSettingName, newSetti
 		return errors.Wrapf(err, "failed to get old setting %v", oldSettingName)
 	}
 
-	return s.createOrUpdateSetting(newSettingName, oldSetting.Value, "")
+	return s.createOrUpdateSetting(newSettingName, oldSetting.Value, nil, "")
 }
 
 func (s *DataStore) syncV2DataEngineGuaranteedInstanceManagerCPU() error {
@@ -296,7 +312,7 @@ func (s *DataStore) syncV2DataEngineGuaranteedInstanceManagerCPU() error {
 			types.SettingNameGuaranteedInstanceManagerCPU, dataEngineValues)
 	}
 
-	return s.createOrUpdateSetting(types.SettingNameGuaranteedInstanceManagerCPU, string(valueBytes), "")
+	return s.createOrUpdateSetting(types.SettingNameGuaranteedInstanceManagerCPU, string(valueBytes), nil, "")
 }
 
 func (s *DataStore) syncConsolidatedV2DataEngineSettings() error {
@@ -352,13 +368,15 @@ func (s *DataStore) syncSettingEndpointNetworkForRWXVolume() error {
 	if (endpointNetworkForRWXVolume == nil) &&
 		storageNetwork.Value != string(types.CniNetworkNone) &&
 		storageNetworkForRWXVolumeEnabled.Value == "true" {
-		return s.createOrUpdateSetting(types.SettingNameEndpointNetworkForRWXVolume, storageNetwork.Value, "")
+		return s.createOrUpdateSetting(types.SettingNameEndpointNetworkForRWXVolume, storageNetwork.Value, nil, "")
 	}
 
 	return nil
 }
 
-func (s *DataStore) createOrUpdateSetting(name types.SettingName, value, defaultSettingCMResourceVersion string) error {
+// createOrUpdateSetting creates or updates a setting CR with the value. A nil nodeGroupOverrides
+// leaves the stored node group overrides untouched; a non-nil map (possibly empty) replaces them.
+func (s *DataStore) createOrUpdateSetting(name types.SettingName, value string, nodeGroupOverrides map[string]string, defaultSettingCMResourceVersion string) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Startup and the ConfigMap controller can synchronize settings concurrently.
 		// Read from the API on each attempt so retries do not reuse a stale cached resource version.
@@ -369,11 +387,12 @@ func (s *DataStore) createOrUpdateSetting(name types.SettingName, value, default
 			}
 
 			setting = &longhorn.Setting{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        string(name),
-					Annotations: map[string]string{types.GetLonghornLabelKey(types.ConfigMapResourceVersionKey): defaultSettingCMResourceVersion},
-				},
-				Value: value,
+				Name:        string(name),
+				Annotations: map[string]string{types.GetLonghornLabelKey(types.ConfigMapResourceVersionKey): defaultSettingCMResourceVersion},
+				Value:       value,
+			}
+			if nodeGroupOverrides != nil {
+				setting.NodeGroupOverrides = nodeGroupOverrides
 			}
 
 			if _, err = s.CreateSetting(setting); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -386,8 +405,9 @@ func (s *DataStore) createOrUpdateSetting(name types.SettingName, value, default
 			setting.Annotations = map[string]string{}
 		}
 
+		overridesSynced := nodeGroupOverrides == nil || maps.Equal(setting.NodeGroupOverrides, nodeGroupOverrides)
 		if existingSettingCMResourceVersion, isExist := setting.Annotations[types.GetLonghornLabelKey(types.ConfigMapResourceVersionKey)]; isExist {
-			if existingSettingCMResourceVersion == defaultSettingCMResourceVersion && setting.Value == value {
+			if existingSettingCMResourceVersion == defaultSettingCMResourceVersion && setting.Value == value && overridesSynced {
 				// A previous attempt may have updated the value but failed to remove the temporary annotation.
 				if _, pendingCleanup := setting.Annotations[types.GetLonghornLabelKey(types.UpdateSettingFromLonghorn)]; !pendingCleanup {
 					return nil
@@ -396,6 +416,9 @@ func (s *DataStore) createOrUpdateSetting(name types.SettingName, value, default
 		}
 		setting.Annotations[types.GetLonghornLabelKey(types.ConfigMapResourceVersionKey)] = defaultSettingCMResourceVersion
 		setting.Value = value
+		if nodeGroupOverrides != nil {
+			setting.NodeGroupOverrides = nodeGroupOverrides
+		}
 
 		_, err = s.UpdateSetting(setting)
 		return err
@@ -528,7 +551,7 @@ func convertDataEngineValuesToJSONString(values map[longhorn.DataEngineType]any)
 	return string(jsonBytes), nil
 }
 
-func (s *DataStore) syncSettingCRsWithCustomizedDefaultSettings(customizedDefaultSettings map[string]string, defaultSettingCMResourceVersion string) error {
+func (s *DataStore) syncSettingCRsWithCustomizedDefaultSettings(customizedDefaultSettings map[string]string, customizedNodeGroupOverrides map[string]map[string]string, defaultSettingCMResourceVersion string) error {
 	for _, sName := range types.SettingNameList {
 		definition, ok := types.GetSettingDefinition(sName)
 		if !ok {
@@ -544,7 +567,7 @@ func (s *DataStore) syncSettingCRsWithCustomizedDefaultSettings(customizedDefaul
 			continue
 		}
 
-		if err := s.createOrUpdateSetting(sName, value, defaultSettingCMResourceVersion); err != nil {
+		if err := s.createOrUpdateSetting(sName, value, customizedNodeGroupOverrides[string(sName)], defaultSettingCMResourceVersion); err != nil {
 			return err
 		}
 	}
@@ -8485,6 +8508,28 @@ func normalizeSettingValue(name types.SettingName, definition types.SettingDefin
 	return NormalizeSettingValue(name, value)
 }
 
+// normalizeSettingNodeGroupOverrides normalizes every override of a setting like the setting
+// mutator does. A nil map stays nil (no overrides given); an empty map stays empty and non-nil
+// (clear the overrides).
+func normalizeSettingNodeGroupOverrides(name types.SettingName, overrides map[string]string) (map[string]string, error) {
+	if overrides == nil {
+		return nil, nil
+	}
+	definition, ok := types.GetSettingDefinition(name)
+	if !ok {
+		return nil, fmt.Errorf("setting %v is not supported", name)
+	}
+	normalized := make(map[string]string, len(overrides))
+	for group, override := range overrides {
+		value, err := normalizeSettingValue(name, definition, override)
+		if err != nil {
+			return nil, errors.Wrapf(err, "invalid node group %q override", group)
+		}
+		normalized[group] = value
+	}
+	return normalized, nil
+}
+
 // ValidateSettingNodeGroupOverrides validates a setting update against the cluster: the type-level
 // checks of its node group overrides, and for data-engine-number-of-cpu-cores the effective value
 // of every node. Value and overrides are normalized first, the way the setting mutator stores
@@ -8497,13 +8542,10 @@ func (s *DataStore) ValidateSettingNodeGroupOverrides(name, value string, overri
 	if value, err = normalizeSettingValue(types.SettingName(name), definition, value); err != nil {
 		return nil, errors.Wrapf(err, "invalid value of setting %v", name)
 	}
-	if len(overrides) > 0 {
-		normalized = make(map[string]string, len(overrides))
-		for group, override := range overrides {
-			if normalized[group], err = normalizeSettingValue(types.SettingName(name), definition, override); err != nil {
-				return nil, errors.Wrapf(err, "invalid node group %q override of setting %v", group, name)
-			}
-		}
+	if normalized, err = normalizeSettingNodeGroupOverrides(types.SettingName(name), overrides); err != nil {
+		return nil, errors.Wrapf(err, "setting %v", name)
+	}
+	if len(normalized) > 0 {
 		if _, err := types.ValidateSettingNodeGroupOverrides(name, value, normalized); err != nil {
 			return nil, err
 		}
