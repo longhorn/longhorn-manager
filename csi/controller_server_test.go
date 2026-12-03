@@ -1079,6 +1079,7 @@ func TestPinToDomain(t *testing.T) {
 	regionKey := types.KubernetesTopologyRegionLabelKey
 	hostnameKey := corev1.LabelHostname
 	customKey := "node-role.kubernetes.io/storage"
+	rackKey := "example.com/rack"
 
 	testCases := map[string]struct {
 		topology []*csi.Topology
@@ -1107,7 +1108,24 @@ func TestPinToDomain(t *testing.T) {
 			terms:    []longhornclient.VolumeTopologyTerm{{Region: "region-1"}},
 			expected: []map[string]string{{customKey: "true", regionKey: "region-1"}},
 		},
-		"retry picks the first entry inside the stored domain": {
+		"zonal keeps every custom value inside the domain": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{rackKey: "rack-a", zoneKey: "zone-a"}},
+				{Segments: map[string]string{rackKey: "rack-b", zoneKey: "zone-a"}},
+				{Segments: map[string]string{rackKey: "rack-c", zoneKey: "zone-b"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Zone: "zone-a"}},
+			expected: []map[string]string{{rackKey: "rack-a", zoneKey: "zone-a"}, {rackKey: "rack-b", zoneKey: "zone-a"}},
+		},
+		"entries that differ only in narrower keys collapse into one": {
+			topology: []*csi.Topology{
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a", regionKey: "region-1", hostnameKey: "node-1"}},
+				{Segments: map[string]string{customKey: "true", zoneKey: "zone-b", regionKey: "region-1", hostnameKey: "node-2"}},
+			},
+			terms:    []longhornclient.VolumeTopologyTerm{{Region: "region-1"}},
+			expected: []map[string]string{{customKey: "true", regionKey: "region-1"}},
+		},
+		"retry finds the stored domain past the first entry": {
 			topology: []*csi.Topology{
 				{Segments: map[string]string{customKey: "true", zoneKey: "zone-a"}},
 				{Segments: map[string]string{customKey: "true", zoneKey: "zone-b"}},
