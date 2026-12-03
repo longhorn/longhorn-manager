@@ -989,6 +989,8 @@ func (s *TestSuite) TestIsResponsibleForSetting(c *C) {
 		types.SettingNameDataEngineCPUIsolationEnabled:  true,
 		types.SettingNameDataEngineCPUMask:              true,
 		types.SettingNameDataEngineHugepageEnabled:      true,
+		types.SettingNameGuaranteedInstanceManagerCPU:   true,
+		types.SettingNameDataEngineNumberOfCPUCores:     true,
 		types.SettingNameBackupTarget:                   false,
 	}
 
@@ -1106,7 +1108,8 @@ func (s *TestSuite) TestInterruptModeSettingRecreatesPodWithoutCPUIsolation(c *C
 			Command: []string{"instance-manager"},
 			Args:    podArgs,
 			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m")},
+				// A V2 instance manager pod always carries the memory request the controller fills in.
+				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
 				Limits: corev1.ResourceList{
 					corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1024Mi"),
 				},
@@ -1244,7 +1247,8 @@ func (s *TestSuite) TestDedicatedMainCoreSettingRecreatesPod(c *C) {
 			Command: []string{"instance-manager"},
 			Args:    podArgs,
 			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m")},
+				// A V2 instance manager pod always carries the memory request the controller fills in.
+				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
 				Limits: corev1.ResourceList{
 					corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1024Mi"),
 				},
@@ -1350,7 +1354,7 @@ func (s *TestSuite) TestHandlePodRecreatesPodWithOutdatedCPURequest(c *C) {
 				"--enable-irq-affinity", "--enable-workqueue-affinity", "--enable-rps",
 			},
 			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{"cpu": resource.MustParse("200m")},
+				Requests: corev1.ResourceList{"cpu": resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
 				Limits: corev1.ResourceList{
 					corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1024Mi"),
 				},
@@ -1436,6 +1440,10 @@ func newInstanceManagerPodWithCPURequest(name, nodeID, cpuRequest string, phase 
 	resources := corev1.ResourceRequirements{}
 	if cpuRequest != "" {
 		resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpuRequest)}
+		if types.IsDataEngineV2(dataEngine) {
+			// A V2 instance manager pod always carries the memory request the controller fills in.
+			resources.Requests[corev1.ResourceMemory] = resource.MustParse(types.InstanceManagerV2DefaultMemoryRequest)
+		}
 	}
 	pod.Spec.Containers = []corev1.Container{{Name: "instance-manager", Resources: resources}}
 	return pod

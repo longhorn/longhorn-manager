@@ -276,72 +276,149 @@ func StartGlobalControllers(logger logrus.FieldLogger, clients *client.Clients,
 	return nil
 }
 
-func ParseResourceRequirement(val string) (*corev1.ResourceRequirements, error) {
-	quantity, err := resource.ParseQuantity(val)
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to parse value %v to a quantity", val)
-	}
-	if quantity.IsZero() {
-		return nil, nil
-	}
-	return &corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{
-			corev1.ResourceCPU: quantity,
-		},
-	}, nil
-}
-
-// GetInstanceManagerCPURequirement returns the instance manager CPU requirement
-func GetInstanceManagerCPURequirement(ds *datastore.DataStore, imName string) (*corev1.ResourceRequirements, error) {
-	im, err := ds.GetInstanceManager(imName)
-	if err != nil {
-		return nil, err
-	}
-
-	lhNode, err := ds.GetNode(im.Spec.NodeID)
-	if err != nil {
-		return nil, err
-	}
-	kubeNode, err := ds.GetKubernetesNodeRO(im.Spec.NodeID)
-	if err != nil {
-		return nil, err
-	}
-
-	cpuRequest := 0
-	cpuRequestVal := ""
-	switch im.Spec.DataEngine {
-	case longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2:
-		// TODO: Currently lhNode.Spec.InstanceManagerCPURequest is applied to both v1 and v2 data engines.
-		// In the future, we may want to support different CPU requests for them.
-		cpuRequest = lhNode.Spec.InstanceManagerCPURequest
-		cpuRequestVal = fmt.Sprintf("%dm", cpuRequest)
-		if cpuRequest == 0 {
-			guaranteedCPUPercentage, err := ds.GetSettingAsFloatByDataEngine(types.SettingNameGuaranteedInstanceManagerCPU, im.Spec.DataEngine)
-			if err != nil {
-				return nil, err
-			}
-			allocatableMilliCPU := float64(kubeNode.Status.Allocatable.Cpu().MilliValue())
-			cpuRequest = int(math.Round(allocatableMilliCPU * guaranteedCPUPercentage / 100.0))
-			cpuRequestVal = fmt.Sprintf("%dm", cpuRequest)
-		}
-		if types.IsDataEngineV2(im.Spec.DataEngine) {
-			spdkCoreNumber, err := ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine)
-			if err != nil {
-				return nil, err
-			}
-			if spdkCoreNumber > 0 {
-				if cpuRequest < int(spdkCoreNumber)*1000 {
-					cpuRequestVal = fmt.Sprintf("%d", spdkCoreNumber)
-				} else {
-					cpuRequestVal = fmt.Sprintf("%d", ((cpuRequest-1)/1000)+1)
-				}
-			}
-		}
-	default:
+// GetInstanceManagerResourceRequirements returns the pod resources of an instance manager,
+// resolved for its node. The base is the instance-manager-<engine> block of the
+// system-managed-node-components-resource-requirements setting; without one, the CPU request
+// of the deprecated node field InstanceManagerCPURequest or of the guaranteed-instance-manager-cpu
+// percentage. The V2 Data Engine constraints are applied on top and only raise or fill values.
+// nil means the pod needs no resources set.
+func GetInstanceManagerResourceRequirements(ds *datastore.DataStore, im *longhorn.InstanceManager) (*corev1.ResourceRequirements, error) {
+	if !types.IsDataEngineV1(im.Spec.DataEngine) && !types.IsDataEngineV2(im.Spec.DataEngine) {
 		return nil, fmt.Errorf("unknown data engine %v", im.Spec.DataEngine)
 	}
 
-	return ParseResourceRequirement(cpuRequestVal)
+	requirements, err := ds.GetNodeComponentResourceRequirements(types.NodeComponentInstanceManagerKey(im.Spec.DataEngine))
+	if err != nil {
+		return nil, err
+	}
+	if requirements == nil {
+		requirements = &corev1.ResourceRequirements{}
+		cpuRequest, err := legacyInstanceManagerCPURequest(ds, im)
+		if err != nil {
+			return nil, err
+		}
+		if cpuRequest > 0 {
+			requirements.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(fmt.Sprintf("%dm", cpuRequest))}
+		}
+	}
+	if requirements.Requests == nil {
+		requirements.Requests = corev1.ResourceList{}
+	}
+	if requirements.Limits == nil {
+		requirements.Limits = corev1.ResourceList{}
+	}
+
+	if types.IsDataEngineV2(im.Spec.DataEngine) {
+		if err := applyV2InstanceManagerResourceConstraints(ds, im, requirements); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(requirements.Requests) == 0 && len(requirements.Limits) == 0 {
+		return nil, nil
+	}
+	return requirements, nil
+}
+
+// legacyInstanceManagerCPURequest is the milli-CPU request used while the resource requirements
+// setting has no block for the instance manager: the deprecated node field, else the
+// guaranteed-instance-manager-cpu percentage of the node's allocatable CPU.
+func legacyInstanceManagerCPURequest(ds *datastore.DataStore, im *longhorn.InstanceManager) (int, error) {
+	lhNode, err := ds.GetNodeRO(im.Spec.NodeID)
+	if err != nil {
+		return 0, err
+	}
+	// TODO: Currently lhNode.Spec.InstanceManagerCPURequest is applied to both v1 and v2 data engines.
+	if lhNode.Spec.InstanceManagerCPURequest != 0 { //nolint:staticcheck // the deprecated field is still honored
+		return lhNode.Spec.InstanceManagerCPURequest, nil //nolint:staticcheck // the deprecated field is still honored
+	}
+	kubeNode, err := ds.GetKubernetesNodeRO(im.Spec.NodeID)
+	if err != nil {
+		return 0, err
+	}
+	percentage, err := ds.GetSettingAsFloatByDataEngine(types.SettingNameGuaranteedInstanceManagerCPU, im.Spec.DataEngine)
+	if err != nil {
+		return 0, err
+	}
+	return int(math.Round(float64(kubeNode.Status.Allocatable.Cpu().MilliValue()) * percentage / 100.0)), nil
+}
+
+// applyV2InstanceManagerResourceConstraints adds what the SPDK target needs on top of the
+// configured base, never lowering a value: whole-core CPU request and limit under dynamic CPU
+// pinning, a memory request, the hugepages-2Mi limit, and with dynamic CPU pinning a memory
+// limit equal to the request so the pod is in the Guaranteed QoS class and gets exclusive CPUs.
+func applyV2InstanceManagerResourceConstraints(ds *datastore.DataStore, im *longhorn.InstanceManager, requirements *corev1.ResourceRequirements) error {
+	spdkCoreNumber, err := ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine)
+	if err != nil {
+		return err
+	}
+	dynamicCPUPinningEnabled := spdkCoreNumber > 0
+
+	if dynamicCPUPinningEnabled {
+		// Whole cores, never below the configured request or limit: the pod must stay in the
+		// Guaranteed QoS class (request equal to limit) to get exclusive CPUs.
+		cores := spdkCoreNumber
+		for _, configured := range []corev1.ResourceList{requirements.Requests, requirements.Limits} {
+			if cpu, ok := configured[corev1.ResourceCPU]; ok && cpu.MilliValue() > cores*1000 {
+				cores = ((cpu.MilliValue() - 1) / 1000) + 1
+			}
+		}
+		coresQuantity := resource.MustParse(fmt.Sprintf("%d", cores))
+		requirements.Requests[corev1.ResourceCPU] = coresQuantity
+		requirements.Limits[corev1.ResourceCPU] = coresQuantity
+	}
+
+	if _, ok := requirements.Requests[corev1.ResourceMemory]; !ok {
+		requirements.Requests[corev1.ResourceMemory] = resource.MustParse(types.InstanceManagerV2DefaultMemoryRequest)
+	}
+
+	_, hugepageLimit, err := GetInstanceManagerHugepageLimit(ds, im)
+	if err != nil {
+		return err
+	}
+	requirements.Limits[types.HugepagesResourceName] = hugepageLimit
+	// Kubernetes requires a hugepages request to equal its limit.
+	if _, ok := requirements.Requests[types.HugepagesResourceName]; ok {
+		requirements.Requests[types.HugepagesResourceName] = hugepageLimit
+	}
+
+	if dynamicCPUPinningEnabled {
+		memoryRequest := requirements.Requests[corev1.ResourceMemory]
+		if memoryLimit, ok := requirements.Limits[corev1.ResourceMemory]; ok && memoryLimit.Cmp(memoryRequest) > 0 {
+			requirements.Requests[corev1.ResourceMemory] = memoryLimit
+		} else {
+			requirements.Limits[corev1.ResourceMemory] = memoryRequest
+		}
+	}
+
+	return nil
+}
+
+// GetInstanceManagerHugepageLimit returns whether hugepages are enabled for the instance manager's
+// node and the hugepages-2Mi limit its pod must carry: the reservation derived from the hugepage
+// and memory size settings (0Mi when disabled), unless the resource requirements setting asks for more.
+func GetInstanceManagerHugepageLimit(ds *datastore.DataStore, im *longhorn.InstanceManager) (bool, resource.Quantity, error) {
+	enabled, err := ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineHugepageEnabled, im.Spec.DataEngine)
+	if err != nil {
+		return false, resource.Quantity{}, err
+	}
+	memorySize := int64(0)
+	if enabled {
+		if memorySize, err = ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine); err != nil {
+			return false, resource.Quantity{}, err
+		}
+	}
+	limit := resource.MustParse(fmt.Sprintf("%dMi", memorySize))
+	configured, err := ds.GetNodeComponentResourceRequirements(types.NodeComponentInstanceManagerKey(im.Spec.DataEngine))
+	if err != nil {
+		return false, resource.Quantity{}, err
+	}
+	if configured != nil {
+		if configuredLimit, ok := configured.Limits[types.HugepagesResourceName]; ok && configuredLimit.Cmp(limit) > 0 {
+			limit = configuredLimit
+		}
+	}
+	return enabled, limit, nil
 }
 
 func isControllerResponsibleFor(controllerID string, ds *datastore.DataStore, name, preferredOwnerID, currentOwnerID string) bool {
@@ -371,16 +448,36 @@ func EnhancedDefaultControllerRateLimiter() workqueue.TypedRateLimiter[any] {
 	)
 }
 
-// IsSameGuaranteedCPURequirement returns true if the resource requirement a is equal to the resource requirement b
-func IsSameGuaranteedCPURequirement(a, b *corev1.ResourceRequirements) bool {
-	var aQ, bQ resource.Quantity
-	if a != nil && a.Requests != nil {
-		aQ = a.Requests[corev1.ResourceCPU]
+// IsSameInstanceManagerResources reports whether the pod carries every request and limit the
+// instance manager requires, compared by value, and no CPU request the instance manager does
+// not require (a CPU request set to 0 must take effect). Other resources the pod has on top (a
+// LimitRange default, a mutating admission policy) are not held against it, so a limit removed
+// from the setting takes effect at the pod's next recreation. The hugepages-2Mi limit is left to
+// isHugepageSettingApplied, which also verifies the node can host a changed reservation.
+func IsSameInstanceManagerResources(expected, actual *corev1.ResourceRequirements) bool {
+	if expected == nil {
+		expected = &corev1.ResourceRequirements{}
 	}
-	if b != nil && b.Requests != nil {
-		bQ = b.Requests[corev1.ResourceCPU]
+	if actual == nil {
+		actual = &corev1.ResourceRequirements{}
 	}
-	return (&aQ).Cmp(bQ) == 0
+	if _, want := expected.Requests[corev1.ResourceCPU]; !want {
+		if have, ok := actual.Requests[corev1.ResourceCPU]; ok && !have.IsZero() {
+			return false
+		}
+	}
+	covers := func(want, have corev1.ResourceList) bool {
+		for name, quantity := range want {
+			if name == types.HugepagesResourceName {
+				continue
+			}
+			if current, ok := have[name]; !ok || current.Cmp(quantity) != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return covers(expected.Requests, actual.Requests) && covers(expected.Limits, actual.Limits)
 }
 
 // isInPlacePodResizeSupportedForNode returns true if the kubelet on the node supports in-place

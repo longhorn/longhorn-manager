@@ -76,7 +76,7 @@ func (s *Server) NodeUpdate(rw http.ResponseWriter, req *http.Request) error {
 		node.Spec.AllowScheduling = n.AllowScheduling
 		node.Spec.EvictionRequested = n.EvictionRequested
 		node.Spec.Tags = n.Tags
-		node.Spec.InstanceManagerCPURequest = n.InstanceManagerCPURequest
+		node.Spec.InstanceManagerCPURequest = n.InstanceManagerCPURequest //nolint:staticcheck // the deprecated field is still honored
 
 		return s.m.UpdateNode(node)
 	})

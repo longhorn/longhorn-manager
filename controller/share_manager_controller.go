@@ -1412,7 +1412,12 @@ func (c *ShareManagerController) createShareManagerPod(sm *longhorn.ShareManager
 		)
 	}
 
-	manifest := c.createPodManifest(sm, volume.Spec.DataEngine, annotations, tolerations, affinity, imagePullPolicy, nil, registrySecret,
+	resourceReq, err := c.ds.GetNodeComponentResourceRequirements(types.NodeComponentShareManager)
+	if err != nil {
+		return nil, err
+	}
+
+	manifest := c.createPodManifest(sm, volume.Spec.DataEngine, annotations, tolerations, affinity, imagePullPolicy, resourceReq, registrySecret,
 		priorityClass, nodeSelector, fsType, formatOptions, mountOptions, cryptoKey, cryptoParams, nfsConfig)
 
 	if err = c.updateShareManagerPodManifestCNINetwork(manifest); err != nil {
