@@ -53,7 +53,7 @@ func (n *nodeValidator) Create(request *admission.Request, newObj runtime.Object
 		return werror.NewInvalidError(fmt.Sprintf("%v is not a *longhorn.Node", newObj), "")
 	}
 
-	if node.Spec.InstanceManagerCPURequest < 0 {
+	if node.Spec.InstanceManagerCPURequest < 0 { //nolint:staticcheck // the deprecated field is still honored
 		return werror.NewInvalidError("instanceManagerCPURequest should be greater than or equal to 0", "")
 	}
 
@@ -104,7 +104,7 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 		return nil
 	}
 
-	if newNode.Spec.InstanceManagerCPURequest < 0 {
+	if newNode.Spec.InstanceManagerCPURequest < 0 { //nolint:staticcheck // the deprecated field is still honored
 		return werror.NewInvalidError("instanceManagerCPURequest should be greater than or equal to 0", "")
 	}
 
@@ -150,7 +150,7 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 		return werror.NewInvalidError(err.Error(), "")
 	}
 
-	if newNode.Spec.InstanceManagerCPURequest != 0 {
+	if newNode.Spec.InstanceManagerCPURequest != 0 { //nolint:staticcheck // the deprecated field is still honored
 		kubeNode, err := n.ds.GetKubernetesNodeRO(oldNode.Name)
 		if err != nil {
 			if !datastore.ErrorIsNotFound(err) {
@@ -163,9 +163,9 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 			if err != nil {
 				return werror.NewInvalidError(err.Error(), "")
 			}
-			if newNode.Spec.InstanceManagerCPURequest > 0 {
+			if newNode.Spec.InstanceManagerCPURequest > 0 { //nolint:staticcheck // the deprecated field is still honored
 				allocatableCPU := float64(kubeNode.Status.Allocatable.Cpu().MilliValue())
-				instanceManagerCPUInPercentage = math.Round(float64(newNode.Spec.InstanceManagerCPURequest) / allocatableCPU * 100.0)
+				instanceManagerCPUInPercentage = math.Round(float64(newNode.Spec.InstanceManagerCPURequest) / allocatableCPU * 100.0) //nolint:staticcheck // the deprecated field is still honored
 			}
 			instanceManagerCPUInPercentageStr := fmt.Sprintf("%.2f", instanceManagerCPUInPercentage)
 			if err := types.ValidateSetting(string(types.SettingNameGuaranteedInstanceManagerCPU), instanceManagerCPUInPercentageStr); err != nil {

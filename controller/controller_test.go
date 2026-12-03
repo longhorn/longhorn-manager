@@ -634,51 +634,32 @@ func fakeEngineImageUpdater(ei *longhorn.EngineImage) error {
 	return nil
 }
 
-func (s *TestSuite) TestIsSameGuaranteedCPURequirement(c *C) {
-	var (
-		a, b *corev1.ResourceRequirements
-		err  error
-	)
+func (s *TestSuite) TestIsSameInstanceManagerResources(c *C) {
+	list := func(pairs ...string) corev1.ResourceList {
+		result := corev1.ResourceList{}
+		for i := 0; i+1 < len(pairs); i += 2 {
+			result[corev1.ResourceName(pairs[i])] = resource.MustParse(pairs[i+1])
+		}
+		return result
+	}
 
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
+	a := &corev1.ResourceRequirements{Requests: list("cpu", "1000m", "memory", "128Mi"), Limits: list("hugepages-2Mi", "2048Mi")}
+	b := &corev1.ResourceRequirements{Requests: list("cpu", "1", "memory", "128Mi"), Limits: list("hugepages-2Mi", "1Gi")}
+	// Quantities compare by value and the hugepage limit is left out.
+	c.Assert(IsSameInstanceManagerResources(a, b), Equals, true)
 
-	b = &corev1.ResourceRequirements{}
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
+	b.Requests["cpu"] = resource.MustParse("2")
+	c.Assert(IsSameInstanceManagerResources(a, b), Equals, false)
 
-	b.Requests = corev1.ResourceList{}
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
+	// A missing or lower request is detected.
+	b.Requests["cpu"] = resource.MustParse("1")
+	delete(b.Requests, "memory")
+	c.Assert(IsSameInstanceManagerResources(a, b), Equals, false)
 
-	b.Requests[corev1.ResourceCPU], err = resource.ParseQuantity("0")
-	c.Assert(err, IsNil)
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
-
-	b.Requests[corev1.ResourceCPU], err = resource.ParseQuantity("0m")
-	c.Assert(err, IsNil)
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
-
-	a = &corev1.ResourceRequirements{}
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
-
-	a.Requests = corev1.ResourceList{}
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
-
-	a.Requests[corev1.ResourceCPU], err = resource.ParseQuantity("0")
-	c.Assert(err, IsNil)
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
-
-	a.Requests[corev1.ResourceCPU], err = resource.ParseQuantity("0m")
-	c.Assert(err, IsNil)
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
-
-	b.Requests[corev1.ResourceCPU], err = resource.ParseQuantity("250m")
-	c.Assert(err, IsNil)
-	a = &corev1.ResourceRequirements{}
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, false)
-
-	b.Requests[corev1.ResourceCPU], err = resource.ParseQuantity("250m")
-	c.Assert(err, IsNil)
-	a.Requests = corev1.ResourceList{}
-	a.Requests[corev1.ResourceCPU], _ = resource.ParseQuantity("0.25")
-	c.Assert(err, IsNil)
-	c.Assert(IsSameGuaranteedCPURequirement(a, b), Equals, true)
+	// Resources the pod has on top (a LimitRange default) are not held against it, and
+	// nil, empty and hugepages-only requirements ask for nothing.
+	c.Assert(IsSameInstanceManagerResources(a, &corev1.ResourceRequirements{Requests: list("cpu", "1", "memory", "128Mi"), Limits: list("memory", "1Gi")}), Equals, true)
+	c.Assert(IsSameInstanceManagerResources(nil, &corev1.ResourceRequirements{}), Equals, true)
+	c.Assert(IsSameInstanceManagerResources(nil, &corev1.ResourceRequirements{Limits: list("hugepages-2Mi", "1Gi")}), Equals, true)
+	c.Assert(IsSameInstanceManagerResources(&corev1.ResourceRequirements{Requests: list("cpu", "1")}, nil), Equals, false)
 }

@@ -20,7 +20,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -211,7 +210,7 @@ func NewInstanceManagerController(
 		UpdateFunc: func(oldObj, cur any) {
 			oldNode, oldOK := oldObj.(*longhorn.Node)
 			curNode, curOK := cur.(*longhorn.Node)
-			if oldOK && curOK && oldNode.Spec.InstanceManagerCPURequest == curNode.Spec.InstanceManagerCPURequest {
+			if oldOK && curOK && oldNode.Spec.InstanceManagerCPURequest == curNode.Spec.InstanceManagerCPURequest { //nolint:staticcheck // the deprecated field is still honored
 				return
 			}
 			imc.enqueueLonghornNode(cur)
@@ -263,8 +262,10 @@ func (imc *InstanceManagerController) isResponsibleForSetting(obj interface{}) b
 
 	return types.SettingName(setting.Name) == types.SettingNameKubernetesClusterAutoscalerEnabled ||
 		types.SettingName(setting.Name) == types.SettingNameAllowInstanceManagerAutomaticUpgrade ||
-		types.SettingName(setting.Name) == types.SettingNameInstanceManagerUpgradeStartTime ||
 		types.SettingName(setting.Name) == types.SettingNameGuaranteedInstanceManagerCPU ||
+		types.SettingName(setting.Name) == types.SettingNameSystemManagedNodeComponentsResourceRequirements ||
+		types.SettingName(setting.Name) == types.SettingNameDataEngineNumberOfCPUCores ||
+		types.SettingName(setting.Name) == types.SettingNameInstanceManagerUpgradeStartTime ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineCPUMask ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineIobufLargePoolSize ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineIobufSmallPoolSize ||
@@ -1008,8 +1009,8 @@ func (imc *InstanceManagerController) areDangerZoneSettingsSyncedToIMPod(im *lon
 			isSettingSynced, err = imc.isSettingTaintTolerationSynced(setting, pod)
 		case types.SettingNameSystemManagedComponentsNodeSelector:
 			isSettingSynced, err = imc.isSettingNodeSelectorSynced(setting, pod)
-		case types.SettingNameGuaranteedInstanceManagerCPU:
-			isSettingSynced, err = imc.isSettingGuaranteedInstanceManagerCPUSynced(setting, pod)
+		case types.SettingNameGuaranteedInstanceManagerCPU, types.SettingNameSystemManagedNodeComponentsResourceRequirements:
+			isSettingSynced, err = imc.isSettingInstanceManagerResourcesSynced(im, pod)
 		case types.SettingNamePriorityClass:
 			isSettingSynced, err = imc.isSettingPriorityClassSynced(setting, pod)
 		case types.SettingNameStorageNetwork:
@@ -1078,8 +1079,10 @@ func (imc *InstanceManagerController) isSettingNodeSelectorSynced(setting *longh
 	return reflect.DeepEqual(pod.Spec.NodeSelector, newNodeSelector), nil
 }
 
-func (imc *InstanceManagerController) isSettingGuaranteedInstanceManagerCPUSynced(setting *longhorn.Setting, pod *corev1.Pod) (bool, error) {
-	lhNode, err := imc.ds.GetNode(pod.Spec.NodeName)
+// isSettingInstanceManagerResourcesSynced compares the resource requirements of the
+// instance manager with the running pod (hugepages aside, see isHugepageSettingApplied).
+func (imc *InstanceManagerController) isSettingInstanceManagerResourcesSynced(im *longhorn.InstanceManager, pod *corev1.Pod) (bool, error) {
+	lhNode, err := imc.ds.GetNodeRO(pod.Spec.NodeName)
 	if err != nil {
 		return false, err
 	}
@@ -1087,12 +1090,11 @@ func (imc *InstanceManagerController) isSettingGuaranteedInstanceManagerCPUSynce
 		return true, nil
 	}
 
-	resourceReq, err := GetInstanceManagerCPURequirement(imc.ds, pod.Name)
+	resourceReq, err := GetInstanceManagerResourceRequirements(imc.ds, im)
 	if err != nil {
 		return false, err
 	}
-	podResourceReq := pod.Spec.Containers[0].Resources
-	return IsSameGuaranteedCPURequirement(resourceReq, &podResourceReq), nil
+	return IsSameInstanceManagerResources(resourceReq, &pod.Spec.Containers[0].Resources), nil
 }
 
 // syncGuaranteedInstanceManagerCPU resizes the CPU request of a running v1 instance manager pod in
@@ -1120,16 +1122,23 @@ func (imc *InstanceManagerController) syncGuaranteedInstanceManagerCPU(im *longh
 		return false, nil
 	}
 
-	resourceReq, err := GetInstanceManagerCPURequirement(imc.ds, im.Name)
+	resourceReq, err := GetInstanceManagerResourceRequirements(imc.ds, im)
 	if err != nil {
-		return false, errors.Wrapf(err, "failed to get CPU request for instance manager %v", im.Name)
+		return false, errors.Wrapf(err, "failed to get resource requirements for instance manager %v", im.Name)
 	}
 	currentResourceReq := &pod.Spec.Containers[0].Resources
-	if IsSameGuaranteedCPURequirement(resourceReq, currentResourceReq) {
+	if IsSameInstanceManagerResources(resourceReq, currentResourceReq) {
 		return false, nil
 	}
 
 	if !canResizeInstanceManagerCPUInPlace(currentResourceReq, resourceReq) {
+		return false, nil
+	}
+	// The resize subresource is only used for the CPU request: everything else the
+	// contract requires must already be on the pod, or the pod is recreated instead.
+	currentWithDesiredCPU := currentResourceReq.DeepCopy()
+	currentWithDesiredCPU.Requests[corev1.ResourceCPU] = resourceReq.Requests[corev1.ResourceCPU]
+	if !IsSameInstanceManagerResources(resourceReq, currentWithDesiredCPU) {
 		return false, nil
 	}
 	resizeSupported, err := isInPlacePodResizeSupportedForNode(imc.ds, pod.Spec.NodeName)
@@ -1397,31 +1406,14 @@ func (imc *InstanceManagerController) isSettingHugepageLimitSynced(im *longhorn.
 	if types.IsDataEngineV1(im.Spec.DataEngine) {
 		return true, nil
 	}
-
-	hugepageEnabled, err := imc.ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineHugepageEnabled, im.Spec.DataEngine)
-	if err != nil {
-		return false, err
-	}
-
-	memorySize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine)
-	if err != nil {
-		return false, err
-	}
-
 	if len(pod.Spec.Containers) == 0 {
 		return false, nil
 	}
-
-	expectedHugepage := int64(0)
-	if hugepageEnabled {
-		expectedHugepage = memorySize
-	}
-	expectedHugepageQuantity := fmt.Sprintf("%dMi", expectedHugepage)
-	expectedQuantity, err := resource.ParseQuantity(expectedHugepageQuantity)
+	_, expectedQuantity, err := GetInstanceManagerHugepageLimit(imc.ds, im)
 	if err != nil {
-		return false, errors.Wrapf(err, "failed to parse expected hugepage quantity %q", expectedHugepageQuantity)
+		return false, err
 	}
-	currentQuantity := pod.Spec.Containers[0].Resources.Limits[corev1.ResourceName("hugepages-2Mi")]
+	currentQuantity := pod.Spec.Containers[0].Resources.Limits[types.HugepagesResourceName]
 	return currentQuantity.Cmp(expectedQuantity) == 0, nil
 }
 
@@ -1456,18 +1448,12 @@ func (imc *InstanceManagerController) nodeHasEnoughHugepageTotalCapacity(im *lon
 		return true, nil
 	}
 
-	hugepageEnabled, err := imc.ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineHugepageEnabled, im.Spec.DataEngine)
+	hugepageEnabled, hugepageRequested, err := GetInstanceManagerHugepageLimit(imc.ds, im)
 	if err != nil {
 		return false, err
 	}
-
 	if !hugepageEnabled {
 		return true, nil
-	}
-
-	memorySize, err := imc.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, im.Spec.DataEngine)
-	if err != nil {
-		return false, err
 	}
 
 	kubeNode, err := imc.ds.GetKubernetesNodeRO(im.Spec.NodeID)
@@ -1475,19 +1461,11 @@ func (imc *InstanceManagerController) nodeHasEnoughHugepageTotalCapacity(im *lon
 		return false, errors.Wrapf(err, "failed to get kubernetes node %v for hugepage check", im.Spec.NodeID)
 	}
 
-	hugepagesResourceName := corev1.ResourceName("hugepages-2Mi")
-	hugepages2MiAllocatable, exists := kubeNode.Status.Allocatable[hugepagesResourceName]
+	hugepages2MiAllocatable, exists := kubeNode.Status.Allocatable[types.HugepagesResourceName]
 	if !exists {
-		hugepages2MiAllocatable = kubeNode.Status.Capacity[hugepagesResourceName]
+		hugepages2MiAllocatable = kubeNode.Status.Capacity[types.HugepagesResourceName]
 	}
-
-	requiredHugePagesQuantity := fmt.Sprintf("%dMi", memorySize)
-	requiredHugePages, err := resource.ParseQuantity(requiredHugePagesQuantity)
-	if err != nil {
-		return false, errors.Wrapf(err, "failed to parse required hugepages quantity for memory size %v", memorySize)
-	}
-
-	return hugepages2MiAllocatable.Cmp(requiredHugePages) >= 0, nil
+	return hugepages2MiAllocatable.Cmp(hugepageRequested) >= 0, nil
 }
 
 // isSettingIobufLargePoolSizeSynced checks whether the pod's --spdk-iobuf-large-pool-size
@@ -2247,14 +2225,13 @@ func (imc *InstanceManagerController) createGenericManagerPodSpec(im *longhorn.I
 		}
 	}
 
-	// Apply resource requirements to newly created Instance Manager Pods.
-	cpuResourceReq, err := GetInstanceManagerCPURequirement(imc.ds, im.Name)
+	// Apply the resource requirements to newly created Instance Manager Pods.
+	resourceReq, err := GetInstanceManagerResourceRequirements(imc.ds, im)
 	if err != nil {
 		return nil, err
 	}
-	// Do nothing for the CPU requests if the value is 0.
-	if cpuResourceReq != nil {
-		podSpec.Spec.Containers[0].Resources = *cpuResourceReq
+	if resourceReq != nil {
+		podSpec.Spec.Containers[0].Resources = *resourceReq
 	}
 
 	return podSpec, nil
@@ -2403,13 +2380,6 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			return nil, err
 		}
 
-		// Use the same memory size for hugepage limit if hugepage is enabled.
-		// Otherwise, use legacy memory preallocation and don't set the hugepage limit.
-		hugepage := int64(0)
-		if hugepageEnabled {
-			hugepage = memory
-		}
-
 		// iobuf large pool size (large_pool_count) for the SPDK target. A value not
 		// greater than SPDK's built-in default (types.BuiltinIobufLargePoolSize) is
 		// a no-op, so the flag is omitted and behavior is unchanged. A larger value is
@@ -2484,26 +2454,6 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		imc.logger.Infof("Creating instance manager pod %v with args %+v", podSpec.Name, args)
 
 		podSpec.Spec.Containers[0].Args = args
-
-		if podSpec.Spec.Containers[0].Resources.Requests == nil {
-			podSpec.Spec.Containers[0].Resources.Requests = corev1.ResourceList{}
-		}
-		podSpec.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("128Mi")
-
-		if podSpec.Spec.Containers[0].Resources.Limits == nil {
-			podSpec.Spec.Containers[0].Resources.Limits = corev1.ResourceList{}
-		}
-
-		podSpec.Spec.Containers[0].Resources.Limits[corev1.ResourceName("hugepages-2Mi")] = resource.MustParse(fmt.Sprintf("%vMi", hugepage))
-		if dynamicCPUPinningEnabled {
-			cpuQty, ok := podSpec.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU]
-			if !ok {
-				cpuQty = resource.MustParse(fmt.Sprintf("%d", spdkCoreNumber))
-				podSpec.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = cpuQty
-			}
-			podSpec.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = cpuQty
-			podSpec.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("128Mi")
-		}
 
 		podSpec.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{

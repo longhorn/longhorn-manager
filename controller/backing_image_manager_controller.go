@@ -994,6 +994,14 @@ func (c *BackingImageManagerController) generateBackingImageManagerPodManifest(b
 		},
 	}
 
+	resourceReq, err := c.ds.GetNodeComponentResourceRequirements(types.NodeComponentBackingImageManager)
+	if err != nil {
+		return nil, err
+	}
+	if resourceReq != nil {
+		podSpec.Spec.Containers[0].Resources = *resourceReq
+	}
+
 	if registrySecret != "" {
 		podSpec.Spec.ImagePullSecrets = []corev1.LocalObjectReference{
 			{

@@ -16,6 +16,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
+	corev1 "k8s.io/api/core/v1"
+
 	lhns "github.com/longhorn/go-common-libs/ns"
 
 	"github.com/longhorn/longhorn-manager/util"
@@ -187,6 +189,10 @@ const (
 	NodeDisableV2DataEngineLabelKeyTrue       = "true"
 	KubeNodeDefaultDiskConfigAnnotationKey    = "node.longhorn.io/default-disks-config"
 	KubeNodeDefaultNodeTagConfigAnnotationKey = "node.longhorn.io/default-node-tags"
+	// InstanceManagerV2DefaultMemoryRequest is the memory request of a V2 Data Engine instance
+	// manager pod unless the resource requirements setting asks for more.
+	InstanceManagerV2DefaultMemoryRequest = "128Mi"
+	HugepagesResourceName                 = corev1.ResourceName("hugepages-2Mi")
 
 	LastAppliedTolerationAnnotationKeySuffix        = "last-applied-tolerations"
 	BackingImageManagerStartedAtAnnotationKeySuffix = "backing-image-manager-started-at"

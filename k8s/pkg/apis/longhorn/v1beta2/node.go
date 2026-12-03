@@ -229,6 +229,9 @@ type NodeSpec struct {
 	EvictionRequested bool `json:"evictionRequested"`
 	// +optional
 	Tags []string `json:"tags"`
+	// Deprecated: configure the instance manager CPU request through the
+	// system-managed-node-components-resource-requirements setting. The field is still
+	// honored when that setting has no instance-manager block.
 	// +optional
 	InstanceManagerCPURequest int `json:"instanceManagerCPURequest"`
 }

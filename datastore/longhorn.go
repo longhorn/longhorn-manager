@@ -3597,7 +3597,7 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 			AllowScheduling:           true,
 			EvictionRequested:         false,
 			Tags:                      []string{},
-			InstanceManagerCPURequest: 0,
+			InstanceManagerCPURequest: 0, //nolint:staticcheck // the deprecated field is still honored
 		},
 	}
 
@@ -8567,4 +8567,22 @@ func (s *DataStore) UpdateInstanceManagerUpgradeControlStatus(imuc *longhorn.Ins
 
 func (s *DataStore) DeleteInstanceManagerUpgradeControl(name string) error {
 	return s.lhClient.LonghornV1beta2().InstanceManagerUpgradeControls(s.namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+}
+
+// GetNodeComponentResourceRequirements returns the resources the
+// system-managed-node-components-resource-requirements setting configures for a component, or
+// nil when the setting does not configure the component.
+func (s *DataStore) GetNodeComponentResourceRequirements(component string) (*corev1.ResourceRequirements, error) {
+	setting, err := s.GetSettingWithAutoFillingRO(types.SettingNameSystemManagedNodeComponentsResourceRequirements)
+	if err != nil {
+		return nil, err
+	}
+	requirements, err := types.UnmarshalNodeComponentResourceRequirements(setting.Value)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to parse setting %v", types.SettingNameSystemManagedNodeComponentsResourceRequirements)
+	}
+	if requirements[component] == nil {
+		return nil, nil
+	}
+	return requirements[component].DeepCopy(), nil
 }

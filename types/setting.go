@@ -1,6 +1,7 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -108,6 +109,7 @@ const (
 	SettingNameTaintToleration                                          = SettingName("taint-toleration")
 	SettingNameSystemManagedComponentsNodeSelector                      = SettingName("system-managed-components-node-selector")
 	SettingNameSystemManagedCSIComponentsResourceLimits                 = SettingName("system-managed-csi-components-resource-limits")
+	SettingNameSystemManagedNodeComponentsResourceRequirements          = SettingName("system-managed-node-components-resource-requirements")
 	SettingNameCRDAPIVersion                                            = SettingName("crd-api-version")
 	SettingNameAutoSalvage                                              = SettingName("auto-salvage")
 	SettingNameAutoDeletePodWhenVolumeDetachedUnexpectedly              = SettingName("auto-delete-pod-when-volume-detached-unexpectedly")
@@ -246,6 +248,7 @@ var (
 		SettingNameTaintToleration,
 		SettingNameSystemManagedComponentsNodeSelector,
 		SettingNameSystemManagedCSIComponentsResourceLimits,
+		SettingNameSystemManagedNodeComponentsResourceRequirements,
 		SettingNameCRDAPIVersion,
 		SettingNameAutoSalvage,
 		SettingNameAutoDeletePodWhenVolumeDetachedUnexpectedly,
@@ -420,6 +423,7 @@ var (
 		SettingNameTaintToleration:                                          SettingDefinitionTaintToleration,
 		SettingNameSystemManagedComponentsNodeSelector:                      SettingDefinitionSystemManagedComponentsNodeSelector,
 		SettingNameSystemManagedCSIComponentsResourceLimits:                 SettingDefinitionSystemManagedCSIComponentsResourceLimits,
+		SettingNameSystemManagedNodeComponentsResourceRequirements:          SettingDefinitionSystemManagedNodeComponentsResourceRequirements,
 		SettingNameCRDAPIVersion:                                            SettingDefinitionCRDAPIVersion,
 		SettingNameAutoSalvage:                                              SettingDefinitionAutoSalvage,
 		SettingNameAutoDeletePodWhenVolumeDetachedUnexpectedly:              SettingDefinitionAutoDeletePodWhenVolumeDetachedUnexpectedly,
@@ -929,6 +933,32 @@ var (
 		DataEngineSpecific: false,
 	}
 
+	SettingDefinitionSystemManagedNodeComponentsResourceRequirements = SettingDefinition{
+		DisplayName: "System Managed Node Components Resource Requirements",
+		Description: "Pod resource requirements (requests and limits) of the system-managed components that run on a specific node, " +
+			"as a JSON object keyed by component with Kubernetes ResourceRequirements as values. " +
+			"Supported components: instance-manager-v1, instance-manager-v2, share-manager, backing-image-manager, backing-image-data-source. " +
+			"A component missing from the object keeps Longhorn's built-in resources. \n\n" +
+			"For instance managers the configured block takes precedence over the Guaranteed Instance Manager CPU setting and the deprecated node field " +
+			"instanceManagerCPURequest; the V2 Data Engine hugepage limit and, with Data Engine Number of CPU Cores set, the whole-core CPU request and " +
+			"Guaranteed QoS limits are added on top and only raise or fill values. Instance manager pods are recreated once no instance runs in them; " +
+			"share manager and backing image pods pick a change up at their next creation. WARNING: a memory limit on an instance manager is dangerous, because an OOM kill takes down " +
+			"every volume instance on the node. \n\n" +
+			"Example:\n\n" +
+			"```json\n" +
+			"{\n" +
+			"  \"instance-manager-v2\": {\"requests\": {\"cpu\": \"2\", \"memory\": \"2Gi\"}, \"limits\": {\"cpu\": \"2\"}},\n" +
+			"  \"share-manager\": {\"requests\": {\"cpu\": \"50m\", \"memory\": \"64Mi\"}}\n" +
+			"}\n" +
+			"```",
+		Category:           SettingCategoryDangerZone,
+		Type:               SettingTypeString,
+		Required:           false,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		Default:            "",
+	}
+
 	SettingDefinitionSystemManagedCSIComponentsResourceLimits = SettingDefinition{
 		DisplayName: "System Managed CSI Components Resource Limits",
 		Description: "This setting allows you to configure CPU and memory requests/limits for system-managed CSI components. " +
@@ -1335,7 +1365,7 @@ var (
 			"  - Value 0 means unsetting CPU requests for instance manager pods. \n\n" +
 			"  - Considering the possible new instance manager pods in the further system upgrade, this float value ranges from 0 to 50. \n\n" +
 			"  - One more set of instance manager pods may need to be deployed when the Longhorn system is upgraded. If current available CPUs of the nodes are not enough for the new instance manager pods, you need to detach the volumes using the oldest instance manager pods so that Longhorn can clean up the old pods automatically and release the CPU resources. And the new pods with the latest instance manager image will be launched then. \n\n" +
-			"  - This global setting will be ignored for a node if the field \"InstanceManagerCPURequest\" on the node is set. \n\n" +
+			"  - This setting is ignored for an instance manager configured by the System Managed Node Components Resource Requirements setting, or on a node whose deprecated field \"InstanceManagerCPURequest\" is set. \n\n" +
 			"  - After this setting is changed, the instance manager pod using this global setting will be automatically restarted without instances running on the instance manager. " +
 			"For the V1 Data Engine on nodes running Kubernetes v1.35 or later, the CPU request of a running instance manager pod is resized in place instead, without restarting the pod or interrupting its instances. " +
 			"The pod is still restarted when the change sets or removes the CPU request (changing the value from or to 0), or when the resize cannot be performed. \n\n" +
@@ -3054,6 +3084,11 @@ func validateSettingString(name SettingName, definition SettingDefinition, value
 				return errors.Wrapf(err, "the value of %v is invalid", name)
 			}
 
+		case SettingNameSystemManagedNodeComponentsResourceRequirements:
+			if _, err := UnmarshalNodeComponentResourceRequirements(strValue); err != nil {
+				return errors.Wrapf(err, "the value of %v is invalid", name)
+			}
+
 		case SettingNameStorageNetwork:
 			fallthrough
 		case SettingNameEndpointNetworkForRWXVolume:
@@ -3258,4 +3293,82 @@ func NormalizeCPUMask(value string) (string, error) {
 
 	// Try to parse as CPU list and convert to hex mask
 	return CPUListToHexMask(value)
+}
+
+// Component keys of the system-managed-node-components-resource-requirements setting.
+// The data engine of the instance manager lives in the key, because the other components
+// have no data engine and a new engine is just a new key.
+const (
+	NodeComponentInstanceManagerV1      = "instance-manager-v1"
+	NodeComponentInstanceManagerV2      = "instance-manager-v2"
+	NodeComponentShareManager           = "share-manager"
+	NodeComponentBackingImageManager    = "backing-image-manager"
+	NodeComponentBackingImageDataSource = "backing-image-data-source"
+)
+
+// NodeComponentResourceRequirements is the parsed value of the
+// system-managed-node-components-resource-requirements setting: one Kubernetes
+// ResourceRequirements per node-pinned component.
+type NodeComponentResourceRequirements map[string]*corev1.ResourceRequirements
+
+// NodeComponentKeys lists the component keys the resource requirements setting accepts.
+var NodeComponentKeys = []string{
+	NodeComponentInstanceManagerV1,
+	NodeComponentInstanceManagerV2,
+	NodeComponentShareManager,
+	NodeComponentBackingImageManager,
+	NodeComponentBackingImageDataSource,
+}
+
+// NodeComponentInstanceManagerKey returns the component key of the instance manager of a data engine.
+func NodeComponentInstanceManagerKey(dataEngine longhorn.DataEngineType) string {
+	return fmt.Sprintf("instance-manager-%s", dataEngine)
+}
+
+// UnmarshalNodeComponentResourceRequirements parses the setting value. An empty value is an
+// empty map. Unknown component keys and unknown fields are rejected, every quantity must
+// parse, and a request must not exceed the limit of the same resource.
+func UnmarshalNodeComponentResourceRequirements(value string) (NodeComponentResourceRequirements, error) {
+	result := NodeComponentResourceRequirements{}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return result, nil
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&result); err != nil {
+		return nil, errors.Wrapf(err, "failed to parse node component resource requirements %v", trimmed)
+	}
+
+	for key, requirements := range result {
+		if !slices.Contains(NodeComponentKeys, key) {
+			return nil, fmt.Errorf("unknown component %q in node component resource requirements; supported components are %v", key, strings.Join(NodeComponentKeys, ", "))
+		}
+		if err := validateResourceRequirements(requirements); err != nil {
+			return nil, errors.Wrapf(err, "invalid resource requirements of component %q", key)
+		}
+	}
+
+	return result, nil
+}
+
+func validateResourceRequirements(requirements *corev1.ResourceRequirements) error {
+	if requirements == nil {
+		return nil
+	}
+	for name, request := range requirements.Requests {
+		if request.Sign() < 0 {
+			return fmt.Errorf("request of %v must not be negative", name)
+		}
+		if limit, ok := requirements.Limits[name]; ok && request.Cmp(limit) > 0 {
+			return fmt.Errorf("request %v of %v exceeds its limit %v", request.String(), name, limit.String())
+		}
+	}
+	for name, limit := range requirements.Limits {
+		if limit.Sign() < 0 {
+			return fmt.Errorf("limit of %v must not be negative", name)
+		}
+	}
+	return nil
 }

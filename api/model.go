@@ -2480,7 +2480,7 @@ func toNodeResource(node *longhorn.Node, address string, apiContext *api.ApiCont
 		Tags:                      node.Spec.Tags,
 		Region:                    node.Status.Region,
 		Zone:                      node.Status.Zone,
-		InstanceManagerCPURequest: node.Spec.InstanceManagerCPURequest,
+		InstanceManagerCPURequest: node.Spec.InstanceManagerCPURequest, //nolint:staticcheck // the deprecated field is still honored
 		AutoEvicting:              node.Status.AutoEvicting,
 	}
 
