@@ -94,6 +94,65 @@ func TestValidateSettingNodeGroupOverrides(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestParseCustomizedDefaultSettingEntry(t *testing.T) {
+	// Plain entries, including per data engine maps, carry no overrides.
+	for _, raw := range []string{"true", "12", `{"v1":"12","v2":"12"}`, ""} {
+		value, overrides, err := parseCustomizedDefaultSettingEntry(raw)
+		require.NoError(t, err, raw)
+		assert.Nil(t, overrides, raw)
+		assert.Equal(t, raw, value, raw)
+	}
+
+	// The nested form as the Helm chart renders it.
+	value, overrides, err := parseCustomizedDefaultSettingEntry(`{"nodeGroupOverrides":{"compute":{"v2":"0x1"},"storage":"0xf"},"value":{"v2":"0x3"}}`)
+	require.NoError(t, err)
+	assert.Equal(t, `{"v2":"0x3"}`, value)
+	assert.Equal(t, map[string]string{"compute": `{"v2":"0x1"}`, "storage": "0xf"}, overrides)
+
+	// Numbers and booleans are rendered as their literals.
+	value, overrides, err = parseCustomizedDefaultSettingEntry(`{"value": 12, "nodeGroupOverrides": {"compute": 5, "storage": true}}`)
+	require.NoError(t, err)
+	assert.Equal(t, "12", value)
+	assert.Equal(t, map[string]string{"compute": "5", "storage": "true"}, overrides)
+
+	// A nested entry with an empty overrides map clears the overrides.
+	value, overrides, err = parseCustomizedDefaultSettingEntry(`{"value":"x","nodeGroupOverrides":{}}`)
+	require.NoError(t, err)
+	assert.Equal(t, "x", value)
+	assert.NotNil(t, overrides)
+	assert.Empty(t, overrides)
+
+	// Unknown keys next to the nested keys are an error.
+	_, _, err = parseCustomizedDefaultSettingEntry(`{"value":"x","other":1}`)
+	require.Error(t, err)
+}
+
+func TestGetCustomizedDefaultSettingsWithNodeGroupOverrides(t *testing.T) {
+	cm := &corev1.ConfigMap{Data: map[string]string{DefaultSettingYAMLFileName: `
+data-engine-cpu-mask: '{"nodeGroupOverrides":{"compute":{"v2":"0x1"}},"value":{"v2":"0x3"}}'
+guaranteed-instance-manager-cpu: '{"value":10,"nodeGroupOverrides":{"storage":20}}'
+data-engine-memory-size: '{"value":{"v2":4096},"nodeGroupOverrides":{"storage":{"v2":8192}}}'
+data-engine-spdk-startup-options: '{"nodeGroupOverrides":{"storage":{"iobuf_set_options":{"small_pool_count":32768}}}}'
+replica-soft-anti-affinity: "true"
+`}}
+
+	values, overrides, err := GetCustomizedDefaultSettings(cm)
+	require.NoError(t, err)
+	assert.Equal(t, `{"v2":"0x3"}`, values[string(SettingNameDataEngineCPUMask)])
+	assert.Equal(t, "10", values[string(SettingNameGuaranteedInstanceManagerCPU)])
+	assert.Equal(t, "true", values[string(SettingNameReplicaSoftAntiAffinity)])
+	assert.Equal(t, map[string]string{"compute": `{"v2":"0x1"}`}, overrides[string(SettingNameDataEngineCPUMask)])
+	assert.Equal(t, map[string]string{"storage": "20"}, overrides[string(SettingNameGuaranteedInstanceManagerCPU)])
+	// Scalar members of a per data engine map emitted as JSON numbers read as strings.
+	assert.Equal(t, `{"v2":"4096"}`, values[string(SettingNameDataEngineMemorySize)])
+	assert.Equal(t, map[string]string{"storage": `{"v2":"8192"}`}, overrides[string(SettingNameDataEngineMemorySize)])
+	// A nested entry without a value keeps its overrides for a setting whose default is empty.
+	assert.Equal(t, "", values[string(SettingNameDataEngineSPDKStartupOptions)])
+	assert.Equal(t, map[string]string{"storage": `{"iobuf_set_options":{"small_pool_count":32768}}`}, overrides[string(SettingNameDataEngineSPDKStartupOptions)])
+	_, plainHasOverrides := overrides[string(SettingNameReplicaSoftAntiAffinity)]
+	assert.False(t, plainHasOverrides)
+}
+
 func TestUnmarshalNodeComponentResourceRequirements(t *testing.T) {
 	// Empty is an empty map.
 	requirements, err := UnmarshalNodeComponentResourceRequirements("")
