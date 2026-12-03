@@ -134,14 +134,7 @@ func (s *Server) responseWithVolume(rw http.ResponseWriter, req *http.Request, i
 	return nil
 }
 
-func (s *Server) VolumeCreate(rw http.ResponseWriter, req *http.Request) error {
-	var volume Volume
-	apiContext := api.GetApiContext(req)
-
-	if err := apiContext.Read(&volume); err != nil {
-		return err
-	}
-
+func (s *Server) VolumeCreate(rw http.ResponseWriter, req *http.Request, volume *Volume) error {
 	if volume.Standby {
 		if volume.Frontend != "" {
 			return fmt.Errorf("failed to set frontend for standby volume: %v", volume.Name)
@@ -298,14 +291,7 @@ func (s *Server) VolumeDetach(rw http.ResponseWriter, req *http.Request) error {
 	return s.responseWithVolume(rw, req, "", v)
 }
 
-func (s *Server) VolumeSalvage(rw http.ResponseWriter, req *http.Request) error {
-	var input SalvageInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return errors.Wrap(err, "failed to read salvageInput")
-	}
-
+func (s *Server) VolumeSalvage(rw http.ResponseWriter, req *http.Request, input *SalvageInput) error {
 	id := mux.Vars(req)["name"]
 
 	obj, err := util.RetryOnConflictCause(func() (interface{}, error) {
@@ -630,14 +616,7 @@ func (s *Server) VolumeUpdateReplicaDiskSoftAntiAffinity(rw http.ResponseWriter,
 	return s.responseWithVolume(rw, req, "", v)
 }
 
-func (s *Server) VolumeActivate(rw http.ResponseWriter, req *http.Request) error {
-	var input ActivateInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
-
+func (s *Server) VolumeActivate(rw http.ResponseWriter, req *http.Request, input *ActivateInput) error {
 	id := mux.Vars(req)["name"]
 
 	obj, err := util.RetryOnConflictCause(func() (interface{}, error) {
@@ -654,14 +633,7 @@ func (s *Server) VolumeActivate(rw http.ResponseWriter, req *http.Request) error
 	return s.responseWithVolume(rw, req, "", v)
 }
 
-func (s *Server) VolumeExpand(rw http.ResponseWriter, req *http.Request) error {
-	var input ExpandInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
-
+func (s *Server) VolumeExpand(rw http.ResponseWriter, req *http.Request, input *ExpandInput) error {
 	size, err := util.ConvertSize(input.Size)
 	if err != nil {
 		return fmt.Errorf("failed to parse size %v", err)
@@ -749,14 +721,8 @@ func (s *Server) VolumeFilesystemTrim(rw http.ResponseWriter, req *http.Request)
 	return s.responseWithVolume(rw, req, "", v)
 }
 
-func (s *Server) PVCreate(rw http.ResponseWriter, req *http.Request) error {
-	var input PVCreateInput
+func (s *Server) PVCreate(rw http.ResponseWriter, req *http.Request, input *PVCreateInput) error {
 	id := mux.Vars(req)["name"]
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return errors.Wrap(err, "failed to read pvCreateInput")
-	}
 
 	vol, err := s.m.Get(id)
 	if err != nil {
@@ -776,14 +742,8 @@ func (s *Server) PVCreate(rw http.ResponseWriter, req *http.Request) error {
 	return s.responseWithVolume(rw, req, id, nil)
 }
 
-func (s *Server) PVCCreate(rw http.ResponseWriter, req *http.Request) error {
-	var input PVCCreateInput
+func (s *Server) PVCCreate(rw http.ResponseWriter, req *http.Request, input *PVCCreateInput) error {
 	id := mux.Vars(req)["name"]
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return errors.Wrap(err, "failed to read pvcCreateInput")
-	}
 
 	vol, err := s.m.Get(id)
 	if err != nil {
@@ -803,14 +763,7 @@ func (s *Server) PVCCreate(rw http.ResponseWriter, req *http.Request) error {
 	return s.responseWithVolume(rw, req, id, nil)
 }
 
-func (s *Server) ReplicaRemove(rw http.ResponseWriter, req *http.Request) error {
-	var input ReplicaRemoveInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return errors.Wrap(err, "failed to read replicaRemoveInput")
-	}
-
+func (s *Server) ReplicaRemove(rw http.ResponseWriter, req *http.Request, input *ReplicaRemoveInput) error {
 	id := mux.Vars(req)["name"]
 
 	if err := s.m.DeleteReplica(id, input.Name); err != nil {
@@ -986,14 +939,8 @@ func (s *Server) VolumeUpdateFreezeFilesystemForSnapshot(rw http.ResponseWriter,
 	return s.responseWithVolume(rw, req, "", v)
 }
 
-func (s *Server) VolumeUpdateBackupTargetName(rw http.ResponseWriter, req *http.Request) error {
-	var input UpdateBackupTargetInput
+func (s *Server) VolumeUpdateBackupTargetName(rw http.ResponseWriter, req *http.Request, input *UpdateBackupTargetInput) error {
 	id := mux.Vars(req)["name"]
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return errors.Wrap(err, "failed to read BackupTarget input")
-	}
 
 	obj, err := util.RetryOnConflictCause(func() (interface{}, error) {
 		return s.m.UpdateVolumeBackupTarget(id, input.BackupTargetName)

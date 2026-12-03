@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -64,6 +66,11 @@ func allowEverything(askedCheck) bool { return true }
 
 func allowNothing(askedCheck) bool { return false }
 
+// allowReading is the policy of a read-only identity.
+func allowReading(question askedCheck) bool {
+	return slices.Contains([]string{"get", "list", "watch"}, question.verb)
+}
+
 // newPolicyTestEnv builds the real router with a caller that holds the
 // permissions the policy allows.
 func newPolicyTestEnv(t *testing.T, mode AuthMode, allow func(askedCheck) bool) (*authTestEnv, *policyAuthorizer) {
@@ -75,6 +82,113 @@ func newPolicyTestEnv(t *testing.T, mode AuthMode, allow func(askedCheck) bool) 
 		return NewAuth(mode, authTestNamespace, env.authn, authz, logger)
 	})
 	return env, authz
+}
+
+// registeredRoute is a route as the router serves it, whatever the way it was
+// registered.
+type registeredRoute struct {
+	key    string
+	method string
+	path   string
+	action string
+}
+
+// request returns a request that matches the route.
+func (r registeredRoute) request(token string) *http.Request {
+	method := r.method
+	if method == "" {
+		method = "GET"
+	}
+	target := regexp.MustCompile(`\{[^}]+\}`).ReplaceAllString(r.path, "x")
+	if r.action != "" {
+		target += "?action=" + r.action
+	}
+	req := httptest.NewRequest(method, target, strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req
+}
+
+func walkRoutes(t *testing.T, router *mux.Router) []registeredRoute {
+	t.Helper()
+
+	var routes []registeredRoute
+	require.NoError(t, router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		registered := registeredRoute{key: muxRouteKey(route)}
+		if methods, err := route.GetMethods(); err == nil {
+			require.Len(t, methods, 1)
+			registered.method = methods[0]
+		}
+		path, err := route.GetPathTemplate()
+		require.NoError(t, err)
+		registered.path = path
+		if queries, _ := route.GetQueriesTemplates(); len(queries) > 0 {
+			require.Len(t, queries, 1, "route %v", registered.key)
+			action, ok := strings.CutPrefix(queries[0], "action=")
+			require.True(t, ok, "route %v", registered.key)
+			registered.action = action
+		}
+		routes = append(routes, registered)
+		return nil
+	}))
+	return routes
+}
+
+// undeclaredRoutes returns the routes of the router that neither declare
+// their permissions nor are open routes.
+func undeclaredRoutes(t *testing.T, router *mux.Router, registry *routeRegistry) []string {
+	t.Helper()
+
+	var undeclared []string
+	for _, route := range walkRoutes(t, router) {
+		if _, declared := registry.declarations[route.key]; !declared && !slices.Contains(openRoutes, route.key) {
+			undeclared = append(undeclared, route.key)
+		}
+	}
+	return undeclared
+}
+
+func TestAuthEveryRouteIsDeclaredOrOpen(t *testing.T) {
+	env := newAuthTestEnv(t, AuthModeEnforced)
+
+	t.Run("the API", func(t *testing.T) {
+		router, registry := newRouter(env.server)
+
+		assert.Empty(t, undeclaredRoutes(t, router, registry),
+			"declare the permissions of these routes where they are registered in NewRouter")
+
+		var keys []string
+		for _, route := range walkRoutes(t, router) {
+			keys = append(keys, route.key)
+		}
+		assert.Len(t, keys, 168)
+		sorted := slices.Sorted(slices.Values(keys))
+		assert.Equal(t, sorted, slices.Compact(slices.Clone(sorted)), "two routes share a key")
+
+		var unregistered []string
+		for key := range registry.declarations {
+			if !slices.Contains(keys, key) {
+				unregistered = append(unregistered, key)
+			}
+		}
+		assert.Equal(t, []string{"POST /v1/snapshotgroups?action=preview"}, unregistered,
+			"only an action that is dispatched by its handler is declared without a route of its own")
+	})
+
+	t.Run("a route registered without a declaration is reported", func(t *testing.T) {
+		router, registry := newRouter(env.server)
+		router.Methods("PUT").Path("/v1/volumes/{name}/secret").HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+		router.Methods("POST").Path("/v1/volumes/{name}").Queries("action", "undeclared").HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+		router.Path("/v1/ws/secrets").HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+
+		assert.Equal(t, []string{
+			"PUT /v1/volumes/{name}/secret",
+			"POST /v1/volumes/{name}?action=undeclared",
+			"WS /v1/ws/secrets",
+		}, undeclaredRoutes(t, router, registry))
+	})
 }
 
 func TestAuthRefusesRouteWithoutDeclaration(t *testing.T) {
@@ -208,6 +322,19 @@ func TestAuthRoutePermissions(t *testing.T) {
 			expect: []askedCheck{{verb: "list", group: lh, resource: "backups"}},
 		},
 		{
+			name:   "backup get reads backups",
+			method: "POST", path: "/v1/backupvolumes/bv-1?action=backupGet",
+			expect: []askedCheck{{verb: "get", group: lh, resource: "backups"}},
+		},
+		{
+			name:   "restoring a backup backing image creates a backing image",
+			method: "POST", path: "/v1/backupbackingimages/bbi-1?action=backupBackingImageRestore",
+			expect: []askedCheck{
+				{verb: "get", group: lh, resource: "backupbackingimages", name: "bbi-1"},
+				{verb: "create", group: lh, resource: "backingimages"},
+			},
+		},
+		{
 			name:   "downloading a support bundle deletes it",
 			method: "GET", path: "/v1/supportbundles/node-1/bundle-1/download",
 			expect: []askedCheck{
@@ -298,6 +425,77 @@ func TestAuthSnapshotGroupActionUnknownToItsHandler(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, rec.Code, "the handler answers as before")
 	})
+}
+
+// The expectations here are written down independently of the declarations:
+// a read-only caller is served every GET and stream and the actions that only
+// read, and nothing else.
+func TestAuthReadOnlyCallerReadsEverythingAndWritesNothing(t *testing.T) {
+	readOnlyActions := []string{
+		"POST /v1/volumes/{name}?action=snapshotList",
+		"POST /v1/volumes/{name}?action=snapshotGet",
+		"POST /v1/volumes/{name}?action=snapshotCRList",
+		"POST /v1/volumes/{name}?action=snapshotCRGet",
+		"POST /v1/volumes/{name}?action=recurringJobList",
+		"POST /v1/backupvolumes/{backupVolumeName}?action=backupList",
+		"POST /v1/backupvolumes/{backupVolumeName}?action=backupListByVolume",
+		"POST /v1/backupvolumes/{backupVolumeName}?action=backupGet",
+		"POST /v1/snapshotgroups?action=preview",
+	}
+	// Downloading a support bundle deletes it.
+	writingGets := []string{
+		"GET /v1/supportbundles/{name}/{bundleName}/download",
+	}
+	needNoPermission := []string{
+		"GET /v1/apiversions",
+		"GET /v1/apiversions/v1",
+		"GET /v1/schemas",
+		"GET /v1/schemas/{id}",
+	}
+
+	env, _ := newPolicyTestEnv(t, AuthModeEnforced, allowReading)
+	router, _ := newRouter(env.server)
+	routes := append(walkRoutes(t, router), registeredRoute{
+		key: "POST /v1/snapshotgroups?action=preview", method: "POST", path: "/v1/snapshotgroups", action: "preview",
+	})
+
+	status := func(policy func(askedCheck) bool) func(req *http.Request) int {
+		env, _ := newPolicyTestEnv(t, AuthModeEnforced, policy)
+		return func(req *http.Request) int {
+			rec := httptest.NewRecorder()
+			env.router.ServeHTTP(rec, req)
+			return rec.Code
+		}
+	}
+	statusWithEveryPermission, statusWithoutPermission, statusReadOnly := status(allowEverything), status(allowNothing), status(allowReading)
+
+	for _, route := range routes {
+		open := slices.Contains(openRoutes, route.key)
+		reads := (route.method == "" || route.method == "GET") && !slices.Contains(writingGets, route.key) ||
+			slices.Contains(readOnlyActions, route.key)
+
+		t.Run(route.key, func(t *testing.T) {
+			withoutToken := statusWithEveryPermission(route.request(""))
+			withoutPermission := statusWithoutPermission(route.request(tokenDedicatedAudience))
+			readOnly := statusReadOnly(route.request(tokenDedicatedAudience))
+
+			switch {
+			case open:
+				assert.Equal(t, http.StatusOK, withoutToken)
+			case slices.Contains(needNoPermission, route.key):
+				assert.Equal(t, http.StatusUnauthorized, withoutToken)
+				assert.Equal(t, http.StatusOK, withoutPermission)
+			case reads:
+				assert.Equal(t, http.StatusUnauthorized, withoutToken)
+				assert.Equal(t, http.StatusForbidden, withoutPermission)
+				assert.NotEqual(t, http.StatusForbidden, readOnly, "a read-only caller must be served")
+			default:
+				assert.Equal(t, http.StatusUnauthorized, withoutToken)
+				assert.Equal(t, http.StatusForbidden, withoutPermission)
+				assert.Equal(t, http.StatusForbidden, readOnly, "a read-only caller must not write")
+			}
+		})
+	}
 }
 
 func TestAuthErrorResponseIsAnAPIError(t *testing.T) {

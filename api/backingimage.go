@@ -44,13 +44,8 @@ func (s *Server) BackingImageGet(rw http.ResponseWriter, req *http.Request) erro
 	return nil
 }
 
-func (s *Server) BackingImageCreate(rw http.ResponseWriter, req *http.Request) error {
-	var input BackingImage
+func (s *Server) BackingImageCreate(rw http.ResponseWriter, req *http.Request, input *BackingImage) error {
 	apiContext := api.GetApiContext(req)
-
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 
 	bi, err := s.m.CreateBackingImage(input.Name, input.ExpectedChecksum, input.SourceType, input.Parameters, input.MinNumberOfCopies, input.NodeSelector, input.DiskSelector, input.Secret, input.SecretNamespace, input.DataEngine)
 	if err != nil {

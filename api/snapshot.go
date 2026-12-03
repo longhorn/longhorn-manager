@@ -98,17 +98,10 @@ func (s *Server) SnapshotGet(w http.ResponseWriter, req *http.Request) (err erro
 	return nil
 }
 
-func (s *Server) SnapshotDelete(w http.ResponseWriter, req *http.Request) (err error) {
+func (s *Server) SnapshotDelete(w http.ResponseWriter, req *http.Request, input *SnapshotInput) (err error) {
 	defer func() {
 		err = errors.Wrap(err, "failed to delete snapshot")
 	}()
-
-	var input SnapshotInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 
 	volName := mux.Vars(req)["name"]
 
@@ -263,17 +256,10 @@ func (s *Server) SnapshotCRList(w http.ResponseWriter, req *http.Request) (err e
 	return nil
 }
 
-func (s *Server) SnapshotCRGet(w http.ResponseWriter, req *http.Request) (err error) {
+func (s *Server) SnapshotCRGet(w http.ResponseWriter, req *http.Request, input *SnapshotCRInput) (err error) {
 	defer func() {
 		err = errors.Wrap(err, "failed to get snapshot CR")
 	}()
-
-	var input SnapshotCRInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 
 	snapRO, err := s.m.GetSnapshotCR(input.Name)
 	if err != nil {
@@ -284,17 +270,10 @@ func (s *Server) SnapshotCRGet(w http.ResponseWriter, req *http.Request) (err er
 	return nil
 }
 
-func (s *Server) SnapshotCRDelete(w http.ResponseWriter, req *http.Request) (err error) {
+func (s *Server) SnapshotCRDelete(w http.ResponseWriter, req *http.Request, input *SnapshotCRInput) (err error) {
 	defer func() {
 		err = errors.Wrap(err, "failed to delete snapshot CR")
 	}()
-
-	var input SnapshotCRInput
-
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 
 	volName := mux.Vars(req)["name"]
 

@@ -166,6 +166,16 @@ func (g *routeRegistrar) handleHTTP(method, path string, required checks, h http
 	}))
 }
 
+// handleInput is handle for a route whose permissions depend on its request
+// input.
+func (g *routeRegistrar) handleInput(method, path string, required checks, in inputRoute) *routeDeclaration {
+	declaration := g.registry.declare(method, path, "", required)
+	declaration.fromInput = in.declares()
+	declaration.inputRule = in.ruleDescription()
+	g.router.Methods(method).Path(path).Handler(HandleError(g.schemas, in.guard(g.auth, declaration)))
+	return declaration
+}
+
 // actionInput is action for an action whose permissions depend on its
 // request input.
 func (g *routeRegistrar) actionInput(path, action string, required checks, in inputRoute) *routeDeclaration {
