@@ -158,6 +158,15 @@ func writeManagerToken(t *testing.T, token string) string {
 	return path
 }
 
+// forwardedCredential is the credential a manager in mode forwards a request
+// of a caller who sent callerToken with.
+func forwardedCredential(mode AuthMode, callerToken string) string {
+	if mode == AuthModeDisabled {
+		return "Bearer " + callerToken
+	}
+	return "Bearer " + tokenManager
+}
+
 // In disabled mode a request is forwarded as it came. In the other modes it
 // carries the token of longhorn-manager instead: see auth_delegation_test.go.
 func TestForwardToManagerCarriesCallerToken(t *testing.T) {

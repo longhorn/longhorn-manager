@@ -71,6 +71,11 @@ const (
 
 	authCheckAuthentication = "authentication"
 	authCheckDeclaration    = "declaration"
+	// authCheckInput is the step that works out the checks which depend on
+	// the request input.
+	authCheckInput = "input"
+	// authCheckInputRule is the condition a route sets on its request input.
+	authCheckInputRule = "input rule"
 )
 
 // Auth authenticates REST API callers with their Kubernetes bearer token and
@@ -255,8 +260,20 @@ type check struct {
 
 	// clusterScoped is set for a resource that has no namespace.
 	clusterScoped bool
+	// inNamespace is set when namespace replaces the Longhorn namespace. An
+	// empty namespace then stands for every namespace.
+	inNamespace bool
+	namespace   string
 	// name is the object name of a check that an input callback returns.
 	name string
+
+	// namespaceFrom, nameFrom, and condition describe a check that is
+	// declared for an input callback: where the callback takes the namespace
+	// and the name from, and when it asks for the check at all. They are
+	// documentation and never evaluated.
+	namespaceFrom string
+	nameFrom      string
+	condition     string
 }
 
 // checks is the permission declaration of a route: the caller needs all of
@@ -307,6 +324,49 @@ func (c check) ClusterScoped() check {
 	return c
 }
 
+// InNamespace moves the check to a namespace an input callback has resolved.
+// An empty namespace asks for the permission in every namespace.
+func (c check) InNamespace(namespace string) check {
+	c.inNamespace = true
+	c.namespace = namespace
+	return c
+}
+
+// Named limits the check to the object an input callback has resolved. An
+// empty name asks for the permission on every object.
+func (c check) Named(name string) check {
+	c.name = name
+	return c
+}
+
+// NamespaceFrom documents where the input callback of the route takes the
+// namespace of the check from.
+func (c check) NamespaceFrom(source string) check {
+	c.namespaceFrom = source
+	return c
+}
+
+// NameFrom documents where the input callback of the route takes the object
+// name of the check from.
+func (c check) NameFrom(source string) check {
+	c.nameFrom = source
+	return c
+}
+
+// When documents the condition under which the input callback of the route
+// asks for the check. Without it the callback always does.
+func (c check) When(condition string) check {
+	c.condition = condition
+	return c
+}
+
+// sameKind reports whether both checks ask for the same verb on the same
+// resource, whatever the object.
+func (c check) sameKind(other check) bool {
+	return c.verb == other.verb && c.group == other.group && c.resource == other.resource &&
+		c.clusterScoped == other.clusterScoped
+}
+
 // resolvedCheck is a check with the object of the current request filled in.
 type resolvedCheck struct {
 	check
@@ -349,6 +409,8 @@ func (a *Auth) resolve(req *http.Request, c check) resolvedCheck {
 	resolved := resolvedCheck{check: c, name: c.name}
 	switch {
 	case c.clusterScoped:
+	case c.inNamespace:
+		resolved.namespace = c.namespace
 	default:
 		resolved.namespace = a.namespace
 	}
@@ -423,6 +485,70 @@ func (a *Auth) authorize(rw http.ResponseWriter, req *http.Request, declaration 
 	return a.allowed(rw, req, declaration, caller, declaration.required)
 }
 
+// authorizeInput reports whether the handler may run with the request input
+// it was given. resolve returns the checks that depend on that input; each
+// must be of a kind the route declares for its input, so that the declaration
+// stays the complete list of what the route may ask for. When it returns
+// false without an error, the response has been written.
+func (a *Auth) authorizeInput(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, resolve func() (checks, error)) (bool, error) {
+	caller, ok := a.inputCaller(req)
+	if !ok {
+		return true, nil
+	}
+	required, err := resolve()
+	if err == nil {
+		for _, c := range required {
+			if !slices.ContainsFunc(declaration.fromInput, c.sameKind) {
+				err = errors.Errorf("BUG: the route %v asks for %v, which it does not declare", declaration.key(), a.resolve(req, c))
+				break
+			}
+		}
+	}
+	if err != nil {
+		err = a.fail(authDecision{req: req, route: declaration.key(), caller: caller, check: authCheckInput}, err)
+		return err == nil, err
+	}
+	return a.allowed(rw, req, declaration, caller, required), nil
+}
+
+// inputRuleHolds reports whether the handler may run with the request input
+// it was given, as far as the condition the route sets on that input goes.
+// verify returns why the input is refused, or nothing. It runs after every
+// check has passed. When inputRuleHolds returns false without an error, the
+// response has been written.
+func (a *Auth) inputRuleHolds(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, verify func() (string, error)) (bool, error) {
+	caller, ok := a.inputCaller(req)
+	if !ok {
+		return true, nil
+	}
+
+	d := authDecision{req: req, route: declaration.key(), caller: caller, check: authCheckInputRule + ": " + declaration.inputRule}
+	refusal, err := verify()
+	switch {
+	case err != nil:
+		err = a.fail(d, err)
+		return err == nil, err
+	case refusal != "":
+		d.verdict, d.reason = authVerdictDeny, refusal
+		return !a.refuse(rw, d, http.StatusForbidden, refusal), nil
+	}
+	d.verdict = authVerdictAllow
+	a.logDecision(d)
+	return true, nil
+}
+
+// inputCaller returns the caller whose request input is to be authorized. It
+// returns false when there is nothing to authorize: in disabled mode, for a
+// delegated request, whose verdict authorize has applied, and in audit mode
+// for a request without an identity, which authorize has refused in enforced
+// mode.
+func (a *Auth) inputCaller(req *http.Request) (user.Info, bool) {
+	if a.mode == AuthModeDisabled || authRequestOf(req).delegation() != nil {
+		return nil, false
+	}
+	return UserFromContext(req.Context())
+}
+
 // allowed asks for every check and reports whether the handler may run. When
 // it returns false, the response has been written.
 func (a *Auth) allowed(rw http.ResponseWriter, req *http.Request, declaration *routeDeclaration, caller user.Info, required checks) bool {
@@ -485,6 +611,18 @@ func (a *Auth) stop(rw http.ResponseWriter, status int, message string) bool {
 	}
 	writeAuthError(rw, status, message)
 	return true
+}
+
+// fail logs a verdict that could not be reached because of err, and returns
+// err when the request stops there: only in enforced mode, where the caller
+// of the handler writes the error. In audit mode it returns nil.
+func (a *Auth) fail(d authDecision, err error) error {
+	d.verdict, d.reason = authVerdictError, err.Error()
+	a.logDecision(d)
+	if a.mode != AuthModeEnforced {
+		return nil
+	}
+	return err
 }
 
 // logDecision records the verdict: see decisionRecorder. A refusal is kept as
