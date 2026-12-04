@@ -508,30 +508,29 @@ type EcStatus struct {
 	// UNMAP counters mirror bdev_ec_get_bdevs output. Use them to watch
 	// UNMAP throughput, how often UNMAPs are retried, and how often per-disk
 	// dispatches fail.
-	//
-	//	unmaps_submitted       - UNMAP requests received by ec_submit_unmap.
-	//	unmaps_completed       - stripe-aligned UNMAPs that persisted the
-	//	                         bitmap and finished dispatching to every
-	//	                         base disk.
-	//	unmaps_deferred_busy   - UNMAPs that asked the caller to retry,
-	//	                         either because the stripe was busy or
-	//	                         because a bitmap persist was already in
-	//	                         flight.
-	//	unmaps_via_write_zeros - sub-stripe UNMAPs routed through the
-	//	                         WRITE_ZEROES path. This is alignment
-	//	                         routing, not a capability fallback - the
-	//	                         EC layer always supports UNMAP.
-	//	unmap_fanout_misses    - per-disk spdk_bdev_unmap_blocks failures.
-	//	                         One UNMAP missing on 2 of 6 disks counts
-	//	                         as 2 misses, not 1. Does not affect data
-	//	                         correctness: the bitmap already records
-	//	                         the stripe as unmapped, so reads return
-	//	                         zeros without touching base disks. A
-	//	                         non-zero count means physical space was
-	//	                         not reclaimed on those disks - look at the
-	//	                         base bdev I/O logs to find the cause.
-	//	unmapped_stripes       - count of stripes currently marked unmapped
-	//	                         in the bitmap.
+	//   unmaps_submitted       - UNMAP requests received by ec_submit_unmap.
+	//   unmaps_completed       - stripe-aligned UNMAPs that persisted the
+	//                            bitmap and finished dispatching to every
+	//                            base disk.
+	//   unmaps_deferred_busy   - UNMAPs that asked the caller to retry,
+	//                            either because the stripe was busy or
+	//                            because a bitmap persist was already in
+	//                            flight.
+	//   unmaps_via_write_zeros - sub-stripe UNMAPs routed through the
+	//                            WRITE_ZEROES path. This is alignment
+	//                            routing, not a capability fallback - the
+	//                            EC layer always supports UNMAP.
+	//   unmap_fanout_misses    - per-disk spdk_bdev_unmap_blocks failures.
+	//                            One UNMAP missing on 2 of 6 disks counts
+	//                            as 2 misses, not 1. Does not affect data
+	//                            correctness: the bitmap already records
+	//                            the stripe as unmapped, so reads return
+	//                            zeros without touching base disks. A
+	//                            non-zero count means physical space was
+	//                            not reclaimed on those disks - look at the
+	//                            base bdev I/O logs to find the cause.
+	//   unmapped_stripes       - count of stripes currently marked unmapped
+	//                            in the bitmap.
 	UnmapsSubmitted     uint64 `protobuf:"varint,7,opt,name=unmaps_submitted,json=unmapsSubmitted,proto3" json:"unmaps_submitted,omitempty"`
 	UnmapsCompleted     uint64 `protobuf:"varint,8,opt,name=unmaps_completed,json=unmapsCompleted,proto3" json:"unmaps_completed,omitempty"`
 	UnmapsDeferredBusy  uint64 `protobuf:"varint,9,opt,name=unmaps_deferred_busy,json=unmapsDeferredBusy,proto3" json:"unmaps_deferred_busy,omitempty"`
@@ -543,56 +542,52 @@ type EcStatus struct {
 	UnmapBitmapStatus *EcUnmapBitmapStatus `protobuf:"bytes,13,opt,name=unmap_bitmap_status,json=unmapBitmapStatus,proto3" json:"unmap_bitmap_status,omitempty"`
 	// Degraded-read counters. Populated when reads hit slots in FAILED or
 	// REPLACING state and parity reconstruction runs.
-	//
-	//	degraded_read_eio_dirty       - ALERT-GRADE: read returned EIO during
-	//	                                scrub because the affected stripe was
-	//	                                still WIB-dirty (parity not yet
-	//	                                rebuilt). Non-zero indicates a
-	//	                                user-visible data loss risk window -
-	//	                                wire as Kubernetes Warning + Condition
-	//	                                in longhorn-manager.
-	//	degraded_reads_reconstructed  - reads served via parity reconstruction.
+	//   degraded_read_eio_dirty       - ALERT-GRADE: read returned EIO during
+	//                                   scrub because the affected stripe was
+	//                                   still WIB-dirty (parity not yet
+	//                                   rebuilt). Non-zero indicates a
+	//                                   user-visible data loss risk window -
+	//                                   wire as Kubernetes Warning + Condition
+	//                                   in longhorn-manager.
+	//   degraded_reads_reconstructed  - reads served via parity reconstruction.
 	DegradedReadEioDirty       uint64 `protobuf:"varint,14,opt,name=degraded_read_eio_dirty,json=degradedReadEioDirty,proto3" json:"degraded_read_eio_dirty,omitempty"`
 	DegradedReadsReconstructed uint64 `protobuf:"varint,15,opt,name=degraded_reads_reconstructed,json=degradedReadsReconstructed,proto3" json:"degraded_reads_reconstructed,omitempty"`
 	// RMW (Read-Modify-Write) counters. Sub-stripe writes that read the
 	// existing stripe before writing back parity.
-	//
-	//	rmw_total             - RMW requests submitted.
-	//	rmw_deferred_scrub    - RMW deferred because the stripe is being
-	//	                        scrubbed.
-	//	rmw_deferred_dirty    - RMW deferred because the array is degraded
-	//	                        (failed_count > 0) and the region is dirty
-	//	                        while no scrub is running. A degraded RMW
-	//	                        would reconstruct from stale parity, so it
-	//	                        waits.
-	//	rmw_deferred_inflight - RMW deferred behind another in-flight RMW on
-	//	                        the same stripe.
+	//   rmw_total             - RMW requests submitted.
+	//   rmw_deferred_scrub    - RMW deferred because the stripe is being
+	//                           scrubbed.
+	//   rmw_deferred_dirty    - RMW deferred because the array is degraded
+	//                           (failed_count > 0) and the region is dirty
+	//                           while no scrub is running. A degraded RMW
+	//                           would reconstruct from stale parity, so it
+	//                           waits.
+	//   rmw_deferred_inflight - RMW deferred behind another in-flight RMW on
+	//                           the same stripe.
 	RmwTotal            uint64 `protobuf:"varint,16,opt,name=rmw_total,json=rmwTotal,proto3" json:"rmw_total,omitempty"`
 	RmwDeferredScrub    uint64 `protobuf:"varint,17,opt,name=rmw_deferred_scrub,json=rmwDeferredScrub,proto3" json:"rmw_deferred_scrub,omitempty"`
 	RmwDeferredDirty    uint64 `protobuf:"varint,18,opt,name=rmw_deferred_dirty,json=rmwDeferredDirty,proto3" json:"rmw_deferred_dirty,omitempty"`
 	RmwDeferredInflight uint64 `protobuf:"varint,19,opt,name=rmw_deferred_inflight,json=rmwDeferredInflight,proto3" json:"rmw_deferred_inflight,omitempty"`
 	// Full-stripe write counters. Writes covering an entire stripe - bypass
 	// the RMW path entirely.
-	//
-	//	full_stripe_writes          - full-stripe writes submitted.
-	//	full_stripe_writes_deferred - full-stripe writes deferred on scrub.
+	//   full_stripe_writes          - full-stripe writes submitted.
+	//   full_stripe_writes_deferred - full-stripe writes deferred on scrub.
 	FullStripeWrites         uint64 `protobuf:"varint,20,opt,name=full_stripe_writes,json=fullStripeWrites,proto3" json:"full_stripe_writes,omitempty"`
 	FullStripeWritesDeferred uint64 `protobuf:"varint,21,opt,name=full_stripe_writes_deferred,json=fullStripeWritesDeferred,proto3" json:"full_stripe_writes_deferred,omitempty"`
 	// UNMAP and write-into-unmapped counters (also from bdev_ec_get_bdevs).
-	//
-	//	unmaps_failed               - UNMAPs that failed. Not data loss: the
-	//	                              stripe stays marked unmapped, so reads
-	//	                              still return zeros. It only means physical
-	//	                              space was not reclaimed.
-	//	unmapped_reads_synthesized  - reads served as zeros because the stripe
-	//	                              was unmapped.
-	//	writes_into_unmapped        - writes into a previously unmapped stripe.
-	//	writes_into_unmapped_failed - ALERT-GRADE: a write reached disk but its
-	//	                              unmapped bit could not be cleared, so reads
-	//	                              return zeros over real data. Surface as a
-	//	                              warning. Some increments are harmless (the
-	//	                              write failed before any data landed), so
-	//	                              check the SPDK logs before alerting.
+	//   unmaps_failed               - UNMAPs that failed. Not data loss: the
+	//                                 stripe stays marked unmapped, so reads
+	//                                 still return zeros. It only means physical
+	//                                 space was not reclaimed.
+	//   unmapped_reads_synthesized  - reads served as zeros because the stripe
+	//                                 was unmapped.
+	//   writes_into_unmapped        - writes into a previously unmapped stripe.
+	//   writes_into_unmapped_failed - ALERT-GRADE: a write reached disk but its
+	//                                 unmapped bit could not be cleared, so reads
+	//                                 return zeros over real data. Surface as a
+	//                                 warning. Some increments are harmless (the
+	//                                 write failed before any data landed), so
+	//                                 check the SPDK logs before alerting.
 	UnmapsFailed             uint64 `protobuf:"varint,22,opt,name=unmaps_failed,json=unmapsFailed,proto3" json:"unmaps_failed,omitempty"`
 	UnmappedReadsSynthesized uint64 `protobuf:"varint,23,opt,name=unmapped_reads_synthesized,json=unmappedReadsSynthesized,proto3" json:"unmapped_reads_synthesized,omitempty"`
 	WritesIntoUnmapped       uint64 `protobuf:"varint,24,opt,name=writes_into_unmapped,json=writesIntoUnmapped,proto3" json:"writes_into_unmapped,omitempty"`
