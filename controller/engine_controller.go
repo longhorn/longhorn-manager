@@ -55,6 +55,8 @@ const (
 	restoreGetLockFailedPatternMsg  = "error initiating (full|incremental) backup restore: failed lock"
 	restoreAlreadyInProgressMsg     = "already in progress"
 	restoreAlreadyRestoredBackupMsg = "already restored backup"
+
+	localEngineExpansionRetryInterval = 5 * time.Second
 )
 
 var (
@@ -417,6 +419,7 @@ func (ec *EngineController) syncEngine(key string) (err error) {
 			if err := ec.syncLocalEngineEndpoint(engine); err != nil {
 				return err
 			}
+			ec.syncLocalEngineExpansion(engine)
 		} else if !ec.isMonitoring(engine) {
 			// we allow across monitoring temporarily due to migration case
 			ec.startMonitoring(engine)
@@ -574,8 +577,9 @@ func (ec *EngineController) resizeEncryptDevFor16MiBHeader(v *longhorn.Volume) e
 	return nil
 }
 
-// syncLocalEngineEndpoint copies the endpoint of a running local data engine
-// instance (the replica LV device path) from the instance manager status.
+// syncLocalEngineEndpoint publishes the endpoint of a running local data
+// engine instance (the replica LV device path) from the instance manager
+// status.
 func (ec *EngineController) syncLocalEngineEndpoint(engine *longhorn.Engine) error {
 	if engine.Status.InstanceManagerName == "" {
 		return nil
@@ -591,14 +595,47 @@ func (ec *EngineController) syncLocalEngineEndpoint(engine *longhorn.Engine) err
 	if instance.Status.Endpoint != "" && engine.Status.Endpoint != instance.Status.Endpoint {
 		engine.Status.Endpoint = instance.Status.Endpoint
 	}
+	return nil
+}
+
+// syncLocalEngineExpansion settles the local engine's size: when the spec
+// size grew, the replica LV is expanded. It never fails the sync, so the
+// endpoint and instance state this sync computed are persisted even while
+// an expansion keeps failing; the failure is recorded in LastExpansionError
+// for the user, as for the other engines, and retried from the queue.
+func (ec *EngineController) syncLocalEngineExpansion(engine *longhorn.Engine) {
 	if engine.Status.CurrentSize == engine.Spec.VolumeSize {
-		return nil
+		engine.Status.LastExpansionError = ""
+		engine.Status.LastExpansionFailedAt = ""
+		return
 	}
+	if err := ec.expandLocalEngine(engine); err != nil {
+		engine.Status.LastExpansionError = err.Error()
+		engine.Status.LastExpansionFailedAt = util.Now()
+		ec.eventRecorder.Eventf(engine, corev1.EventTypeWarning, constant.EventReasonFailedExpansion,
+			"Failed to expand the local engine to %v bytes: %v", engine.Spec.VolumeSize, err)
+		ec.enqueueEngineAfter(engine, localEngineExpansionRetryInterval)
+		return
+	}
+	engine.Status.LastExpansionError = ""
+	engine.Status.LastExpansionFailedAt = ""
+}
+
+// expandLocalEngine expands the local engine's one replica LV to the spec
+// size through the instance manager.
+func (ec *EngineController) expandLocalEngine(engine *longhorn.Engine) error {
 	if engine.Status.CurrentSize > engine.Spec.VolumeSize {
 		return fmt.Errorf("cannot shrink local engine %v from %v to %v bytes", engine.Name, engine.Status.CurrentSize, engine.Spec.VolumeSize)
 	}
 	if len(engine.Spec.ReplicaAddressMap) != 1 {
 		return fmt.Errorf("local engine %v requires exactly one replica for expansion, found %v", engine.Name, len(engine.Spec.ReplicaAddressMap))
+	}
+	if engine.Status.InstanceManagerName == "" {
+		return fmt.Errorf("local engine %v has no instance manager to expand through", engine.Name)
+	}
+	im, err := ec.ds.GetInstanceManagerRO(engine.Status.InstanceManagerName)
+	if err != nil {
+		return err
 	}
 	var replicaName string
 	for name := range engine.Spec.ReplicaAddressMap {
