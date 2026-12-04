@@ -3,8 +3,10 @@ package csi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -18,6 +20,8 @@ import (
 	"k8s.io/mount-utils"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/longhorn/longhorn-manager/types"
 
 	longhornclient "github.com/longhorn/longhorn-manager/client"
 )
@@ -335,6 +339,159 @@ func TestCheckStagedMount(t *testing.T) {
 			mountPoints, _ := mounter.List()
 			if unmounted := len(mountPoints) == 0; unmounted != tc.unmounted {
 				t.Errorf("unmounted = %v, want %v", unmounted, tc.unmounted)
+			}
+		})
+	}
+}
+
+func TestGetSharedVolumeMountOptionsList(t *testing.T) {
+	defaults := []string{"vers=4.1", "noresvport", "timeo=600", "retrans=5"}
+	withOpts := func(opts ...string) []string {
+		return append(append([]string{}, defaults...), opts...)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		custom   []string
+		nconnect int
+		want     [][]string
+	}{
+		{
+			name:     "default nconnect",
+			nconnect: 4,
+			want: [][]string{
+				withOpts("nconnect=4", "softerr"),
+				withOpts("nconnect=4", "soft"),
+				withOpts("soft"),
+			},
+		},
+		{
+			name:     "nconnect disabled",
+			nconnect: 0,
+			want: [][]string{
+				withOpts("softerr"),
+				withOpts("soft"),
+			},
+		},
+		{
+			name:     "StorageClass nfsOptions take precedence over nconnect setting",
+			custom:   []string{"vers=4.2", "hard", "nconnect=8"},
+			nconnect: 4,
+			want:     [][]string{{"vers=4.2", "hard", "nconnect=8"}},
+		},
+		{
+			name:     "StorageClass nfsOptions without nconnect are used as they are",
+			custom:   []string{"vers=4.1", "soft"},
+			nconnect: 4,
+			want:     [][]string{{"vers=4.1", "soft"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := getSharedVolumeMountOptionsList(tc.custom, tc.nconnect)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("getSharedVolumeMountOptionsList() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// optionRejectingMounter fails a mount the way the kernel does when any of
+// its options is not supported.
+type optionRejectingMounter struct {
+	*mount.FakeMounter
+	rejected []string
+	attempts [][]string
+}
+
+func (m *optionRejectingMounter) Mount(source, target, fstype string, options []string) error {
+	m.attempts = append(m.attempts, options)
+	for _, opt := range options {
+		for _, rejected := range m.rejected {
+			if strings.HasPrefix(opt, rejected) {
+				return errors.New("mount failed: exit status 32: an incorrect mount option was specified")
+			}
+		}
+	}
+	return m.FakeMounter.Mount(source, target, fstype, options)
+}
+
+func TestNodeStageSharedVolumeMountOptionFallback(t *testing.T) {
+	mountOptionsList := getSharedVolumeMountOptionsList(nil, 4)
+
+	for _, tc := range []struct {
+		name         string
+		list         [][]string
+		rejected     []string
+		wantAttempts int
+		wantErr      bool
+	}{
+		{
+			name:         "kernel supports all options",
+			list:         mountOptionsList,
+			wantAttempts: 1,
+		},
+		{
+			name:         "kernel without softerr",
+			list:         mountOptionsList,
+			rejected:     []string{"softerr"},
+			wantAttempts: 2,
+		},
+		{
+			name:         "kernel without softerr and nconnect",
+			list:         mountOptionsList,
+			rejected:     []string{"softerr", "nconnect"},
+			wantAttempts: 3,
+		},
+		{
+			name:         "custom options are not retried",
+			list:         getSharedVolumeMountOptionsList([]string{"vers=4.1", "nconnect=8"}, 4),
+			rejected:     []string{"nconnect"},
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetPath, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("failed to resolve temp dir: %v", err)
+			}
+			mounter := &optionRejectingMounter{FakeMounter: mount.NewFakeMounter(nil), rejected: tc.rejected}
+			ns := &NodeServer{log: logrus.NewEntry(logrus.New())}
+
+			err = ns.nodeStageSharedVolume("vol", "nfs://10.0.0.1/vol", targetPath, mounter, tc.list)
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("nodeStageSharedVolume() err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if len(mounter.attempts) != tc.wantAttempts {
+				t.Fatalf("mount attempts = %v, want %d", mounter.attempts, tc.wantAttempts)
+			}
+			if !reflect.DeepEqual(mounter.attempts[len(mounter.attempts)-1], tc.list[tc.wantAttempts-1]) {
+				t.Errorf("last mount options = %v, want %v", mounter.attempts[len(mounter.attempts)-1], tc.list[tc.wantAttempts-1])
+			}
+		})
+	}
+}
+
+func TestParseRWXVolumeNumberOfConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{name: "valid value", value: "8", want: 8},
+		{name: "zero leaves out nconnect", value: "0", want: 0},
+		{name: "maximum", value: "16", want: 16},
+		{name: "surrounding spaces", value: " 2 ", want: 2},
+		{name: "empty falls back to default", value: "", want: types.DefaultRWXVolumeNumberOfConnections},
+		{name: "not a number falls back to default", value: "abc", want: types.DefaultRWXVolumeNumberOfConnections},
+		{name: "negative falls back to default", value: "-1", want: types.DefaultRWXVolumeNumberOfConnections},
+		{name: "above maximum falls back to default", value: "17", want: types.DefaultRWXVolumeNumberOfConnections},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseRWXVolumeNumberOfConnections(tc.value, logrus.NewEntry(logrus.New()))
+			if got != tc.want {
+				t.Errorf("parseRWXVolumeNumberOfConnections(%q) = %v, want %v", tc.value, got, tc.want)
 			}
 		})
 	}
