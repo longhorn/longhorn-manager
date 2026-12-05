@@ -242,14 +242,17 @@ func (nc *NodeController) isResponsibleForSnapshot(obj interface{}) bool {
 	if !ok {
 		return false
 	}
+
+	log := nc.logger.WithField("snapshot", snapshot.Name)
+
 	volumeName, ok := snapshot.Labels[types.LonghornLabelVolume]
 	if !ok {
-		nc.logger.Warnf("Failed to find volume name from snapshot %v", snapshot.Name)
+		log.Warn("Failed to find volume name from snapshot")
 		return false
 	}
 	volume, err := nc.ds.GetVolumeRO(volumeName)
 	if err != nil {
-		nc.logger.WithError(err).Warnf("Failed to get volume for snapshot %v", snapshot.Name)
+		log.WithError(err).Warn("Failed to get volume for snapshot")
 		return false
 	}
 	if volume.Status.OwnerID != nc.controllerID {
@@ -275,7 +278,9 @@ func (nc *NodeController) isResponsibleForSnapshotHashing(obj interface{}) bool 
 
 	dataIntegrity, err := nc.ds.GetVolumeSnapshotDataIntegrity(volume.Name)
 	if err != nil {
-		nc.logger.WithError(err).Warnf("Failed to get snapshot data integrity setting for volume %v", volume.Name)
+		nc.logger.WithFields(logrus.Fields{
+			"volume": volume.Name,
+		}).WithError(err).Warn("Failed to get snapshot data integrity setting for volume")
 		return false
 	}
 
@@ -285,7 +290,10 @@ func (nc *NodeController) isResponsibleForSnapshotHashing(obj interface{}) bool 
 func (nc *NodeController) snapshotHashRequired(volume *longhorn.Volume) bool {
 	dataIntegrityImmediateChecking, err := nc.ds.GetSettingAsBoolByDataEngine(types.SettingNameSnapshotDataIntegrityImmediateCheckAfterSnapshotCreation, volume.Spec.DataEngine)
 	if err != nil {
-		nc.logger.WithError(err).Warnf("Failed to get %v setting for data engine %v", types.SettingNameSnapshotDataIntegrityImmediateCheckAfterSnapshotCreation, volume.Spec.DataEngine)
+		nc.logger.WithFields(logrus.Fields{
+			"dataEngine": volume.Spec.DataEngine,
+			"setting":    types.SettingNameSnapshotDataIntegrityImmediateCheckAfterSnapshotCreation,
+		}).WithError(err).Warn("Failed to get setting for data engine")
 		return false
 	}
 	if !dataIntegrityImmediateChecking {
@@ -399,7 +407,7 @@ func (nc *NodeController) syncNode(key string) (err error) {
 	node, err := nc.ds.GetNode(name)
 	if err != nil {
 		if datastore.ErrorIsNotFound(err) {
-			nc.logger.Errorf("Longhorn node %v has been deleted", key)
+			nc.logger.WithField("LonghornNode", key).Error("Longhorn node has been deleted")
 			return nil
 		}
 		return err
@@ -411,7 +419,7 @@ func (nc *NodeController) syncNode(key string) (err error) {
 		// If V2 engine is enabled, we must clean up SPDK-related drivers
 		// before deleting the node. This ensures that SPDK devices can be reused on future node joins.
 		if err := nc.cleanupDisksBeforeNodeDeletion(node); err != nil {
-			nc.logger.WithError(err).Warn("Failed to clean up disks during node deletion")
+			log.WithError(err).Warn("Failed to clean up disks during node deletion")
 		}
 
 		nc.eventRecorder.Eventf(node, corev1.EventTypeWarning, constant.EventReasonDelete, "Deleting node %v", node.Name)
@@ -426,7 +434,7 @@ func (nc *NodeController) syncNode(key string) (err error) {
 		}
 		// requeue if it's conflict
 		if apierrors.IsConflict(errors.Cause(err)) {
-			log.WithError(err).Debugf("Requeue %v due to conflict", key)
+			log.WithError(err).WithField("LonghornNode", key).Debug("Requeue node due to conflict")
 			nc.enqueueNode(node)
 			err = nil
 		}
@@ -465,7 +473,7 @@ func (nc *NodeController) syncNode(key string) (err error) {
 	// Set any RWX leases to non-delinquent if owned by not-ready node.
 	// Usefulness of delinquent state has passed.
 	if err = nc.clearDelinquentLeasesIfNodeNotReady(node); err != nil {
-		log.WithError(err).Warnf("Failed to clear delinquent leases for node %v", node.Name)
+		log.WithError(err).WithField("LonghornNode", key).Warn("Failed to clear delinquent leases for node")
 		return err
 	}
 
@@ -534,7 +542,7 @@ func (nc *NodeController) syncNode(key string) (err error) {
 		data, _ := nc.snapshotMonitor.GetCollectedData()
 		status, ok := data.(monitor.SnapshotMonitorStatus)
 		if !ok {
-			log.Errorf("Failed to assert value from snapshot monitor: %v", data)
+			log.WithField("collectedData", data).Error("Failed to assert value from snapshot monitor")
 		} else {
 			node.Status.SnapshotCheckStatus.LastPeriodicCheckedAt = status.LastSnapshotPeriodicCheckedAt
 		}
@@ -649,15 +657,17 @@ func (nc *NodeController) enqueueSnapshot(old, cur interface{}) {
 		return
 	}
 
+	log := nc.logger.WithField("snapshot", currentSnapshot.Name)
+
 	volumeName, ok := currentSnapshot.Labels[types.LonghornLabelVolume]
 	if !ok {
-		nc.logger.Warnf("Failed to get volume name from snapshot %v", currentSnapshot.Name)
+		log.WithField("snapshot", currentSnapshot.Name).Warn("Failed to get volume name from snapshot")
 		return
 	}
 
 	volume, err := nc.ds.GetVolumeRO(volumeName)
 	if err != nil {
-		nc.logger.WithError(err).Warnf("Failed to get volume %v", currentSnapshot.Name)
+		log.WithError(err).WithField("snapshot", currentSnapshot.Name).Warn("Failed to get volume for snapshot")
 		return
 	}
 
@@ -680,8 +690,11 @@ func (nc *NodeController) enqueueSnapshotHashEvent(currentSnapshot *longhorn.Sna
 			SnapshotName: currentSnapshot.Name,
 		})
 	} else {
-		nc.logger.Warnf("Dropped the snapshot change event with volume %v snapshot %v since snapshotChangeEventQueue is full",
-			volume.Name, currentSnapshot.Name)
+		nc.logger.WithFields(logrus.Fields{
+			"volume":   volume.Name,
+			"snapshot": currentSnapshot.Name,
+			"queueMax": snapshotChangeEventQueueMax,
+		}).Warn("Dropped the snapshot change event since snapshotChangeEventQueue is full")
 	}
 }
 
@@ -728,7 +741,7 @@ func (nc *NodeController) syncDiskStatus(node *longhorn.Node, collectedDataInfo 
 
 	monitorDiskHealth := true
 	if enabled, err := nc.ds.GetSettingAsBool(types.SettingNameNodeDiskHealthMonitoring); err != nil {
-		nc.logger.WithError(err).Warn("Failed to get node disk health monitoring setting, defaulting to enabled")
+		getLoggerForNode(nc.logger, node).WithError(err).Warn("Failed to get node disk health monitoring setting, defaulting to enabled")
 	} else {
 		monitorDiskHealth = enabled
 	}
@@ -776,7 +789,7 @@ func (nc *NodeController) syncEnvironmentCheckConditions(node *longhorn.Node, co
 
 	isV2DataEngine, err := nc.ds.GetSettingAsBool(types.SettingNameV2DataEngine)
 	if err != nil {
-		nc.logger.WithError(err).Debug("Failed to fetch v2-data-engine setting")
+		getLoggerForNode(nc.logger, node).WithError(err).Debug("Failed to fetch v2-data-engine setting")
 		isV2DataEngine = false
 	}
 
@@ -965,6 +978,11 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 				fmt.Sprintf("Disk %v (%v) on the node %v is not ready", diskName, disk.Path, node.Name),
 				nc.eventRecorder, node, corev1.EventTypeWarning)
 		} else {
+			diskLog := log.WithFields(logrus.Fields{
+				"disk":     diskName,
+				"diskUUID": diskStatus.DiskUUID,
+			})
+
 			// sync backing image managers
 			list, err := nc.ds.ListBackingImageManagersByDiskUUID(diskStatus.DiskUUID)
 			if err != nil {
@@ -972,11 +990,11 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 			}
 			for _, bim := range list {
 				if bim.Spec.NodeID != node.Name || bim.Spec.DiskPath != disk.Path {
-					log.Infof("Node Controller: updating Node & disk info in backing image manager %v", bim.Name)
+					diskLog.WithField("backingImageManager", bim.Name).Info("Updating node and disk info in backing image manager")
 					bim.Spec.NodeID = node.Name
 					bim.Spec.DiskPath = disk.Path
 					if _, err := nc.ds.UpdateBackingImageManager(bim); err != nil {
-						log.WithError(err).Warnf("Failed to update node & disk info for backing image manager %v when syncing disk %v(%v), will enqueue then resync node", bim.Name, diskName, diskStatus.DiskUUID)
+						diskLog.WithField("backingImageManager", bim.Name).WithError(err).Warn("Failed to update node and disk info for backing image manager when syncing disk, will enqueue then resync node")
 						nc.enqueueNode(node)
 						continue
 					}
@@ -996,7 +1014,7 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 					replica.Spec.NodeID = node.Name
 					replica.Spec.DiskPath = disk.Path
 					if _, err := nc.ds.UpdateReplica(replica); err != nil {
-						log.WithError(err).Warnf("Failed to update node & disk info for replica %v when syncing disk %v(%v), will enqueue then resync node", replica.Name, diskName, diskStatus.DiskUUID)
+						diskLog.WithField("replica", replica.Name).WithError(err).Warn("Failed to update node and disk info for replica when syncing disk, will enqueue then resync node")
 						nc.enqueueNode(node)
 						continue
 					}
@@ -1100,7 +1118,7 @@ func (nc *NodeController) getImTypeDataEngines(node *longhorn.Node) map[longhorn
 	for _, setting := range []types.SettingName{types.SettingNameV1DataEngine, types.SettingNameV2DataEngine} {
 		enabled, err := nc.ds.GetSettingAsBool(setting)
 		if err != nil {
-			log.WithError(err).Warnf("Failed to get %v setting", setting)
+			log.WithField("setting", setting).WithError(err).Warn("Failed to get setting")
 			continue
 		}
 		if !enabled {
@@ -1118,7 +1136,7 @@ func (nc *NodeController) getImTypeDataEngines(node *longhorn.Node) map[longhorn
 			if _, err := nc.ds.ValidateV2DataEngineEnabled(enabled); err == nil {
 				dataEngines[longhorn.InstanceManagerTypeAllInOne] = append(dataEngines[longhorn.InstanceManagerTypeAllInOne], longhorn.DataEngineTypeV2)
 			} else {
-				log.WithError(err).Warnf("Failed to validate %v setting", types.SettingNameV2DataEngine)
+				log.WithField("setting", types.SettingNameV2DataEngine).WithError(err).Warn("Failed to validate setting")
 			}
 		}
 	}
@@ -1135,7 +1153,7 @@ func (nc *NodeController) cleanupAllReplicaManagers(node *longhorn.Node) error {
 	}
 
 	for _, rm := range rmMap {
-		log.Infof("Cleaning up the replica manager %v since there is no available disk on this node", rm.Name)
+		log.WithField("instanceManager", rm.Name).Info("Cleaning up the replica manager since there is no available disk on this node")
 		if err := nc.ds.DeleteInstanceManager(rm.Name); err != nil {
 			return err
 		}
@@ -1262,18 +1280,23 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 					}
 				}
 
+				imLog := log.WithFields(logrus.Fields{
+					"instanceManager": im.Name,
+					"node":            node.Name,
+				})
+
 				cleanupRequired := true
 
 				if !isNodeSelectorMatching {
 					if runningOrStartingInstanceFound {
 						cleanupRequired = false
-						log.Infof("Keeping instance manager %v on selector-excluded node %v because it still has running/starting instances", im.Name, node.Name)
+						imLog.Info("Keeping instance manager on selector-excluded node because it still has running/starting instances")
 					} else if im.Status.CurrentState == longhorn.InstanceManagerStateUnknown && im.DeletionTimestamp == nil {
 						// The node is unreachable, so the real instance state is unknown. Defer cleanup until the node is observable again.
 						cleanupRequired = false
-						log.Infof("Skipping cleanup of instance manager %v on selector-excluded node %v because it is in unknown state", im.Name, node.Name)
+						imLog.Info("Skipping cleanup of instance manager on selector-excluded node because it is in unknown state")
 					} else {
-						log.Infof("Cleaning up instance manager %v because node %v does not match %v", im.Name, node.Name, types.SettingNameSystemManagedComponentsNodeSelector)
+						imLog.WithField("nodeSelectorSetting", types.SettingNameSystemManagedComponentsNodeSelector).Info("Cleaning up instance manager because node does not match setting")
 					}
 				} else if im.Name == preservedV2AIOInstanceManagerName {
 					disabled, err := nc.ds.IsV2DataEngineDisabledForNode(node.Name)
@@ -1282,7 +1305,7 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 					}
 					cleanupRequired = disabled && !runningOrStartingInstanceFound
 					if cleanupRequired {
-						log.Infof("Cleaning up instance manager %v since v2 data engine is disabled for node %v", im.Name, node.Name)
+						imLog.Info("Cleaning up instance manager since v2 data engine is disabled for node")
 					}
 				} else if (im.Spec.Image == defaultInstanceManagerImage || im.Spec.Image == nc.instanceManagerImage) && im.Spec.DataEngine == dataEngine {
 					// Keep default instance manager or instance manager matching argument image (during rolling update)
@@ -1295,7 +1318,7 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 							return errors.Wrapf(err, "failed to check if v2 data engine is disabled on node %v", node.Name)
 						}
 						if disabled && !runningOrStartingInstanceFound {
-							log.Infof("Cleaning up instance manager %v since v2 data engine is disabled for node %v", im.Name, node.Name)
+							imLog.Info("Cleaning up instance manager since v2 data engine is disabled for node")
 							cleanupRequired = true
 						}
 					}
@@ -1307,7 +1330,7 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 
 					if im.Status.CurrentState == longhorn.InstanceManagerStateUnknown && im.DeletionTimestamp == nil {
 						cleanupRequired = false
-						log.Debugf("Skipping cleaning up non-default unknown instance manager %s", im.Name)
+						imLog.Debug("Skipping cleaning up non-default unknown instance manager")
 					}
 
 					if shouldPreserveV2InstanceManagerDuringOfflineUpgrade(im, automaticUpgradeEnabled, runningOrStartingInstanceFound) {
@@ -1315,11 +1338,11 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 						// still hosts an active workload or whose state is unknown.
 						cleanupRequired = false
 						defaultInstanceManagerCreated = true
-						log.Infof("Keeping V2 instance manager %v during offline upgrade because it still has running/starting instances or its state is unknown", im.Name)
+						imLog.Info("Keeping V2 instance manager during offline upgrade because it still has running/starting instances or its state is unknown")
 					}
 				}
 				if cleanupRequired {
-					log.Infof("Cleaning up the redundant instance manager %v when there is no running/starting instance", im.Name)
+					imLog.Info("Cleaning up the redundant instance manager when there is no running/starting instance")
 					if err := nc.ds.DeleteInstanceManager(im.Name); err != nil {
 						return err
 					}
@@ -1327,14 +1350,16 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 			}
 			if !defaultInstanceManagerCreated && imType == longhorn.InstanceManagerTypeAllInOne {
 				if !isNodeSelectorMatching {
-					log.Debugf("Skipping default instance manager creation for node %v because it does not match %v", node.Name, types.SettingNameSystemManagedComponentsNodeSelector)
+					log.WithField("nodeSelectorSetting", types.SettingNameSystemManagedComponentsNodeSelector).Debug("Skipping default instance manager creation for node because it does not match setting")
 					continue
 				}
 
 				// Only create instance manager when argument image matches setting image
 				if nc.instanceManagerImage != defaultInstanceManagerImage {
-					log.Debugf("Skipping instance manager creation for node %v: argument image (%v) != setting image (%v)",
-						node.Name, nc.instanceManagerImage, defaultInstanceManagerImage)
+					log.WithFields(logrus.Fields{
+						"argumentImage": nc.instanceManagerImage,
+						"settingImage":  defaultInstanceManagerImage,
+					}).Debug("Skipping instance manager creation for node because argument image does not match setting image")
 					continue
 				}
 
@@ -1352,11 +1377,17 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 					}
 				}
 
-				log.Infof("Creating default instance manager %v, image: %v, dataEngine: %v", imName, defaultInstanceManagerImage, dataEngine)
+				log.WithFields(logrus.Fields{
+					"instanceManager": imName,
+					"image":           defaultInstanceManagerImage,
+					"dataEngine":      dataEngine,
+				}).Info("Creating default instance manager")
 				_, err = nc.createInstanceManager(node, imName, defaultInstanceManagerImage, imType, dataEngine)
 				if err != nil {
 					if apierrors.IsAlreadyExists(err) {
-						log.WithError(err).Warnf("Deleting instance manager %v because it cannot be obtained by selector labels", imName)
+						log.WithFields(logrus.Fields{
+							"instanceManager": imName,
+						}).WithError(err).Warn("Deleting instance manager because it cannot be obtained by selector labels")
 						if err := nc.ds.DeleteInstanceManager(imName); err != nil {
 							return err
 						}
@@ -1409,7 +1440,7 @@ func (nc *NodeController) cleanUpBackingImagesInDisks(node *longhorn.Node) error
 
 	settingValue, err := nc.ds.GetSettingAsInt(types.SettingNameBackingImageCleanupWaitInterval)
 	if err != nil {
-		log.WithError(err).Warnf("Failed to get %v setting, won't do cleanup for backing images", types.SettingNameBackingImageCleanupWaitInterval)
+		log.WithField("setting", types.SettingNameBackingImageCleanupWaitInterval).WithError(err).Warn("Failed to get setting, won't do cleanup for backing images")
 		return nil
 	}
 	waitInterval := time.Duration(settingValue) * time.Minute
@@ -1419,10 +1450,10 @@ func (nc *NodeController) cleanUpBackingImagesInDisks(node *longhorn.Node) error
 		return err
 	}
 	for _, bi := range backingImages {
-		log := getLoggerForBackingImage(nc.logger, bi).WithField("node", node.Name)
+		biLog := getLoggerForBackingImage(nc.logger, bi).WithField("node", node.Name)
 		bids, err := nc.ds.GetBackingImageDataSource(bi.Name)
 		if err != nil && !datastore.ErrorIsNotFound(err) {
-			log.WithError(err).Warn("Failed to get the backing image data source when cleaning up the images in disks")
+			biLog.WithError(err).Warn("Failed to get the backing image data source when cleaning up the images in disks")
 			continue
 		}
 		if bids == nil {
@@ -1432,7 +1463,7 @@ func (nc *NodeController) cleanUpBackingImagesInDisks(node *longhorn.Node) error
 		BackingImageDiskFileCleanup(node, bi, bids, waitInterval, bi.Spec.MinNumberOfCopies)
 		if !reflect.DeepEqual(existingBackingImage.Spec, bi.Spec) {
 			if _, err := nc.ds.UpdateBackingImage(bi); err != nil {
-				log.WithError(err).Warn("Failed to update backing image when cleaning up the images in disks")
+				biLog.WithError(err).Warn("Failed to update backing image when cleaning up the images in disks")
 				// Requeue the node but do not fail the whole sync function
 				nc.enqueueNode(node)
 				continue
@@ -1481,7 +1512,12 @@ func BackingImageDiskFileCleanup(node *longhorn.Node, bi *longhorn.BackingImage,
 		}
 		lastRefAt, err := util.ParseTime(lastRefAtStr)
 		if err != nil {
-			logrus.WithError(err).Warnf("Failed to parse LastRefAt timestamp %v for backing image %v", lastRefAtStr, bi.Name)
+			logrus.WithFields(logrus.Fields{
+				"node":         node.Name,
+				"backingImage": bi.Name,
+				"diskUUID":     diskUUID,
+				"lastRefAt":    lastRefAtStr,
+			}).WithError(err).Warn("Failed to parse LastRefAt timestamp for backing image")
 			continue
 		}
 		if !time.Now().After(lastRefAt.Add(waitInterval)) {
@@ -1518,12 +1554,14 @@ func BackingImageDiskFileCleanup(node *longhorn.Node, bi *longhorn.BackingImage,
 		}
 
 		logrus.WithFields(logrus.Fields{
+			"backingImage":          bi.Name,
+			"diskUUID":              diskUUID,
 			"minNumberOfCopies":     minNumberOfCopies,
 			"readyDiskFileCount":    readyDiskFileCount,
 			"handlingDiskFileCount": handlingDiskFileCount,
 			"failedDiskFileCount":   failedDiskFileCount,
 			"fileState":             fileStatus.State,
-		}).Infof("Cleaning up the unused file in disk %v for backing image %v", diskUUID, bi.Name)
+		}).Info("Cleaning up the unused file in disk for backing image")
 		delete(bi.Spec.DiskFileSpecMap, diskUUID)
 	}
 }
@@ -1613,7 +1651,7 @@ func (nc *NodeController) getNewAndMissingOrphanedReplicaDataStores(diskName, di
 	// Find out the new/missing orphaned data stores by checking with orphan CRs
 	orphanList, err := nc.ds.ListOrphansByNodeRO(nc.controllerID)
 	if err != nil {
-		nc.logger.WithError(err).Warnf("Failed to list orphans for node %v", nc.controllerID)
+		nc.logger.WithField("node", nc.controllerID).WithError(err).Warn("Failed to list orphans for node")
 		return map[string]string{}, map[string]string{}
 	}
 	orphanMap := make(map[string]*longhorn.Orphan, len(orphanList))
@@ -1658,20 +1696,23 @@ func (nc *NodeController) deleteOrphansForEngineAndReplicaInstances(node *longho
 			continue
 		}
 
+		orphanLog := nc.logger.WithField("orphan", orphan.Name)
+
 		deleteOrphan := false
 		if node.Spec.EvictionRequested {
-			nc.logger.Infof("Deleting orphan %v on evicted node %v", orphan.Name, node.Name)
+			orphanLog.WithField("node", node.Name).Info("Deleting orphan on evicted node")
 			deleteOrphan = true
 		} else {
 			instanceParameter := getOrphanedInstanceParameters(orphan)
+			imLog := orphanLog.WithField("instanceManager", instanceParameter.instanceManager)
 			if im, errGetInstanceManager := nc.ds.GetInstanceManager(instanceParameter.instanceManager); errGetInstanceManager != nil {
 				if !datastore.ErrorIsNotFound(errGetInstanceManager) {
 					return errors.Wrapf(errGetInstanceManager, "node controller failed to check instance manager for orphan %v", orphan.Name)
 				}
-				nc.logger.Infof("Deleting orphan %v for missing instance manager %v", orphan.Name, instanceParameter.instanceManager)
+				imLog.Info("Deleting orphan for missing instance manager")
 				deleteOrphan = true
 			} else if im != nil && !im.DeletionTimestamp.IsZero() {
-				nc.logger.Infof("Deleting orphan %v for deleted instance manager %v", orphan.Name, instanceParameter.instanceManager)
+				imLog.Info("Deleting orphan for deleted instance manager")
 				deleteOrphan = true
 			}
 		}
@@ -1742,7 +1783,11 @@ func (nc *NodeController) canDeleteOrphan(orphan *longhorn.Orphan, autoDeleteEna
 	// In this case, we can delete the orphan directly because the data is not reachable and no need to keep the orphan resource.
 	canDelete := autoDeleteAllowed || dataCleanableCondition.Status == longhorn.ConditionStatusFalse
 	if !canDelete {
-		nc.logger.Debugf("Orphan %v is not ready to be deleted, autoDeleteAllowed: %v, dataCleanableCondition: %v", orphan.Name, autoDeleteAllowed, dataCleanableCondition.Status)
+		nc.logger.WithFields(logrus.Fields{
+			"orphan":                 orphan.Name,
+			"autoDeleteAllowed":      autoDeleteAllowed,
+			"dataCleanableCondition": dataCleanableCondition.Status,
+		}).Debug("Orphan is not ready to be deleted")
 	}
 
 	return canDelete
@@ -1888,7 +1933,9 @@ func (nc *NodeController) alignDiskSpecAndStatus(node *longhorn.Node) {
 			}
 
 			if err := nc.deleteDisk(node.Name, diskStatus.Type, diskName, diskStatus.DiskUUID, diskStatus.DiskPath, string(diskStatus.DiskDriver)); err != nil {
-				nc.logger.WithError(err).Warnf("Failed to delete disk %v", diskName)
+				getLoggerForNode(nc.logger, node).WithFields(logrus.Fields{
+					"disk": diskName,
+				}).WithError(err).Warn("Failed to delete disk")
 			}
 			delete(node.Status.DiskStatus, diskName)
 		}
@@ -1896,7 +1943,11 @@ func (nc *NodeController) alignDiskSpecAndStatus(node *longhorn.Node) {
 }
 
 func (nc *NodeController) deleteDisk(nodeName string, diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string) error {
-	nc.logger.Infof("Deleting disk %v with diskUUID %v", diskName, diskUUID)
+	log := nc.logger.WithFields(logrus.Fields{
+		"disk":     diskName,
+		"diskUUID": diskUUID,
+	})
+	log.Info("Deleting disk")
 
 	dataEngine := util.GetDataEngineForDiskType(diskType)
 
@@ -1917,15 +1968,16 @@ func (nc *NodeController) deleteDisk(nodeName string, diskType longhorn.DiskType
 		return errors.Wrapf(err, "failed to delete disk %v", diskName)
 	}
 
-	nc.logger.Infof("Deleted disk %v with diskUUID %v", diskName, diskUUID)
+	log.Info("Deleted disk")
 	return nil
 }
 
 func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) error {
-	nc.logger.Info("Cleaning up disks before node deletion")
+	log := getLoggerForNode(nc.logger, node)
+	log.Info("Cleaning up disks before node deletion")
 
 	if _, settingExist := types.GetSettingDefinition(types.SettingNameV2DataEngine); !settingExist {
-		nc.logger.Info("Skipping disk cleanup as v2 data engine setting not exist")
+		log.Info("Skipping disk cleanup as v2 data engine setting not exist")
 		return nil
 	}
 
@@ -1935,7 +1987,7 @@ func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) er
 	}
 
 	if !v2DataEngineEnabled {
-		nc.logger.Info("Skipping disk cleanup as v2 data engine is not enabled")
+		log.Info("Skipping disk cleanup as v2 data engine is not enabled")
 		return nil
 	}
 
@@ -1946,7 +1998,8 @@ func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) er
 		if diskStatus == nil {
 			continue
 		}
-		nc.logger.Infof("Cleaning up disk %s", diskName)
+		diskLog := log.WithField("disk", diskName)
+		diskLog.Info("Cleaning up disk")
 		// Skip non-SPDK disks
 		if diskStatus.Type != longhorn.DiskTypeBlock {
 			continue
@@ -1960,7 +2013,7 @@ func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) er
 		//   diskName:        default-disk-block-1
 		//   diskStatus.Name: default-disk-block-1n1
 		if err := nc.deleteDisk(node.Name, diskStatus.Type, diskName, diskStatus.DiskUUID, diskStatus.DiskPath, string(diskStatus.DiskDriver)); err != nil {
-			nc.logger.WithError(err).Errorf("Failed to delete SPDK disk %v during node cleanup", diskStatus.DiskName)
+			diskLog.WithField("diskStatusName", diskStatus.DiskName).WithError(err).Error("Failed to delete SPDK disk during node cleanup")
 			errs.Append("errors", errors.Wrapf(err, "failed to delete SPDK disk %v during node cleanup", diskStatus.DiskName))
 			continue
 		}
@@ -1978,23 +2031,30 @@ func isReadyDiskFound(diskInfoMap map[string]*monitor.CollectedDiskInfo) bool {
 }
 
 func isDiskMatched(node *longhorn.Node, collectedDiskInfo map[string]*monitor.CollectedDiskInfo) bool {
+	log := logrus.WithField("node", node.Name)
 	if len(node.Spec.Disks) != len(collectedDiskInfo) {
-		logrus.Warnf("Number of node disks %v and collected disk info %v are not equal",
-			len(node.Spec.Disks), len(collectedDiskInfo))
+		log.WithFields(logrus.Fields{
+			"nodeDiskCount":      len(node.Spec.Disks),
+			"collectedDiskCount": len(collectedDiskInfo),
+		}).Warn("Number of node disks and collected disk info are not equal")
 		return false
 	}
 
 	for diskName, diskInfo := range collectedDiskInfo {
 		disk, ok := node.Spec.Disks[diskName]
 		if !ok {
-			logrus.Warnf("Failed to find disk %v in node %v", diskName, node.Name)
+			log.WithField("disk", diskName).Warn("Failed to find disk in node")
 			return false
 		}
 
 		nodeOrDiskEvicted := node.Spec.EvictionRequested || disk.EvictionRequested
 		if nodeOrDiskEvicted != diskInfo.NodeOrDiskEvicted ||
 			disk.Path != diskInfo.Path {
-			logrus.Warnf("Disk data %v is mismatched with collected data %v for disk %v", disk, diskInfo, diskName)
+			log.WithFields(logrus.Fields{
+				"disk":          diskName,
+				"specDisk":      disk,
+				"collectedDisk": diskInfo,
+			}).Warn("Disk data is mismatched with collected data for disk")
 			return false
 		}
 	}
@@ -2054,7 +2114,10 @@ func (nc *NodeController) syncBackingImageEvictionRequested(node *longhorn.Node)
 				diskFileSpec.EvictionRequested = requireDiskFileEviction
 				backingImagesToSync = append(backingImagesToSync, backingImageToSync{backingImage, diskUUID, requireDiskFileEviction})
 			} else if !ok {
-				log.Infof("Evicting missing disk %s from backing image %s. Will enqueue then resync the node %s", diskUUID, backingImage.Name, node.Name)
+				log.WithFields(logrus.Fields{
+					"diskUUID":     diskUUID,
+					"backingImage": backingImage.Name,
+				}).Info("Evicting missing disk from backing image, will enqueue then resync the node")
 				diskFileSpecNotSync = true
 			}
 		}
@@ -2064,7 +2127,10 @@ func (nc *NodeController) syncBackingImageEvictionRequested(node *longhorn.Node)
 	}
 
 	for _, backingImageToSync := range backingImagesToSync {
-		backingImageLog := log.WithField("backingimage", backingImageToSync.Name).WithField("disk", backingImageToSync.diskUUID)
+		backingImageLog := log.WithFields(logrus.Fields{
+			"backingImage": backingImageToSync.Name,
+			"diskUUID":     backingImageToSync.diskUUID,
+		})
 		eventReason := constant.EventReasonEvictionCanceled    // Default to "EvictionCanceled"
 		logMessage := "Cancelling backing image copy eviction" // Default message
 
@@ -2075,7 +2141,7 @@ func (nc *NodeController) syncBackingImageEvictionRequested(node *longhorn.Node)
 
 		backingImageLog.Infof("%s", logMessage)
 		if _, err := nc.ds.UpdateBackingImage(backingImageToSync.BackingImage); err != nil {
-			backingImageLog.Warnf("Failed to %s, will enqueue then resync the node", strings.ToLower(logMessage))
+			backingImageLog.WithError(err).Warnf("Failed to %s, will enqueue then resync the node", strings.ToLower(logMessage))
 			nc.enqueueNodeRateLimited(node)
 			continue
 		}
@@ -2129,19 +2195,22 @@ func (nc *NodeController) syncReplicaEvictionRequested(node *longhorn.Node, kube
 	}
 
 	for _, replicaToSync := range replicasToSync {
-		replicaLog := log.WithField("replica", replicaToSync.Name).WithField("disk", replicaToSync.Spec.DiskID)
+		replicaLog := log.WithFields(logrus.Fields{
+			"replica": replicaToSync.Name,
+			"disk":    replicaToSync.Spec.DiskID,
+		})
 		if replicaToSync.Spec.EvictionRequested {
-			replicaLog.Infof("Requesting replica eviction")
+			replicaLog.Info("Requesting replica eviction")
 			if _, err := nc.ds.UpdateReplica(replicaToSync.Replica); err != nil {
-				replicaLog.Warn("Failed to request replica eviction, will enqueue then resync node")
+				replicaLog.WithError(err).Warn("Failed to request replica eviction, will enqueue then resync node")
 				nc.enqueueNodeRateLimited(node)
 				continue
 			}
 			nc.eventRecorder.Eventf(replicaToSync.Replica, corev1.EventTypeNormal, replicaToSync.syncReason, "Requesting replica %v eviction from node %v and disk %v", replicaToSync.Name, node.Spec.Name, replicaToSync.Spec.DiskID)
 		} else {
-			replicaLog.Infof("Cancelling replica eviction")
+			replicaLog.Info("Cancelling replica eviction")
 			if _, err := nc.ds.UpdateReplica(replicaToSync.Replica); err != nil {
-				replicaLog.Warn("Failed to cancel replica eviction, will enqueue then resync node")
+				replicaLog.WithError(err).Warn("Failed to cancel replica eviction, will enqueue then resync node")
 				nc.enqueueNodeRateLimited(node)
 				continue
 			}
@@ -2405,8 +2474,12 @@ func (nc *NodeController) setReadyConditionForKubeNode(node *longhorn.Node, kube
 					time.Since(con.LastTransitionTime.Time) < ignoreKubeletNotReadyTime {
 					// When kubelet restarts, it briefly reports Ready == False. Responding too quickly can cause
 					// undesirable churn. See https://github.com/longhorn/longhorn/issues/7302 for an example.
-					nc.logger.Warnf("Ignoring %v == %v condition due to %v until %v", corev1.NodeReady, con.Status,
-						con.Reason, con.LastTransitionTime.Add(ignoreKubeletNotReadyTime))
+					getLoggerForNode(nc.logger, node).WithFields(logrus.Fields{
+						"conditionType":   corev1.NodeReady,
+						"conditionStatus": con.Status,
+						"reason":          con.Reason,
+						"ignoreUntil":     con.LastTransitionTime.Add(ignoreKubeletNotReadyTime),
+					}).Warn("Ignoring node condition due to recent transition")
 				} else {
 					nodeReady = false
 					node.Status.Conditions = types.SetConditionAndRecord(node.Status.Conditions,
@@ -2499,13 +2572,15 @@ func (nc *NodeController) clearDelinquentLeasesIfNodeNotReady(node *longhorn.Nod
 func (nc *NodeController) enqueueVolume(obj interface{}) {
 	volume, ok := obj.(*longhorn.Volume)
 	if !ok {
-		nc.logger.Warnf("Failed to convert object to Volume: %v", obj)
+		nc.logger.WithField("object", obj).Warn("Failed to convert object to Volume")
 		return
 	}
 
+	log := nc.logger.WithField("volume", volume.Name)
+
 	considerOnDemandChecksum, err := shouldConsiderOnDemandRequest(volume)
 	if err != nil {
-		nc.logger.WithError(err).Warnf("Failed to determine volume %s for on-demand snapshot checksum calculation", volume.Name)
+		log.WithError(err).Warn("Failed to determine volume for on-demand snapshot checksum calculation")
 	}
 
 	if !considerOnDemandChecksum {
@@ -2513,16 +2588,17 @@ func (nc *NodeController) enqueueVolume(obj interface{}) {
 	}
 
 	if err := nc.enqueueOnDemandSnapshotChecksumEvents(volume); err != nil {
-		nc.logger.WithError(err).Warnf("Failed to sync volume %s for on-demand checksum", volume.Name)
+		log.WithError(err).Warn("Failed to sync volume for on-demand checksum")
 	}
 }
 
 // enqueueOnDemandSnapshotChecksumEvents enqueues checksum-hash events for all
 // user-created snapshots when a new on-demand request is issued.
 func (nc *NodeController) enqueueOnDemandSnapshotChecksumEvents(v *longhorn.Volume) (err error) {
+	log := nc.logger.WithField("volume", v.Name)
 	snapshots, err := nc.ds.ListVolumeSnapshotsRO(v.Name)
 	if err != nil {
-		nc.logger.WithError(err).Warnf("Failed to list volume snapshot for volume %s", v.Name)
+		log.WithError(err).Warn("Failed to list volume snapshots for volume")
 		return
 	}
 
@@ -2541,7 +2617,10 @@ func (nc *NodeController) enqueueOnDemandSnapshotChecksumEvents(v *longhorn.Volu
 			continue
 		}
 
-		nc.logger.Debugf("Enqueued on-demand snapshot hash event for volume %v, snapshot %v", v.Name, snapshot.Name)
+		nc.logger.WithFields(logrus.Fields{
+			"volume":   v.Name,
+			"snapshot": snapshot.Name,
+		}).Debug("Enqueued on-demand snapshot hash event")
 		nc.enqueueSnapshotHashEvent(snapshot, v)
 	}
 
