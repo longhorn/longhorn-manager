@@ -821,7 +821,7 @@ func isOwnedByDeployment(pod *corev1.Pod) bool {
 }
 
 // enqueuePodChange determines if the pod requires processing based on whether the pod has a PV created by us (driver.longhorn.io)
-func (kc *KubernetesPodController) enqueuePodChange(obj interface{}) { //Edited
+func (kc *KubernetesPodController) enqueuePodChange(obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", obj, err))
