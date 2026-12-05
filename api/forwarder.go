@@ -149,6 +149,9 @@ func (f *Fwd) HandleProxyRequestByNodeID(parameters map[string]string, req *http
 		h.Del("X-Forwarded-Host")
 	}
 	req.Header = h
+	if err := prepareManagerForward(req, f.locator.GetCurrentNodeID()); err != nil {
+		return false, err
+	}
 	logrus.Infof("Forwarding request to %v", targetAddress)
 
 	return true, nil
@@ -185,6 +188,7 @@ func (f *Fwd) HandleProxyRequestForBackingImageUpload(parameters map[string]stri
 		return false, fmt.Errorf("unknown action for backing image upload related request: %v", req.URL.Query().Get("action"))
 	}
 	req.URL.Path = "/v1/file"
+	dropCallerCredential(req)
 	logrus.Infof("Forwarding backing image upload request to URL %v", req.URL.String())
 
 	return true, nil
@@ -227,6 +231,7 @@ func (f *Fwd) HandleProxyRequestForBackingImageDownload(parameters map[string]st
 		h.Del("X-Forwarded-Host")
 	}
 	req.Header = h
+	dropCallerCredential(req)
 
 	req.URL.Path = fmt.Sprintf("/v1/files/%s/download", filePath)
 	req.URL.RawPath = fmt.Sprintf("/v1/files/%s/download", url.PathEscape(filePath))

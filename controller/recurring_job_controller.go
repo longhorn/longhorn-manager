@@ -550,6 +550,8 @@ func (c *RecurringJobController) newCronJob(recurringJob *longhorn.RecurringJob)
 		},
 	}
 
+	types.AddLonghornAPITokenToPodSpec(&cronJob.Spec.JobTemplate.Spec.Template.Spec, recurringJob.Name)
+
 	if registrySecret != "" {
 		cronJob.Spec.JobTemplate.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{
 			{

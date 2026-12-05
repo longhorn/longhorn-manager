@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -31,6 +32,10 @@ type ClientOpts struct {
 	Url       string
 	AccessKey string
 	SecretKey string
+	// TokenFile is a file holding a bearer token, such as a projected
+	// ServiceAccount token. It is read again for every request, so a rotated
+	// token is picked up. It takes precedence over AccessKey and SecretKey.
+	TokenFile string
 	Timeout   time.Duration
 }
 
@@ -158,7 +163,9 @@ func setupRancherBaseClient(rancherClient *RancherBaseClientImpl, opts *ClientOp
 		return err
 	}
 
-	req.SetBasicAuth(opts.AccessKey, opts.SecretKey)
+	if err := opts.authorize(req.Header); err != nil {
+		return err
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -182,11 +189,13 @@ func setupRancherBaseClient(rancherClient *RancherBaseClientImpl, opts *ClientOp
 
 	if schemasUrls != opts.Url {
 		req, err = http.NewRequest("GET", schemasUrls, nil)
-		req.SetBasicAuth(opts.AccessKey, opts.SecretKey)
 		if err != nil {
 			return err
 		}
 
+		if err := opts.authorize(req.Header); err != nil {
+			return err
+		}
 		resp, err = client.Do(req)
 		if err != nil {
 			return err
@@ -230,8 +239,33 @@ func NewListOpts() *ListOpts {
 	}
 }
 
-func (rancherClient *RancherBaseClientImpl) setupRequest(req *http.Request) {
-	req.SetBasicAuth(rancherClient.Opts.AccessKey, rancherClient.Opts.SecretKey)
+// authorize adds the configured credential to the headers of a request: the
+// bearer token of TokenFile, or else the Basic credential of AccessKey and
+// SecretKey. Without either it adds nothing, because an empty Basic
+// credential would make the server ignore every other one.
+func (opts *ClientOpts) authorize(header http.Header) error {
+	if opts.TokenFile != "" {
+		content, err := os.ReadFile(opts.TokenFile)
+		if err != nil {
+			return errors.Wrap(err, "failed to read the API token file")
+		}
+		token := strings.TrimSpace(string(content))
+		if token == "" {
+			return errors.Newf("API token file %v is empty", opts.TokenFile)
+		}
+		header.Set("Authorization", "Bearer "+token)
+		return nil
+	}
+
+	if opts.AccessKey != "" || opts.SecretKey != "" {
+		credential := opts.AccessKey + ":" + opts.SecretKey
+		header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(credential)))
+	}
+	return nil
+}
+
+func (rancherClient *RancherBaseClientImpl) setupRequest(req *http.Request) error {
+	return rancherClient.Opts.authorize(req.Header)
 }
 
 func (rancherClient *RancherBaseClientImpl) newHttpClient() *http.Client {
@@ -248,7 +282,9 @@ func (rancherClient *RancherBaseClientImpl) doDelete(url string) error {
 		return err
 	}
 
-	rancherClient.setupRequest(req)
+	if err := rancherClient.setupRequest(req); err != nil {
+		return err
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -278,8 +314,9 @@ func (rancherClient *RancherBaseClientImpl) Websocket(url string, headers map[st
 	}
 
 	if rancherClient.Opts != nil {
-		s := rancherClient.Opts.AccessKey + ":" + rancherClient.Opts.SecretKey
-		httpHeaders.Add("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(s)))
+		if err := rancherClient.Opts.authorize(httpHeaders); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return dialer.Dial(url, http.Header(httpHeaders))
@@ -304,7 +341,9 @@ func (rancherClient *RancherBaseClientImpl) doGet(url string, opts *ListOpts, re
 		return err
 	}
 
-	rancherClient.setupRequest(req)
+	if err := rancherClient.setupRequest(req); err != nil {
+		return err
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -393,7 +432,9 @@ func (rancherClient *RancherBaseClientImpl) doModify(method string, url string, 
 		return err
 	}
 
-	rancherClient.setupRequest(req)
+	if err := rancherClient.setupRequest(req); err != nil {
+		return err
+	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
@@ -591,7 +632,9 @@ func (rancherClient *RancherBaseClientImpl) doAction(schemaType string, action s
 		return err
 	}
 
-	rancherClient.setupRequest(req)
+	if err := rancherClient.setupRequest(req); err != nil {
+		return err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Length", "0")
 

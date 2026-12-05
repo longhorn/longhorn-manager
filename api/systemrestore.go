@@ -9,14 +9,8 @@ import (
 	"github.com/rancher/go-rancher/client"
 )
 
-func (s *Server) SystemRestoreCreate(w http.ResponseWriter, req *http.Request) error {
-	var input SystemRestoreInput
-	var err error
-
+func (s *Server) SystemRestoreCreate(w http.ResponseWriter, req *http.Request, input *SystemRestoreInput) error {
 	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 
 	systemRestore, err := s.m.CreateSystemRestore(input.Name, input.SystemBackup)
 	if err != nil {

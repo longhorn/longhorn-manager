@@ -1,0 +1,148 @@
+disabled, no token:
+  status: 200
+disabled, token for another audience:
+  status: 200
+disabled, token review unavailable:
+  status: 200
+disabled, allowed:
+  status: 200
+disabled, denied:
+  status: 200
+disabled, access review unavailable:
+  status: 200
+disabled, route without declaration:
+  status: 204
+disabled, input allowed:
+  status: 204
+disabled, input without token:
+  status: 204
+disabled, input denied:
+  status: 204
+disabled, input callback error:
+  status: 204
+disabled, input check not declared:
+  status: 204
+disabled, input rule refuses:
+  status: 204
+disabled, input rule error:
+  status: 204
+audit, no token:
+  status: 200
+  log: info "API access decision" check="authentication" method="PUT" mode="audit" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="no bearer token" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="deny"
+audit, token for another audience:
+  status: 200
+  log: info "API access decision" check="authentication" method="PUT" mode="audit" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="invalid bearer token" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="deny"
+audit, token review unavailable:
+  status: 200
+  log: info "API access decision" check="authentication" method="PUT" mode="audit" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="dial tcp 10.0.0.1:443: connect: connection refused" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="error"
+audit, allowed:
+  status: 200
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="GET" mode="audit" path="/v1/nodes/node-1" peer="192.0.2.1:1234" record="first-seen" role="entry" route="GET /v1/nodes/{name}" verdict="allow"
+audit, denied:
+  status: 200
+  log: info "API access decision" caller="alice" check="update nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="PUT" mode="audit" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="no RBAC rule matched" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="deny"
+audit, access review unavailable:
+  status: 200
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="GET" mode="audit" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="dial tcp 10.0.0.1:443: connect: connection refused" record="first-seen" role="entry" route="GET /v1/nodes/{name}" verdict="error"
+audit, route without declaration:
+  status: 204
+  log: info "API access decision" caller="alice" check="declaration" groups="system:authenticated" method="DELETE" mode="audit" path="/v1/everything" peer="192.0.2.1:1234" reason="the route declares no permission" record="first-seen" role="entry" route="DELETE /v1/everything" verdict="deny"
+audit, input allowed:
+  status: 204
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: debug "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="repeat" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+audit, input without token:
+  status: 204
+  log: info "API access decision" check="authentication" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="no bearer token" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="deny"
+audit, input denied:
+  status: 204
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="update nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="no RBAC rule matched" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="deny"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+audit, input callback error:
+  status: 204
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="the callback failed" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="error"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+audit, input check not declared:
+  status: 204
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="BUG: the route POST /v1/nodes/{name}?action=decisionTest asks for delete nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\", which it does not declare" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="error"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+audit, input rule refuses:
+  status: 204
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: debug "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="repeat" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="the body asks for a refusal" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="deny"
+audit, input rule error:
+  status: 204
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: debug "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="repeat" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="audit" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="the rule failed" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="error"
+enforced, no token:
+  status: 401
+  WWW-Authenticate: Bearer
+  body: {"type":"error","status":401,"code":"Unauthorized","message":"missing bearer token"}
+  log: info "API access decision" check="authentication" method="PUT" mode="enforced" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="no bearer token" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="deny"
+enforced, token for another audience:
+  status: 401
+  WWW-Authenticate: Bearer
+  body: {"type":"error","status":401,"code":"Unauthorized","message":"invalid bearer token"}
+  log: info "API access decision" check="authentication" method="PUT" mode="enforced" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="invalid bearer token" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="deny"
+enforced, token review unavailable:
+  status: 503
+  body: {"type":"error","status":503,"code":"Service Unavailable","message":"cannot verify the bearer token: the token review by the Kubernetes API server failed"}
+  log: info "API access decision" check="authentication" method="PUT" mode="enforced" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="dial tcp 10.0.0.1:443: connect: connection refused" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="error"
+enforced, allowed:
+  status: 200
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="GET" mode="enforced" path="/v1/nodes/node-1" peer="192.0.2.1:1234" record="first-seen" role="entry" route="GET /v1/nodes/{name}" verdict="allow"
+enforced, denied:
+  status: 403
+  body: {"type":"error","status":403,"code":"Forbidden","message":"user \"alice\" is not allowed to update nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\""}
+  log: info "API access decision" caller="alice" check="update nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="PUT" mode="enforced" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="no RBAC rule matched" record="first-seen" role="entry" route="PUT /v1/nodes/{name}" verdict="deny"
+enforced, access review unavailable:
+  status: 503
+  body: {"type":"error","status":503,"code":"Service Unavailable","message":"cannot verify that user \"alice\" is allowed to get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\": the access review by the Kubernetes API server failed"}
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="GET" mode="enforced" path="/v1/nodes/node-1" peer="192.0.2.1:1234" reason="dial tcp 10.0.0.1:443: connect: connection refused" record="first-seen" role="entry" route="GET /v1/nodes/{name}" verdict="error"
+enforced, route without declaration:
+  status: 403
+  body: {"type":"error","status":403,"code":"Forbidden","message":"the route declares no permission and is not served"}
+  log: info "API access decision" caller="alice" check="declaration" groups="system:authenticated" method="DELETE" mode="enforced" path="/v1/everything" peer="192.0.2.1:1234" reason="the route declares no permission" record="first-seen" role="entry" route="DELETE /v1/everything" verdict="deny"
+enforced, input allowed:
+  status: 204
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: debug "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="repeat" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+enforced, input without token:
+  status: 401
+  WWW-Authenticate: Bearer
+  body: {"type":"error","status":401,"code":"Unauthorized","message":"missing bearer token"}
+  log: info "API access decision" check="authentication" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="no bearer token" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="deny"
+enforced, input denied:
+  status: 403
+  body: {"type":"error","status":403,"code":"Forbidden","message":"user \"alice\" is not allowed to update nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\""}
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="update nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="no RBAC rule matched" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="deny"
+enforced, input callback error:
+  status: 500
+  body: {"actions":{},"code":"Internal Server Error","detail":"","links":{"self":"http://example.com/v1/nodes/node-1"},"message":"the callback failed","status":500,"type":"error"}
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="the callback failed" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="error"
+enforced, input check not declared:
+  status: 500
+  body: {"actions":{},"code":"Internal Server Error","detail":"","links":{"self":"http://example.com/v1/nodes/node-1"},"message":"BUG: the route POST /v1/nodes/{name}?action=decisionTest asks for delete nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\", which it does not declare","status":500,"type":"error"}
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="BUG: the route POST /v1/nodes/{name}?action=decisionTest asks for delete nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\", which it does not declare" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="error"
+enforced, input rule refuses:
+  status: 403
+  body: {"type":"error","status":403,"code":"Forbidden","message":"the body asks for a refusal"}
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: debug "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="repeat" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="the body asks for a refusal" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="deny"
+enforced, input rule error:
+  status: 500
+  body: {"actions":{},"code":"Internal Server Error","detail":"","links":{"self":"http://example.com/v1/nodes/node-1"},"message":"the rule failed","status":500,"type":"error"}
+  log: info "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: debug "API access decision" caller="alice" check="get nodes.longhorn.io \"node-1\" in namespace \"longhorn-system\"" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" record="repeat" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="allow"
+  log: info "API access decision" caller="alice" check="input rule: the body asks for no refusal" groups="system:authenticated" method="POST" mode="enforced" path="/v1/nodes/node-1?action=decisionTest" peer="192.0.2.1:1234" reason="the rule failed" record="first-seen" role="entry" route="POST /v1/nodes/{name}?action=decisionTest" verdict="error"

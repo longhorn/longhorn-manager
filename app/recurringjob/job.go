@@ -31,8 +31,9 @@ import (
 // Ref: https://github.com/longhorn/longhorn/issues/13567
 func newAPIClient(managerURL string, logger *logrus.Logger) (*longhornclient.RancherClient, error) {
 	clientOpts := &longhornclient.ClientOpts{
-		Url:     managerURL,
-		Timeout: HTTPClientTimout,
+		Url:       managerURL,
+		TokenFile: types.GetLonghornAPITokenFile(),
+		Timeout:   HTTPClientTimout,
 	}
 
 	apiClient, err := longhornclient.NewRancherClient(clientOpts)

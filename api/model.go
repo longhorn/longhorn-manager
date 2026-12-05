@@ -2450,16 +2450,18 @@ func toBackingImageCollection(bis []*longhorn.BackingImage, apiContext *api.ApiC
 }
 
 type Server struct {
-	m   *manager.VolumeManager
-	wsc *controller.WebsocketController
-	fwd *Fwd
+	m    *manager.VolumeManager
+	wsc  *controller.WebsocketController
+	fwd  *Fwd
+	auth *Auth
 }
 
-func NewServer(m *manager.VolumeManager, wsc *controller.WebsocketController) *Server {
+func NewServer(m *manager.VolumeManager, wsc *controller.WebsocketController, auth *Auth) *Server {
 	s := &Server{
-		m:   m,
-		wsc: wsc,
-		fwd: NewFwd(m),
+		m:    m,
+		wsc:  wsc,
+		fwd:  NewFwd(m),
+		auth: auth,
 	}
 	return s
 }

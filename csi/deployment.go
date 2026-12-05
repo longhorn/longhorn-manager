@@ -619,6 +619,7 @@ func NewPluginDeployment(namespace, serviceAccount, nodeDriverRegistrarImage, li
 		}
 	}
 	types.AddGoCoverDirToDaemonSet(daemonSet)
+	types.AddLonghornAPITokenToPodSpec(&daemonSet.Spec.Template.Spec, types.CSIPluginName)
 
 	types.UpdateDaemonSetTemplateBasedOnCNISettings(daemonSet, endpointNetworkForRWXVolumeSetting)
 
