@@ -392,7 +392,7 @@ func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath 
 	return nil
 }
 
-func (ns *NodeServer) nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType string, mountFlags []string, mounter *mount.SafeFormatAndMount) error {
+func (ns *NodeServer) nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType, observedFormat string, mountFlags []string, mounter *mount.SafeFormatAndMount) error {
 	log := ns.log.WithFields(logrus.Fields{"function": "nodeStageMountVolume"})
 
 	isMnt, err := ensureMountPoint(stagingTargetPath, mounter)
@@ -407,8 +407,17 @@ func (ns *NodeServer) nodeStageMountVolume(volumeID, devicePath, stagingTargetPa
 		return status.Error(codes.Internal, errors.Wrapf(err, "failed to check if device %v exists", devicePath).Error())
 	}
 
-	log.Infof("Formatting device %v with fsType %v and mounting at %v with mount flags %v", devicePath, fsType, stagingTargetPath, mountFlags)
+	if observedFormat != "" {
+		mountOnly := *mounter
+		mountOnly.Exec = existingFilesystemExec{Interface: mounter.Exec, device: devicePath, format: observedFormat}
+		mounter = &mountOnly
+	}
+	log.Infof("Staging device %v with fsType %v at %v with mount flags %v", devicePath, fsType, stagingTargetPath, mountFlags)
 	if err := mounter.FormatAndMount(devicePath, stagingTargetPath, fsType, mountFlags); err != nil {
+		var mountErr mount.MountError
+		if observedFormat != "" && errors.As(err, &mountErr) && mountErr.Type == mount.FormatFailed {
+			return status.Errorf(codes.Aborted, "device %v previously contained %q but now appears unformatted; retry staging", devicePath, observedFormat)
+		}
 		return status.Error(codes.Internal, err.Error())
 	}
 	return ns.checkStagedMount(volumeID, stagingTargetPath, mountFlags, mounter, syncMountPointDirectory)
@@ -648,6 +657,8 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 
 		// update the device path to point to the new crypto device
 		devicePath = cryptoDevice
+		// The probe described the outer LUKS device, not the filesystem inside this mapping.
+		diskFormat = ""
 	}
 
 	if volumeCapability.GetBlock() != nil {
@@ -676,7 +687,7 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, status.Errorf(codes.Internal, "volume %v cannot get format mounter that support filesystem %v creation", volumeID, fsType)
 	}
 
-	if err := ns.nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType, options, formatMounter); err != nil {
+	if err := ns.nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType, diskFormat, options, formatMounter); err != nil {
 		return nil, err
 	}
 
