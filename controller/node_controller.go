@@ -1383,9 +1383,7 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 				_, err = nc.createInstanceManager(node, imName, defaultInstanceManagerImage, imType, dataEngine)
 				if err != nil {
 					if apierrors.IsAlreadyExists(err) {
-						log.WithFields(logrus.Fields{
-							"instanceManager": imName,
-						}).WithError(err).Warn("Deleting instance manager because it cannot be obtained by selector labels")
+						log.WithField("instanceManager", imName).WithError(err).Warn("Deleting instance manager because it cannot be obtained by selector labels")
 						if err := nc.ds.DeleteInstanceManager(imName); err != nil {
 							return err
 						}
