@@ -86,6 +86,8 @@ const (
 	DiskTypeFilesystem = DiskType("filesystem")
 	// DiskTypeBlock is the disk type for storing v2 replica logical volumes
 	DiskTypeBlock = DiskType("block")
+	// DiskTypeLVM is the disk type for storing local data engine logical volumes
+	DiskTypeLVM = DiskType("lvm")
 )
 
 type DiskDriver string
@@ -163,14 +165,26 @@ type HealthAttribute struct {
 }
 
 type DiskSpec struct {
-	// +kubebuilder:validation:Enum=filesystem;block
+	// +kubebuilder:validation:Enum=filesystem;block;lvm
 	// +optional
 	Type DiskType `json:"diskType"`
+	// Path is the mount point of a filesystem disk, the block device of a
+	// block disk, or, for an lvm disk, the block devices to make a volume
+	// group from (separated by ";"). The path of an lvm disk cannot change
+	// once set.
 	// +optional
 	Path string `json:"path"`
 	// +kubebuilder:validation:Enum="";auto;aio;nvme
 	// +optional
 	DiskDriver DiskDriver `json:"diskDriver"`
+	// ProvisioningMode is the immutable allocation mode of the disk's
+	// storage: thick (the default for lvm disks) or thin. A thin lvm disk's
+	// volume group carries the thin pool its replicas allocate from, and
+	// local volumes are scheduled onto disks of their own mode. For
+	// filesystem and block disks the field is informational and defaults to
+	// thin, matching how those data engines allocate.
+	// +optional
+	ProvisioningMode ProvisioningMode `json:"provisioningMode,omitempty"`
 	// +optional
 	AllowScheduling bool `json:"allowScheduling"`
 	// +optional

@@ -805,6 +805,19 @@ func (cs *ControllerServer) GetCapacity(ctx context.Context, req *csi.GetCapacit
 	if dataEngineType, ok := scParameters["dataEngine"]; ok {
 		dataEngine = longhorn.DataEngineType(dataEngineType)
 	}
+	scProvisioningMode := longhorn.ProvisioningModeThick
+	if mode, ok := scParameters["provisioningMode"]; ok && mode != "" {
+		scProvisioningMode = longhorn.ProvisioningMode(mode)
+		if scProvisioningMode != longhorn.ProvisioningModeThick && scProvisioningMode != longhorn.ProvisioningModeThin {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid provisioningMode parameter %q", mode)
+		}
+	}
+	if types.IsDataEngineLocal(dataEngine) {
+		// Thick mode does not support over-provisioning, so it is capped at 100%.
+		if scProvisioningMode == longhorn.ProvisioningModeThick && overProvisioningPercentage > 100 {
+			overProvisioningPercentage = 100
+		}
+	}
 	storageCapacityMode := types.CSIStorageCapacityTrackingModeNode
 	if storageCapacityModeRaw, ok := scParameters["storageCapacityMode"]; ok {
 		storageCapacityMode = types.CSIStorageCapacityTrackingMode(storageCapacityModeRaw)
@@ -843,8 +856,12 @@ func (cs *ControllerServer) GetCapacity(ctx context.Context, req *csi.GetCapacit
 			overProvisionLimit := ((diskStatus.StorageMaximum - diskSpec.StorageReserved) * overProvisioningPercentage) / 100
 			storageSchedulable := overProvisionLimit - diskStatus.StorageScheduled
 			storageSchedulable = max(storageSchedulable, 0)
+			// A local volume only schedules onto lvm disks of the storage
+			// class's provisioning mode, so only their capacity counts.
 			validDisk := (dataEngine == longhorn.DataEngineTypeV1 && diskStatus.Type == longhorn.DiskTypeFilesystem) ||
-				(dataEngine == longhorn.DataEngineTypeV2 && diskStatus.Type == longhorn.DiskTypeBlock)
+				(dataEngine == longhorn.DataEngineTypeV2 && diskStatus.Type == longhorn.DiskTypeBlock) ||
+				(dataEngine == longhorn.DataEngineTypeLocal && diskStatus.Type == longhorn.DiskTypeLVM &&
+					types.GetEffectiveDiskProvisioningMode(diskSpec) == scProvisioningMode)
 
 			if validDisk {
 				maximumVolumeSize = max(maximumVolumeSize, storageSchedulable)
