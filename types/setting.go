@@ -36,6 +36,8 @@ const (
 
 	DefaultMinNumberOfCopies = 3
 
+	DefaultRWXVolumeNumberOfConnections = 4
+
 	DefaultBackupstorePollInterval = 300 * time.Second
 
 	BackupBlockSizeMi      int64 = 1 * 1024 * 1024
@@ -185,6 +187,7 @@ const (
 	SettingNameDefaultMinNumberOfBackingImageCopies                     = SettingName("default-min-number-of-backing-image-copies")
 	SettingNameBackupExecutionTimeout                                   = SettingName("backup-execution-timeout")
 	SettingNameRWXVolumeFastFailover                                    = SettingName("rwx-volume-fast-failover")
+	SettingNameRWXVolumeNumberOfConnections                             = SettingName("rwx-volume-number-of-connections")
 	SettingNameOfflineReplicaRebuilding                                 = SettingName("offline-replica-rebuilding")
 	SettingNameReplicaRebuildingBandwidthLimit                          = SettingName("replica-rebuilding-bandwidth-limit")
 	SettingNameDefaultUblkQueueDepth                                    = SettingName("default-ublk-queue-depth")
@@ -323,6 +326,7 @@ var (
 		SettingNameDefaultMinNumberOfBackingImageCopies,
 		SettingNameBackupExecutionTimeout,
 		SettingNameRWXVolumeFastFailover,
+		SettingNameRWXVolumeNumberOfConnections,
 		SettingNameOfflineReplicaRebuilding,
 		SettingNameReplicaRebuildingBandwidthLimit,
 		SettingNameDefaultUblkQueueDepth,
@@ -496,6 +500,7 @@ var (
 		SettingNameDefaultMinNumberOfBackingImageCopies:                     SettingDefinitionDefaultMinNumberOfBackingImageCopies,
 		SettingNameBackupExecutionTimeout:                                   SettingDefinitionBackupExecutionTimeout,
 		SettingNameRWXVolumeFastFailover:                                    SettingDefinitionRWXVolumeFastFailover,
+		SettingNameRWXVolumeNumberOfConnections:                             SettingDefinitionRWXVolumeNumberOfConnections,
 		SettingNameOfflineReplicaRebuilding:                                 SettingDefinitionOfflineReplicaRebuilding,
 		SettingNameReplicaRebuildingBandwidthLimit:                          SettingDefinitionReplicaRebuildingBandwidthLimit,
 		SettingNameDefaultUblkQueueDepth:                                    SettingDefinitionDefaultUblkQueueDepth,
@@ -2197,6 +2202,24 @@ var (
 		ReadOnly:           false,
 		DataEngineSpecific: false,
 		Default:            "false",
+	}
+
+	SettingDefinitionRWXVolumeNumberOfConnections = SettingDefinition{
+		DisplayName: "RWX Volume Number Of Connections",
+		Description: "The number of connections a node opens to the share manager of a RWX volume when it mounts the volume. " +
+			"More connections can improve RWX volume throughput. Set to 0 to use a single connection (the system default). \n\n" +
+			"The value applies only to new mounts; a mounted RWX volume keeps its value until it is remounted. " +
+			"It does not apply to a RWX volume whose StorageClass sets the `nfsOptions` parameter: those mount options are used as they are. \n\n" +
+			"**Note:** The value is passed as the NFS mount option `nconnect`.",
+		Category:           SettingCategoryGeneral,
+		Type:               SettingTypeInt,
+		Required:           true,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		Default:            strconv.Itoa(DefaultRWXVolumeNumberOfConnections),
+		ValueIntRange: map[string]int{
+			ValueIntRangeMinimum: 0,
+		},
 	}
 
 	SettingDefinitionOfflineReplicaRebuilding = SettingDefinition{

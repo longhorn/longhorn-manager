@@ -324,7 +324,80 @@ func isWorkloadMountReady(podsStatus map[corev1.PodPhase][]string) bool {
 	return len(podsStatus[corev1.PodRunning]) == nonTerminalWorkloadCount
 }
 
-func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath string, mounter mount.Interface, customMountOptions []string) error {
+// getRWXVolumeNumberOfConnections returns the value of the
+// rwx-volume-number-of-connections setting, used as the NFS nconnect mount
+// option. 0 means the nconnect mount option is left out. A setting that
+// cannot be read or is invalid falls back to the default, so it never blocks
+// the mount.
+func (ns *NodeServer) getRWXVolumeNumberOfConnections() int {
+	settingName := types.SettingNameRWXVolumeNumberOfConnections
+	log := ns.log.WithField("setting", settingName)
+
+	setting, err := ns.apiClient.Setting.ById(string(settingName))
+	if err != nil {
+		log.WithError(err).Warnf("Failed to get setting, using the default value %v", types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+	if setting == nil {
+		log.Warnf("Setting not found, using the default value %v", types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+
+	return parseRWXVolumeNumberOfConnections(setting.Value, log)
+}
+
+func parseRWXVolumeNumberOfConnections(value string, log logrus.FieldLogger) int {
+	if err := types.ValidateSetting(string(types.SettingNameRWXVolumeNumberOfConnections), value); err != nil {
+		log.WithError(err).Warnf("Invalid setting value, using the default value %v", types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+
+	numberOfConnections, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		log.WithError(err).Warnf("Failed to parse setting value %q, using the default value %v", value, types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+	return numberOfConnections
+}
+
+// getSharedVolumeMountOptionsList returns the NFS mount options to try in order.
+// Custom mount options (from the StorageClass nfsOptions parameter) are used
+// as they are, with no fallback. Otherwise the default options are tried
+// first, then fallbacks for older kernels that reject an option with "an
+// incorrect mount option was specified": soft instead of softerr (kernel
+// < 5.6), and finally without nconnect (kernel < 5.3).
+func getSharedVolumeMountOptionsList(customMountOptions []string, nconnect int) [][]string {
+	if len(customMountOptions) != 0 {
+		return [][]string{customMountOptions}
+	}
+
+	defaultMountOptions := []string{
+		"vers=4.1",
+		"noresvport",
+		//"sync",    // sync mode is prohibitively expensive on the client, so we allow for host defaults
+		//"intr",
+		//"hard",
+		//"softerr", // for this release we use soft mode, so we can always cleanup mount points
+		"timeo=600", // This is tenths of a second, so a 60 second timeout, each retrans the timeout will be linearly increased, 60s, 120s, 240s, 480s, 600s(max)
+		"retrans=5", // We try the io operation for a total of 5 times, before failing
+	}
+
+	withNconnect := slices.Clone(defaultMountOptions)
+	if nconnect > 0 {
+		withNconnect = append(withNconnect, fmt.Sprintf("nconnect=%d", nconnect))
+	}
+
+	mountOptionsList := [][]string{
+		append(slices.Clone(withNconnect), "softerr"),
+		append(slices.Clone(withNconnect), "soft"),
+	}
+	if nconnect > 0 {
+		mountOptionsList = append(mountOptionsList, append(slices.Clone(defaultMountOptions), "soft"))
+	}
+	return mountOptionsList
+}
+
+func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath string, mounter mount.Interface, mountOptionsList [][]string) error {
 	log := ns.log.WithFields(logrus.Fields{"function": "nodeStageSharedVolume"})
 
 	isMnt, err := ensureMountPoint(targetPath, mounter)
@@ -350,32 +423,22 @@ func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath 
 	exportPath := uri.Path
 	export := fmt.Sprintf("%s:%s", server, exportPath)
 
-	defaultMountOptions := []string{
-		"vers=4.1",
-		"noresvport",
-		//"sync",    // sync mode is prohibitively expensive on the client, so we allow for host defaults
-		//"intr",
-		//"hard",
-		//"softerr", // for this release we use soft mode, so we can always cleanup mount points
-		"timeo=600", // This is tenths of a second, so a 60 second timeout, each retrans the timeout will be linearly increased, 60s, 120s, 240s, 480s, 600s(max)
-		"retrans=5", // We try the io operation for a total of 5 times, before failing
+	if len(mountOptionsList) == 0 {
+		return status.Errorf(codes.Internal, "no mount options for shared volume %v", volumeID)
 	}
 
-	mountOptions := append(defaultMountOptions, []string{"softerr"}...)
-	if len(customMountOptions) != 0 {
-		mountOptions = customMountOptions
-	}
-
-	log.Infof("Mounting shared volume %v on node %v via share endpoint %v with mount options %v", volumeID, ns.nodeID, shareEndpoint, mountOptions)
-	if err := mounter.Mount(export, targetPath, fsType, mountOptions); err != nil {
-		if len(customMountOptions) == 0 && strings.Contains(err.Error(), "an incorrect mount option was specified") {
-			log.WithError(err).Warnf("Failed to mount volume %v with default mount options, retrying with soft mount", volumeID)
-			mountOptions = append(defaultMountOptions, []string{"soft"}...)
-			err = mounter.Mount(export, targetPath, fsType, mountOptions)
-			if err == nil {
-				return nil
-			}
+	for i, mountOptions := range mountOptionsList {
+		if i == 0 {
+			log.Infof("Mounting shared volume %v on node %v via share endpoint %v with mount options %v", volumeID, ns.nodeID, shareEndpoint, mountOptions)
+		} else {
+			log.WithError(err).Warnf("Failed to mount volume %v with the previous mount options, retrying with mount options %v", volumeID, mountOptions)
 		}
+		err = mounter.Mount(export, targetPath, fsType, mountOptions)
+		if err == nil || !strings.Contains(err.Error(), "an incorrect mount option was specified") {
+			break
+		}
+	}
+	if err != nil {
 		// Log with mounting node and kernel version for possible troubleshooting.  Don't step on actual mount error.
 		kernelRelease, err1 := lhns.GetKernelRelease()
 		if err1 != nil {
@@ -572,14 +635,21 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 			return nil, status.Errorf(codes.Aborted, "volume %s share not yet available", volumeID)
 		}
 
-		// undocumented field to allow testing different nfs mount options
-		// this can be used to enable the default host (ubuntu) client async mode
-		var mountOptions []string
+		// The StorageClass nfsOptions parameter takes precedence: when set, its
+		// mount options are used as they are, and the
+		// rwx-volume-number-of-connections setting is ignored.
+		var customMountOptions []string
 		if len(req.VolumeContext["nfsOptions"]) > 0 {
-			mountOptions = strings.Split(req.VolumeContext["nfsOptions"], ",")
+			customMountOptions = strings.Split(req.VolumeContext["nfsOptions"], ",")
 		}
 
-		if err := ns.nodeStageSharedVolume(volumeID, volume.ShareEndpoint, stagingTargetPath, mounter, mountOptions); err != nil {
+		numberOfConnections := 0
+		if len(customMountOptions) == 0 {
+			numberOfConnections = ns.getRWXVolumeNumberOfConnections()
+		}
+
+		mountOptionsList := getSharedVolumeMountOptionsList(customMountOptions, numberOfConnections)
+		if err := ns.nodeStageSharedVolume(volumeID, volume.ShareEndpoint, stagingTargetPath, mounter, mountOptionsList); err != nil {
 			return nil, err
 		}
 
