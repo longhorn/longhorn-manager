@@ -278,9 +278,7 @@ func (nc *NodeController) isResponsibleForSnapshotHashing(obj interface{}) bool 
 
 	dataIntegrity, err := nc.ds.GetVolumeSnapshotDataIntegrity(volume.Name)
 	if err != nil {
-		nc.logger.WithFields(logrus.Fields{
-			"volume": volume.Name,
-		}).WithError(err).Warn("Failed to get snapshot data integrity setting for volume")
+		nc.logger.WithField("volume", volume.Name).WithError(err).Warn("Failed to get snapshot data integrity setting for volume")
 		return false
 	}
 
