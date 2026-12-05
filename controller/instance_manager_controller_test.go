@@ -989,6 +989,8 @@ func (s *TestSuite) TestIsResponsibleForSetting(c *C) {
 		types.SettingNameDataEngineCPUIsolationEnabled:  true,
 		types.SettingNameDataEngineCPUMask:              true,
 		types.SettingNameDataEngineHugepageEnabled:      true,
+		types.SettingNameGuaranteedInstanceManagerCPU:   true,
+		types.SettingNameDataEngineNumberOfCPUCores:     true,
 		types.SettingNameBackupTarget:                   false,
 	}
 
@@ -1095,18 +1097,19 @@ func (s *TestSuite) TestInterruptModeSettingRecreatesPodWithoutCPUIsolation(c *C
 		c.Assert(err, IsNil)
 
 		// The default large pool size is above SPDK's built-in default, so a pod created
-		// with the default setting carries the flag and is considered synced.
+		// with the default settings carries the rendered SPDK startup config and is considered synced.
 		podArgs := append([]string{
 			"--spdk-memory-size", "1024",
-			"--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", types.DefaultIobufLargePoolSize),
 		}, isolationArgs...)
 		pod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, im.Name, im.Namespace, im.Spec.NodeID)
 		pod.Spec.Containers = []corev1.Container{{
 			Name:    "instance-manager",
 			Command: []string{"instance-manager"},
 			Args:    podArgs,
+			Env:     []corev1.EnvVar{{Name: types.SPDKStartupConfigEnvName, Value: defaultSPDKStartupConfig(c)}},
 			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m")},
+				// A V2 instance manager pod always carries the memory request the controller fills in.
+				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
 				Limits: corev1.ResourceList{
 					corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1024Mi"),
 				},
@@ -1232,7 +1235,6 @@ func (s *TestSuite) TestDedicatedMainCoreSettingRecreatesPod(c *C) {
 		// Every other danger zone setting is at its default, which these args match.
 		podArgs := []string{
 			"--spdk-memory-size", "1024",
-			"--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", types.DefaultIobufLargePoolSize),
 			"--enable-irq-affinity", "--enable-workqueue-affinity", "--enable-rps",
 		}
 		if tc.podHasFlag {
@@ -1243,8 +1245,10 @@ func (s *TestSuite) TestDedicatedMainCoreSettingRecreatesPod(c *C) {
 			Name:    "instance-manager",
 			Command: []string{"instance-manager"},
 			Args:    podArgs,
+			Env:     []corev1.EnvVar{{Name: types.SPDKStartupConfigEnvName, Value: defaultSPDKStartupConfig(c)}},
 			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m")},
+				// A V2 instance manager pod always carries the memory request the controller fills in.
+				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
 				Limits: corev1.ResourceList{
 					corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1024Mi"),
 				},
@@ -1346,11 +1350,11 @@ func (s *TestSuite) TestHandlePodRecreatesPodWithOutdatedCPURequest(c *C) {
 			Command: []string{"instance-manager"},
 			Args: []string{
 				"--spdk-memory-size", "1024",
-				"--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", types.DefaultIobufLargePoolSize),
 				"--enable-irq-affinity", "--enable-workqueue-affinity", "--enable-rps",
 			},
+			Env: []corev1.EnvVar{{Name: types.SPDKStartupConfigEnvName, Value: defaultSPDKStartupConfig(c)}},
 			Resources: corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{"cpu": resource.MustParse("200m")},
+				Requests: corev1.ResourceList{"cpu": resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
 				Limits: corev1.ResourceList{
 					corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1024Mi"),
 				},
@@ -1430,12 +1434,26 @@ func (s *TestSuite) TestHandleErrRetriesNotServingInstanceManager(c *C) {
 	}
 }
 
+// defaultSPDKStartupConfig is the SPDK startup config rendered for the default settings: the
+// deprecated large pool size default is above SPDK's built-in default and fills iobuf_set_options.
+func defaultSPDKStartupConfig(c *C) string {
+	config, err := types.RenderSPDKStartupConfig(types.SPDKStartupOptions{
+		"iobuf_set_options": {"large_pool_count": int64(types.DefaultIobufLargePoolSize)},
+	})
+	c.Assert(err, IsNil)
+	return config
+}
+
 func newInstanceManagerPodWithCPURequest(name, nodeID, cpuRequest string, phase corev1.PodPhase, dataEngine longhorn.DataEngineType) *corev1.Pod {
 	pod := newPod(&corev1.PodStatus{Phase: phase}, name, TestNamespace, nodeID)
 	pod.Labels = types.GetInstanceManagerLabels(nodeID, TestInstanceManagerImage, longhorn.InstanceManagerTypeAllInOne, dataEngine)
 	resources := corev1.ResourceRequirements{}
 	if cpuRequest != "" {
 		resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpuRequest)}
+		if types.IsDataEngineV2(dataEngine) {
+			// A V2 instance manager pod always carries the memory request the controller fills in.
+			resources.Requests[corev1.ResourceMemory] = resource.MustParse(types.InstanceManagerV2DefaultMemoryRequest)
+		}
 	}
 	pod.Spec.Containers = []corev1.Container{{Name: "instance-manager", Resources: resources}}
 	return pod
@@ -1446,6 +1464,46 @@ func newKubernetesNodeWithKubeletVersion(name, kubeletVersion string) *corev1.No
 	node.Status.NodeInfo.KubeletVersion = kubeletVersion
 	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
 	return node
+}
+
+func (s *TestSuite) TestGetInstanceManagerResourceRequirementsDefaultsCPURequestToLimit(c *C) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	kubeNodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+
+	imc, err := newTestInstanceManagerController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+	c.Assert(err, IsNil)
+
+	// The API server defaults a missing CPU request to the CPU limit, so a block carrying only
+	// the limit must resolve to request == limit, or the running pod would never compare equal
+	// and the idle instance manager would be recreated over and over.
+	c.Assert(sIndexer.Add(newSetting(string(types.SettingNameSystemManagedNodeComponentsResourceRequirements),
+		`{"instance-manager-v1": {"limits": {"cpu": "500m"}}}`)), IsNil)
+	c.Assert(kubeNodeIndexer.Add(newKubernetesNodeWithKubeletVersion(TestNode1, "v1.35.0")), IsNil)
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1, nil, nil, nil,
+		longhorn.DataEngineTypeV1, TestInstanceManagerImage, false)
+	requirements, err := GetInstanceManagerResourceRequirements(imc.ds, im)
+	c.Assert(err, IsNil)
+	c.Assert(requirements, NotNil)
+	cpuRequest := requirements.Requests[corev1.ResourceCPU]
+	c.Assert(cpuRequest.String(), Equals, "500m")
+	c.Assert(IsSameInstanceManagerResources(requirements, &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+	}), Equals, true)
+
+	// An explicit request is kept rather than overwritten by the limit.
+	c.Assert(sIndexer.Update(newSetting(string(types.SettingNameSystemManagedNodeComponentsResourceRequirements),
+		`{"instance-manager-v1": {"requests": {"cpu": "100m"}, "limits": {"cpu": "500m"}}}`)), IsNil)
+	requirements, err = GetInstanceManagerResourceRequirements(imc.ds, im)
+	c.Assert(err, IsNil)
+	cpuRequest = requirements.Requests[corev1.ResourceCPU]
+	c.Assert(cpuRequest.String(), Equals, "100m")
 }
 
 func drainFakeRecorderEvents(recorder *record.FakeRecorder) []string {

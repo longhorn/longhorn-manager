@@ -147,9 +147,9 @@ func NewSettingController(
 	if _, err = ds.PodInformer.AddEventHandlerWithResyncPeriod(cache.FilteringResourceEventHandler{
 		FilterFunc: isInstanceManagerPod,
 		Handler: cache.ResourceEventHandlerFuncs{
-			AddFunc:    sc.enqueueGuaranteedInstanceManagerCPUForPod,
-			UpdateFunc: sc.enqueueGuaranteedInstanceManagerCPUForPodUpdate,
-			DeleteFunc: sc.enqueueGuaranteedInstanceManagerCPUForPod,
+			AddFunc:    sc.enqueueInstanceManagerResourceSettingsForPod,
+			UpdateFunc: sc.enqueueInstanceManagerResourceSettingsForPodUpdate,
+			DeleteFunc: sc.enqueueInstanceManagerResourceSettingsForPod,
 		},
 	}, 0); err != nil {
 		return nil, err
@@ -380,6 +380,7 @@ func (sc *SettingController) syncDangerZoneSettingsForManagedComponents(settingN
 		types.SettingNameV1DataEngine,
 		types.SettingNameV2DataEngine,
 		types.SettingNameGuaranteedInstanceManagerCPU,
+		types.SettingNameSystemManagedNodeComponentsResourceRequirements,
 	}
 
 	if slices.Contains(dangerSettingsRequiringSpecificDataEngineVolumesDetached, settingName) {
@@ -389,9 +390,11 @@ func (sc *SettingController) syncDangerZoneSettingsForManagedComponents(settingN
 				return errors.Wrapf(err, "failed to apply %v setting to Longhorn instance managers when there are attached volumes. "+
 					"It will be eventually applied", settingName)
 			}
-		case types.SettingNameGuaranteedInstanceManagerCPU:
-			if err := sc.checkInstanceManagerCPURequest(); err != nil {
-				return err
+		case types.SettingNameGuaranteedInstanceManagerCPU, types.SettingNameSystemManagedNodeComponentsResourceRequirements:
+			for _, dataEngine := range []longhorn.DataEngineType{longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2} {
+				if err := sc.instanceManagerResourcesApplied(settingName, dataEngine); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1412,28 +1415,30 @@ func (sc *SettingController) enqueueSettingForNode(obj interface{}) {
 	}
 
 	sc.queue.Add(sc.namespace + "/" + string(types.SettingNameGuaranteedInstanceManagerCPU))
+	sc.queue.Add(sc.namespace + "/" + string(types.SettingNameSystemManagedNodeComponentsResourceRequirements))
 }
 
-func (sc *SettingController) enqueueGuaranteedInstanceManagerCPUForPod(obj any) {
+func (sc *SettingController) enqueueInstanceManagerResourceSettingsForPod(obj any) {
 	if !isInstanceManagerPod(obj) {
 		return
 	}
 	sc.queue.Add(sc.namespace + "/" + string(types.SettingNameGuaranteedInstanceManagerCPU))
+	sc.queue.Add(sc.namespace + "/" + string(types.SettingNameSystemManagedNodeComponentsResourceRequirements))
 }
 
-func (sc *SettingController) enqueueGuaranteedInstanceManagerCPUForPodUpdate(oldObj, curObj any) {
+func (sc *SettingController) enqueueInstanceManagerResourceSettingsForPodUpdate(oldObj, curObj any) {
 	oldPod, oldOK := oldObj.(*corev1.Pod)
 	curPod, curOK := curObj.(*corev1.Pod)
 	if !curOK || !isInstanceManagerPod(curPod) {
 		return
 	}
-	if oldOK && !hasInstanceManagerCPURequestChanged(oldPod, curPod) {
+	if oldOK && !hasInstanceManagerResourcesChanged(oldPod, curPod) {
 		return
 	}
-	sc.enqueueGuaranteedInstanceManagerCPUForPod(curPod)
+	sc.enqueueInstanceManagerResourceSettingsForPod(curPod)
 }
 
-func hasInstanceManagerCPURequestChanged(oldPod, curPod *corev1.Pod) bool {
+func hasInstanceManagerResourcesChanged(oldPod, curPod *corev1.Pod) bool {
 	var oldResources, curResources *corev1.ResourceRequirements
 	if len(oldPod.Spec.Containers) > 0 {
 		oldResources = &oldPod.Spec.Containers[0].Resources
@@ -1441,55 +1446,54 @@ func hasInstanceManagerCPURequestChanged(oldPod, curPod *corev1.Pod) bool {
 	if len(curPod.Spec.Containers) > 0 {
 		curResources = &curPod.Spec.Containers[0].Resources
 	}
-	return !IsSameGuaranteedCPURequirement(oldResources, curResources)
+	return !IsSameInstanceManagerResources(oldResources, curResources) ||
+		!IsSameInstanceManagerResources(curResources, oldResources)
 }
 
-// checkInstanceManagerCPURequest returns ErrorInvalidState until the pod spec of every instance
-// manager has the configured CPU request. The instance manager controller applies the request: it
-// resizes v1 instance manager pods in place on nodes supporting in-place pod resize, and otherwise
-// recreates the pod once no instances are running on it.
-func (sc *SettingController) checkInstanceManagerCPURequest() error {
-	pendingInstanceManagers := []string{}
-	for _, dataEngine := range []longhorn.DataEngineType{longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2} {
-		imPodList, err := sc.ds.ListInstanceManagerPodsBy("", "", longhorn.InstanceManagerTypeAllInOne, dataEngine)
-		if err != nil {
-			return errors.Wrapf(err, "failed to list instance manager pods of data engine %v for CPU request check", dataEngine)
-		}
-		imMap, err := sc.ds.ListInstanceManagersBySelectorRO("", "", longhorn.InstanceManagerTypeAllInOne, dataEngine)
-		if err != nil {
-			return errors.Wrapf(err, "failed to list instance managers of data engine %v for CPU request check", dataEngine)
-		}
-
-		for _, imPod := range imPodList {
-			if _, exists := imMap[imPod.Name]; !exists {
-				continue
-			}
-			lhNode, err := sc.ds.GetNode(imPod.Spec.NodeName)
-			if err != nil {
-				return err
-			}
-			if types.GetCondition(lhNode.Status.Conditions, longhorn.NodeConditionTypeReady).Status != longhorn.ConditionStatusTrue {
-				continue
-			}
-
-			resourceReq, err := GetInstanceManagerCPURequirement(sc.ds, imPod.Name)
-			if err != nil {
-				return err
-			}
-			if len(imPod.Spec.Containers) == 0 {
-				return fmt.Errorf("instance manager pod %v has no containers", imPod.Name)
-			}
-			if !IsSameGuaranteedCPURequirement(resourceReq, &imPod.Spec.Containers[0].Resources) {
-				pendingInstanceManagers = append(pendingInstanceManagers, imPod.Name)
-			}
-		}
+// instanceManagerResourcesApplied reports whether the node-resolved pod resources derived from
+// the setting are applied to every instance manager pod of the data engine. The instance
+// manager controller applies them: it resizes the CPU request of a running v1 pod in place
+// on nodes supporting in-place pod resize, and otherwise recreates the pod once no instance
+// runs in it, so the gate is node scoped; until every pod matches, the setting stays not applied.
+func (sc *SettingController) instanceManagerResourcesApplied(settingName types.SettingName, dataEngine longhorn.DataEngineType) error {
+	imPodList, err := sc.ds.ListInstanceManagerPodsBy("", "", longhorn.InstanceManagerTypeAllInOne, dataEngine)
+	if err != nil {
+		return errors.Wrap(err, "failed to list instance manager pods for resource check")
+	}
+	imMap, err := sc.ds.ListInstanceManagersBySelectorRO("", "", longhorn.InstanceManagerTypeAllInOne, dataEngine)
+	if err != nil {
+		return err
 	}
 
-	if len(pendingInstanceManagers) > 0 {
-		return &types.ErrorInvalidState{Reason: fmt.Sprintf("waiting for the instance manager controller to update the CPU request of instance manager pods %v for %v setting. "+
-			"Pods that cannot be resized in place are recreated once no instances are running on them", strings.Join(pendingInstanceManagers, ", "), types.SettingNameGuaranteedInstanceManagerCPU)}
+	pendingNodes := []string{}
+	for _, imPod := range imPodList {
+		im, exists := imMap[imPod.Name]
+		if !exists {
+			continue
+		}
+		lhNode, err := sc.ds.GetNodeRO(imPod.Spec.NodeName)
+		if err != nil {
+			return err
+		}
+		if types.GetCondition(lhNode.Status.Conditions, longhorn.NodeConditionTypeReady).Status != longhorn.ConditionStatusTrue {
+			continue
+		}
+		resourceReq, err := GetInstanceManagerResourceRequirements(sc.ds, im)
+		if err != nil {
+			return err
+		}
+		if len(imPod.Spec.Containers) == 0 {
+			return fmt.Errorf("instance manager pod %v has no containers", imPod.Name)
+		}
+		if !IsSameInstanceManagerResources(resourceReq, &imPod.Spec.Containers[0].Resources) {
+			pendingNodes = append(pendingNodes, imPod.Spec.NodeName)
+		}
 	}
-	return nil
+	if len(pendingNodes) == 0 {
+		return nil
+	}
+	sort.Strings(pendingNodes)
+	return &types.ErrorInvalidState{Reason: fmt.Sprintf("%v setting for data engine %v is not yet applied to the instance manager pods on nodes %v; a pod is resized in place where possible and otherwise recreated once no engine instance is running on its node. It will be eventually applied", settingName, dataEngine, pendingNodes)}
 }
 
 func (sc *SettingController) cleanupFailedSupportBundles() error {

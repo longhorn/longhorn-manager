@@ -1,8 +1,10 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -14,7 +16,10 @@ import (
 	"github.com/robfig/cron"
 	"github.com/sirupsen/logrus"
 
+	jsonpatch "gopkg.in/evanphx/json-patch.v4"
+
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -108,6 +113,7 @@ const (
 	SettingNameTaintToleration                                          = SettingName("taint-toleration")
 	SettingNameSystemManagedComponentsNodeSelector                      = SettingName("system-managed-components-node-selector")
 	SettingNameSystemManagedCSIComponentsResourceLimits                 = SettingName("system-managed-csi-components-resource-limits")
+	SettingNameSystemManagedNodeComponentsResourceRequirements          = SettingName("system-managed-node-components-resource-requirements")
 	SettingNameCRDAPIVersion                                            = SettingName("crd-api-version")
 	SettingNameAutoSalvage                                              = SettingName("auto-salvage")
 	SettingNameAutoDeletePodWhenVolumeDetachedUnexpectedly              = SettingName("auto-delete-pod-when-volume-detached-unexpectedly")
@@ -173,6 +179,7 @@ const (
 	SettingNameDataEngineIobufLargePoolSize                             = SettingName("data-engine-iobuf-large-pool-size")
 	SettingNameDataEngineIobufSmallPoolSize                             = SettingName("data-engine-iobuf-small-pool-size")
 	SettingNameDataEngineCPUMask                                        = SettingName("data-engine-cpu-mask")
+	SettingNameDataEngineSPDKStartupOptions                             = SettingName("data-engine-spdk-startup-options")
 	SettingNameDataEngineNumberOfCPUCores                               = SettingName("data-engine-number-of-cpu-cores")
 	SettingNameDataEngineLogLevel                                       = SettingName("data-engine-log-level")
 	SettingNameDataEngineLogFlags                                       = SettingName("data-engine-log-flags")
@@ -246,6 +253,7 @@ var (
 		SettingNameTaintToleration,
 		SettingNameSystemManagedComponentsNodeSelector,
 		SettingNameSystemManagedCSIComponentsResourceLimits,
+		SettingNameSystemManagedNodeComponentsResourceRequirements,
 		SettingNameCRDAPIVersion,
 		SettingNameAutoSalvage,
 		SettingNameAutoDeletePodWhenVolumeDetachedUnexpectedly,
@@ -305,6 +313,7 @@ var (
 		SettingNameDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize,
 		SettingNameDataEngineIobufSmallPoolSize,
+		SettingNameDataEngineSPDKStartupOptions,
 		SettingNameDataEngineCPUMask,
 		SettingNameDataEngineNumberOfCPUCores,
 		SettingNameDataEngineLogLevel,
@@ -387,6 +396,11 @@ type SettingDefinition struct {
 	// If DataEngineSpecific is false, the setting is applicable to both V1 and V2 Data Engine, and Default is a non-JSON string.
 	// If DataEngineSpecific is true, the setting is only applicable to V1 or V2 Data Engine, and Default is a JSON string.
 	DataEngineSpecific bool `json:"dataEngineSpecific,omitempty"` // +optional
+
+	// If NodeSpecific is true, the setting accepts per-node-group overrides in Setting.NodeGroupOverrides,
+	// keyed by the group a Kubernetes Node declares with the label node.longhorn.io/setting-group.
+	// The effective value on a node is resolved by GetSettingValueForNodeGroup.
+	NodeSpecific bool `json:"nodeSpecific,omitempty"` // +optional
 }
 
 var settingDefinitionsLock sync.RWMutex
@@ -420,6 +434,7 @@ var (
 		SettingNameTaintToleration:                                          SettingDefinitionTaintToleration,
 		SettingNameSystemManagedComponentsNodeSelector:                      SettingDefinitionSystemManagedComponentsNodeSelector,
 		SettingNameSystemManagedCSIComponentsResourceLimits:                 SettingDefinitionSystemManagedCSIComponentsResourceLimits,
+		SettingNameSystemManagedNodeComponentsResourceRequirements:          SettingDefinitionSystemManagedNodeComponentsResourceRequirements,
 		SettingNameCRDAPIVersion:                                            SettingDefinitionCRDAPIVersion,
 		SettingNameAutoSalvage:                                              SettingDefinitionAutoSalvage,
 		SettingNameAutoDeletePodWhenVolumeDetachedUnexpectedly:              SettingDefinitionAutoDeletePodWhenVolumeDetachedUnexpectedly,
@@ -479,6 +494,7 @@ var (
 		SettingNameDataEngineMemorySize:                                     SettingDefinitionDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize:                             SettingDefinitionDataEngineIobufLargePoolSize,
 		SettingNameDataEngineIobufSmallPoolSize:                             SettingDefinitionDataEngineIobufSmallPoolSize,
+		SettingNameDataEngineSPDKStartupOptions:                             SettingDefinitionDataEngineSPDKStartupOptions,
 		SettingNameDataEngineCPUMask:                                        SettingDefinitionDataEngineCPUMask,
 		SettingNameDataEngineNumberOfCPUCores:                               SettingDefinitionDataEngineNumberOfCPUCores,
 		SettingNameDataEngineLogLevel:                                       SettingDefinitionDataEngineLogLevel,
@@ -929,6 +945,35 @@ var (
 		DataEngineSpecific: false,
 	}
 
+	SettingDefinitionSystemManagedNodeComponentsResourceRequirements = SettingDefinition{
+		DisplayName: "System Managed Node Components Resource Requirements",
+		Description: "Pod resource requirements (requests and limits) of the system-managed components that run on a specific node, " +
+			"as a JSON object keyed by component with Kubernetes ResourceRequirements as values. " +
+			"Supported components: instance-manager-v1, instance-manager-v2, share-manager, backing-image-manager, backing-image-data-source. " +
+			"A component missing from the object keeps Longhorn's built-in resources. \n\n" +
+			"This setting is node specific: a node group override (selected by the node label node.longhorn.io/setting-group) is applied as a JSON merge patch (a group may set one field of one component). " +
+			"For instance managers the configured block takes precedence over the Guaranteed Instance Manager CPU setting and the deprecated node field " +
+			"instanceManagerCPURequest; the V2 Data Engine hugepage limit and, with Data Engine Number of CPU Cores set, the whole-core CPU request and " +
+			"Guaranteed QoS limits are added on top and only raise or fill values. Instance manager pods are recreated once no instance runs in them; " +
+			"share manager and backing image pods pick a change up at their next creation. Share manager pods are placed by the Kubernetes scheduler, so only " +
+			"the global share-manager block applies to them. WARNING: a memory limit on an instance manager is dangerous, because an OOM kill takes down " +
+			"every volume instance on the node. \n\n" +
+			"Example:\n\n" +
+			"```json\n" +
+			"{\n" +
+			"  \"instance-manager-v2\": {\"requests\": {\"cpu\": \"2\", \"memory\": \"2Gi\"}, \"limits\": {\"cpu\": \"2\"}},\n" +
+			"  \"share-manager\": {\"requests\": {\"cpu\": \"50m\", \"memory\": \"64Mi\"}}\n" +
+			"}\n" +
+			"```",
+		Category:           SettingCategoryDangerZone,
+		Type:               SettingTypeString,
+		Required:           false,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		NodeSpecific:       true,
+		Default:            "",
+	}
+
 	SettingDefinitionSystemManagedCSIComponentsResourceLimits = SettingDefinition{
 		DisplayName: "System Managed CSI Components Resource Limits",
 		Description: "This setting allows you to configure CPU and memory requests/limits for system-managed CSI components. " +
@@ -1335,7 +1380,7 @@ var (
 			"  - Value 0 means unsetting CPU requests for instance manager pods. \n\n" +
 			"  - Considering the possible new instance manager pods in the further system upgrade, this float value ranges from 0 to 50. \n\n" +
 			"  - One more set of instance manager pods may need to be deployed when the Longhorn system is upgraded. If current available CPUs of the nodes are not enough for the new instance manager pods, you need to detach the volumes using the oldest instance manager pods so that Longhorn can clean up the old pods automatically and release the CPU resources. And the new pods with the latest instance manager image will be launched then. \n\n" +
-			"  - This global setting will be ignored for a node if the field \"InstanceManagerCPURequest\" on the node is set. \n\n" +
+			"  - This setting is ignored for an instance manager configured by the System Managed Node Components Resource Requirements setting, or on a node whose deprecated field \"InstanceManagerCPURequest\" is set. \n\n" +
 			"  - After this setting is changed, the instance manager pod using this global setting will be automatically restarted without instances running on the instance manager. " +
 			"For the V1 Data Engine on nodes running Kubernetes v1.35 or later, the CPU request of a running instance manager pod is resized in place instead, without restarting the pod or interrupting its instances. " +
 			"The pod is still restarted when the change sets or removes the CPU request (changing the value from or to 0), or when the resize cannot be performed. \n\n" +
@@ -1349,6 +1394,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"12\",%q:\"12\"}", longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2),
 		ValueFloatRange: map[string]float64{
 			ValueFloatRangeMinimum: 0,
@@ -1891,6 +1937,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"true\"}", longhorn.DataEngineTypeV2),
 	}
 
@@ -1902,6 +1949,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"2048\"}", longhorn.DataEngineTypeV2),
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: 0,
@@ -1910,7 +1958,7 @@ var (
 
 	SettingDefinitionDataEngineIobufLargePoolSize = SettingDefinition{
 		DisplayName: "Data Engine iobuf Large Pool Size",
-		Description: "Applies only to the V2 Data Engine. Sets the SPDK iobuf large buffer pool size (`large_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
+		Description: "DEPRECATED: use the Data Engine SPDK Startup Options setting (iobuf_set_options) instead; this setting still fills the parameter when that setting does not set it. Applies only to the V2 Data Engine. Sets the SPDK iobuf large buffer pool size (`large_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
 			"  - `6144` (default): allocates 792 MiB (`6144 x 132 KiB`) from the default `2048` MiB `Data Engine Memory Size` budget, relieving NVMe-oF TCP large-buffer exhaustion (`large_pool` `retry` / `NEED_BUFFER` stalls) on 1-NUMA and 2-NUMA nodes under heavy workloads (> 8 KiB I/O) and concurrent replica rebuilds. \n\n" +
 			"  - `1024` (minimum): SPDK's built-in default `large_pool_count` (132 MiB). \n\n" +
 			"  - Each large buffer consumes 132 KiB (`1024` -> 132 MiB, `4096` -> 528 MiB, `6144` -> 792 MiB, `16384` -> ~2 GiB) from `Data Engine Memory Size`. Because SPDK allocates `large_pool` as one contiguous block within a single NUMA node while Linux divides system-wide huge pages evenly across NUMA nodes, hosts with 4 or more NUMA nodes (for example, `2048` MiB split into `512` MiB per NUMA node) or a reduced `Data Engine Memory Size` must either increase `Data Engine Memory Size` and host huge pages or lower this setting toward `1024` so `spdk_tgt` can start. \n\n" +
@@ -1928,7 +1976,7 @@ var (
 
 	SettingDefinitionDataEngineIobufSmallPoolSize = SettingDefinition{
 		DisplayName: "Data Engine iobuf Small Pool Size",
-		Description: "Applies only to the V2 Data Engine. Sets the SPDK iobuf small buffer pool size (`small_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
+		Description: "DEPRECATED: use the Data Engine SPDK Startup Options setting (iobuf_set_options) instead; this setting still fills the parameter when that setting does not set it. Applies only to the V2 Data Engine. Sets the SPDK iobuf small buffer pool size (`small_pool_count`) on the Instance Manager's SPDK target. The Instance Manager passes the value to spdk_tgt at startup through a generated JSON configuration file (`--json`); the iobuf pool can only be sized at startup, not changed at runtime. \n\n" +
 			"  - `8192` (default): SPDK's built-in default `small_pool_count`; behavior is unchanged. \n\n" +
 			"  - A larger value relieves NVMe-oF TCP small-buffer exhaustion (the `small_pool` `retry` / `NEED_BUFFER` stalls) under workloads whose I/O size fits within the iobuf small buffer size (8 KiB), e.g. 4 KiB random reads at high queue depth across many volumes. Values not greater than 8192 keep the SPDK default. \n\n" +
 			"  - Larger values consume more hugepage memory: each small buffer is 8 KiB, so the small pool uses `small_pool_count x 8 KiB` (8192 -> 64 MiB, 16384 -> 128 MiB, 65536 -> 512 MiB). This comes out of the SPDK target's fixed `Data Engine Memory Size` budget, so raise that setting accordingly or fewer volumes will fit per node. \n\n" +
@@ -1942,6 +1990,29 @@ var (
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: BuiltinIobufSmallPoolSize,
 		},
+	}
+
+	SettingDefinitionDataEngineSPDKStartupOptions = SettingDefinition{
+		DisplayName: "Data Engine SPDK Startup Options",
+		Description: "Applies only to the V2 Data Engine. Options of the SPDK target daemon in each V2 Instance Manager pod that can only be set " +
+			"before spdk_tgt starts, as a JSON object keyed by SPDK RPC method with the method parameters as values, for example iobuf_set_options " +
+			"or bdev_set_options (see https://spdk.io/doc/jsonrpc.html). Longhorn renders the object into the --json startup configuration of spdk_tgt " +
+			"without checking the methods or parameters: an option SPDK rejects makes spdk_tgt exit at startup and the Instance Manager pod restart " +
+			"until the setting is fixed. \n\n" +
+			"This setting is node specific: a node group override (selected by the node label node.longhorn.io/setting-group) is applied as a JSON merge patch. " +
+			"Changing the effective options of a node recreates its V2 Instance Manager pod once no instance runs in it. " +
+			"It supersedes the deprecated Data Engine iobuf Large/Small Pool Size settings, which still fill large_pool_count and small_pool_count when not set here. \n\n" +
+			"Example:\n\n" +
+			"```json\n" +
+			"{\"iobuf_set_options\": {\"small_pool_count\": 16384, \"large_pool_count\": 2048}, \"bdev_set_options\": {\"bdev_io_pool_size\": 65536}}\n" +
+			"```",
+		Category:           SettingCategoryDangerZone,
+		Type:               SettingTypeString,
+		Required:           false,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		NodeSpecific:       true,
+		Default:            "",
 	}
 
 	SettingDefinitionDataEngineCPUMask = SettingDefinition{
@@ -1962,6 +2033,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"0x3\"}", longhorn.DataEngineTypeV2),
 	}
 
@@ -1974,6 +2046,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
+		NodeSpecific:       true,
 		Default:            fmt.Sprintf("{%q:\"0\"}", longhorn.DataEngineTypeV2),
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: 0,
@@ -2389,30 +2462,45 @@ func isValidChoice(choices []any, value any) bool {
 	return len(choices) == 0
 }
 
-// GetCustomizedDefaultSettings retrieves the customized default settings from the provided ConfigMap.
-func GetCustomizedDefaultSettings(defaultSettingCM *corev1.ConfigMap) (defaultSettings map[string]string, err error) {
+// GetCustomizedDefaultSettings retrieves the customized default settings from the provided
+// ConfigMap: the value of every valid entry, and the node group overrides of the entries written
+// in the nested form {"value": ..., "nodeGroupOverrides": {"<group>": ...}}. A nested entry owns
+// its overrides (an empty map clears them); a plain entry leaves the stored overrides untouched
+// and is absent from the overrides result.
+func GetCustomizedDefaultSettings(defaultSettingCM *corev1.ConfigMap) (defaultSettings map[string]string, nodeGroupOverrides map[string]map[string]string, err error) {
 	defaultSettingYAMLData := []byte(defaultSettingCM.Data[DefaultSettingYAMLFileName])
 
-	defaultSettings, err = util.GetDataContentFromYAML(defaultSettingYAMLData)
+	entries, err := util.GetDataContentFromYAML(defaultSettingYAMLData)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
+	defaultSettings = map[string]string{}
+	nodeGroupOverrides = map[string]map[string]string{}
 	// won't accept partially valid result
-	for name, value := range defaultSettings {
-		value = strings.Trim(value, " ")
+	for name, raw := range entries {
 		definition, exist := GetSettingDefinition(SettingName(name))
 		if !exist {
 			logrus.Errorf("Customized settings are invalid, will give up using them: undefined setting %v", name)
 			continue
 		}
-		if value == "" {
+		value, overrides, err := parseCustomizedDefaultSettingEntry(raw)
+		if err != nil {
+			logrus.WithError(err).Warnf("Customized setting %v has an invalid nested entry, will skip using it", name)
+			continue
+		}
+		// A plain empty entry is ignored; a nested entry may be empty and still carry overrides
+		// (the natural form for a setting whose default is empty).
+		if value == "" && (overrides == nil || definition.Required) {
+			if overrides != nil {
+				logrus.Warnf("Customized setting %v is required and its nested entry has no value, will skip it and its node group overrides", name)
+			}
 			continue
 		}
 		// Make sure the value of boolean setting is always "true" or "false" in Longhorn.
 		// Otherwise the Longhorn UI cannot display the boolean setting correctly.
-		if definition.Type == SettingTypeBool {
-			if IsJSONFormat(strings.TrimSpace(value)) {
+		if definition.Type == SettingTypeBool && value != "" {
+			if IsJSONFormat(value) {
 				values, err := ParseDataEngineSpecificSetting(definition, value)
 				if err != nil {
 					logrus.WithError(err).Warnf("Failed to parse the data engine specific boolean setting %v with value %v, will skip using the customized default settings", name, value)
@@ -2441,9 +2529,87 @@ func GetCustomizedDefaultSettings(defaultSettingCM *corev1.ConfigMap) (defaultSe
 			continue
 		}
 		defaultSettings[name] = value
+		if overrides != nil {
+			nodeGroupOverrides[name] = overrides
+		}
 	}
 
-	return defaultSettings, nil
+	return defaultSettings, nodeGroupOverrides, nil
+}
+
+// jsonMemberString renders one JSON member of a nested ConfigMap entry as the string Longhorn
+// stores: a string as is, a number or boolean as its literal, and an object (a per data engine
+// map) as compact JSON with its scalar members rendered as strings, so {"v2": 2048} as the Helm
+// chart emits it reads like {"v2": "2048"}.
+func jsonMemberString(raw json.RawMessage) (string, error) {
+	var loose interface{}
+	if err := json.Unmarshal(raw, &loose); err != nil {
+		return "", err
+	}
+	switch value := loose.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return strings.TrimSpace(value), nil
+	case bool:
+		return strconv.FormatBool(value), nil
+	case float64:
+		return strconv.FormatFloat(value, 'f', -1, 64), nil
+	case map[string]interface{}:
+		for key, member := range value {
+			switch leaf := member.(type) {
+			case bool:
+				value[key] = strconv.FormatBool(leaf)
+			case float64:
+				value[key] = strconv.FormatFloat(leaf, 'f', -1, 64)
+			}
+		}
+		encoded, err := json.Marshal(value)
+		return string(encoded), err
+	default:
+		return "", fmt.Errorf("unsupported JSON member %s", string(raw))
+	}
+}
+
+// parseCustomizedDefaultSettingEntry splits one default-setting ConfigMap entry into its value
+// and, for the nested form {"value": ..., "nodeGroupOverrides": {...}}, its node group
+// overrides (nil for a plain entry). Members may be strings, per data engine maps, numbers or
+// booleans, as the Helm chart renders them.
+func parseCustomizedDefaultSettingEntry(raw string) (value string, overrides map[string]string, err error) {
+	raw = strings.TrimSpace(raw)
+	entry := map[string]json.RawMessage{}
+	if !IsJSONFormat(raw) || json.Unmarshal([]byte(raw), &entry) != nil {
+		return raw, nil, nil
+	}
+	rawValue, hasValue := entry["value"]
+	rawOverrides, hasOverrides := entry["nodeGroupOverrides"]
+	if !hasValue && !hasOverrides {
+		return raw, nil, nil
+	}
+	for key := range entry {
+		if key != "value" && key != "nodeGroupOverrides" {
+			return "", nil, fmt.Errorf("nested default setting entry %v may only have the keys value and nodeGroupOverrides", raw)
+		}
+	}
+
+	if hasValue {
+		if value, err = jsonMemberString(rawValue); err != nil {
+			return "", nil, errors.Wrapf(err, "invalid value in nested default setting entry %v", raw)
+		}
+	}
+	overrides = map[string]string{}
+	rawOverrideMap := map[string]json.RawMessage{}
+	if hasOverrides && string(rawOverrides) != "null" {
+		if err := json.Unmarshal(rawOverrides, &rawOverrideMap); err != nil {
+			return "", nil, errors.Wrapf(err, "invalid node group overrides in nested default setting entry %v", raw)
+		}
+	}
+	for group, rawOverride := range rawOverrideMap {
+		if overrides[group], err = jsonMemberString(rawOverride); err != nil {
+			return "", nil, errors.Wrapf(err, "invalid node group %q override in nested default setting entry %v", group, raw)
+		}
+	}
+	return value, overrides, nil
 }
 
 // ParseCSIAllowedTopologyKeys parses a comma-separated topology key list into a set.
@@ -3054,6 +3220,16 @@ func validateSettingString(name SettingName, definition SettingDefinition, value
 				return errors.Wrapf(err, "the value of %v is invalid", name)
 			}
 
+		case SettingNameSystemManagedNodeComponentsResourceRequirements:
+			if _, err := UnmarshalNodeComponentResourceRequirements(strValue); err != nil {
+				return errors.Wrapf(err, "the value of %v is invalid", name)
+			}
+
+		case SettingNameDataEngineSPDKStartupOptions:
+			if _, err := UnmarshalSPDKStartupOptions(strValue); err != nil {
+				return errors.Wrapf(err, "the value of %v is invalid", name)
+			}
+
 		case SettingNameStorageNetwork:
 			fallthrough
 		case SettingNameEndpointNetworkForRWXVolume:
@@ -3258,4 +3434,211 @@ func NormalizeCPUMask(value string) (string, error) {
 
 	// Try to parse as CPU list and convert to hex mask
 	return CPUListToHexMask(value)
+}
+
+// GetSettingValueForNodeGroup resolves the effective value of a setting for a node group:
+// the group's override merged over the global value, or the global value when the group
+// is empty or has no override.
+func GetSettingValueForNodeGroup(globalValue string, overrides map[string]string, group string) (string, error) {
+	override, ok := overrides[group]
+	if group == "" || !ok {
+		return globalValue, nil
+	}
+	return MergeNodeGroupOverride(globalValue, override)
+}
+
+// MergeNodeGroupOverride applies one node group override to the global value as a JSON merge
+// patch (RFC 7386): objects merge recursively, other values are replaced, null removes a key.
+// A value that is not JSON replaces the global value. Values reach here normalized by the
+// setting mutator, so a data-engine-specific value is already its per-engine map.
+func MergeNodeGroupOverride(globalValue, override string) (string, error) {
+	if IsJSONFormat(globalValue) && IsJSONFormat(override) {
+		merged, err := jsonpatch.MergePatch([]byte(globalValue), []byte(override))
+		return string(merged), err
+	}
+	return override, nil
+}
+
+// ValidateSettingNodeGroupOverrides checks the node group overrides of a setting: the setting
+// must be node specific, group names must be valid label values, and every effective value
+// (override merged over the global value) must pass the setting's own validation. It returns
+// the effective value per group so callers can run further checks without merging again.
+func ValidateSettingNodeGroupOverrides(name, value string, overrides map[string]string) (map[string]string, error) {
+	if len(overrides) == 0 {
+		return nil, nil
+	}
+	definition, ok := GetSettingDefinition(SettingName(name))
+	if !ok {
+		return nil, fmt.Errorf("setting %v is not supported", name)
+	}
+	if !definition.NodeSpecific {
+		return nil, fmt.Errorf("setting %v is not node specific and does not accept node group overrides", name)
+	}
+
+	merged := make(map[string]string, len(overrides))
+	for group, override := range overrides {
+		if errs := validation.IsValidLabelValue(group); group == "" || len(errs) > 0 {
+			return nil, fmt.Errorf("node group name %q of a %v override is not a valid label value: %v", group, name, strings.Join(errs, "; "))
+		}
+		effective, err := MergeNodeGroupOverride(value, override)
+		if err != nil {
+			return nil, errors.Wrapf(err, "node group %q override of setting %v is invalid", group, name)
+		}
+		if err := ValidateSetting(name, effective); err != nil {
+			return nil, errors.Wrapf(err, "node group %q override of setting %v yields an invalid effective value", group, name)
+		}
+		merged[group] = effective
+	}
+	return merged, nil
+}
+
+// Component keys of the system-managed-node-components-resource-requirements setting.
+// The data engine of the instance manager lives in the key, because the other components
+// have no data engine and a new engine is just a new key.
+const (
+	NodeComponentInstanceManagerV1      = "instance-manager-v1"
+	NodeComponentInstanceManagerV2      = "instance-manager-v2"
+	NodeComponentShareManager           = "share-manager"
+	NodeComponentBackingImageManager    = "backing-image-manager"
+	NodeComponentBackingImageDataSource = "backing-image-data-source"
+)
+
+// NodeComponentResourceRequirements is the parsed value of the
+// system-managed-node-components-resource-requirements setting: one Kubernetes
+// ResourceRequirements per node-pinned component.
+type NodeComponentResourceRequirements map[string]*corev1.ResourceRequirements
+
+// NodeComponentKeys lists the component keys the resource requirements setting accepts.
+var NodeComponentKeys = []string{
+	NodeComponentInstanceManagerV1,
+	NodeComponentInstanceManagerV2,
+	NodeComponentShareManager,
+	NodeComponentBackingImageManager,
+	NodeComponentBackingImageDataSource,
+}
+
+// NodeComponentInstanceManagerKey returns the component key of the instance manager of a data engine.
+func NodeComponentInstanceManagerKey(dataEngine longhorn.DataEngineType) string {
+	return fmt.Sprintf("instance-manager-%s", dataEngine)
+}
+
+// UnmarshalNodeComponentResourceRequirements parses the setting value. An empty value is an
+// empty map. Unknown component keys and unknown fields are rejected, every quantity must
+// parse, and a request must not exceed the limit of the same resource.
+func UnmarshalNodeComponentResourceRequirements(value string) (NodeComponentResourceRequirements, error) {
+	result := NodeComponentResourceRequirements{}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return result, nil
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&result); err != nil {
+		return nil, errors.Wrapf(err, "failed to parse node component resource requirements %v", trimmed)
+	}
+	if result == nil {
+		return nil, fmt.Errorf("node component resource requirements must be a JSON object, got %v", trimmed)
+	}
+
+	for key, requirements := range result {
+		if !slices.Contains(NodeComponentKeys, key) {
+			return nil, fmt.Errorf("unknown component %q in node component resource requirements; supported components are %v", key, strings.Join(NodeComponentKeys, ", "))
+		}
+		if err := validateResourceRequirements(requirements); err != nil {
+			return nil, errors.Wrapf(err, "invalid resource requirements of component %q", key)
+		}
+	}
+
+	return result, nil
+}
+
+func validateResourceRequirements(requirements *corev1.ResourceRequirements) error {
+	if requirements == nil {
+		return nil
+	}
+	for name, request := range requirements.Requests {
+		if request.Sign() < 0 {
+			return fmt.Errorf("request of %v must not be negative", name)
+		}
+		if limit, ok := requirements.Limits[name]; ok && request.Cmp(limit) > 0 {
+			return fmt.Errorf("request %v of %v exceeds its limit %v", request.String(), name, limit.String())
+		}
+	}
+	for name, limit := range requirements.Limits {
+		if limit.Sign() < 0 {
+			return fmt.Errorf("limit of %v must not be negative", name)
+		}
+	}
+	return nil
+}
+
+// SPDKStartupConfigEnvName is the instance manager pod env var that carries the rendered
+// spdk_tgt --json startup config; the launch wrapper writes it to a file for spdk_tgt.
+const SPDKStartupConfigEnvName = "SPDK_STARTUP_CONFIG"
+
+// SPDKStartupOptions is the parsed value of the data-engine-spdk-startup-options setting:
+// the params of each SPDK RPC method, keyed by method name. The methods and params are not
+// checked against SPDK; spdk_tgt rejects what it does not know and exits at startup.
+type SPDKStartupOptions map[string]map[string]interface{}
+
+// UnmarshalSPDKStartupOptions parses the setting value: a JSON object of method name to
+// parameter object. An empty value is an empty map.
+func UnmarshalSPDKStartupOptions(value string) (SPDKStartupOptions, error) {
+	options := SPDKStartupOptions{}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return options, nil
+	}
+	if err := json.Unmarshal([]byte(trimmed), &options); err != nil {
+		return nil, errors.Wrapf(err, "SPDK startup options must be a JSON object of method name to parameter object, got %v", trimmed)
+	}
+	if options == nil {
+		return nil, fmt.Errorf("SPDK startup options must be a JSON object of method name to parameter object, got %v", trimmed)
+	}
+	// A null parameter only means "remove" in a merge patch; it is not a value for spdk_tgt.
+	for _, params := range options {
+		maps.DeleteFunc(params, func(_ string, value interface{}) bool { return value == nil })
+	}
+	return options, nil
+}
+
+// RenderSPDKStartupConfig renders the options as the spdk_tgt --json startup config:
+//
+//	{"subsystems": [{"subsystem": "iobuf", "config": [{"method": "iobuf_set_options", "params": {...}}]}, ...]}
+//
+// The subsystem is the method name up to its first underscore; spdk_tgt only uses it to skip
+// methods of subsystems that are not linked in. Methods without parameters are left out; an
+// empty result is the empty string, meaning no startup config is needed. Methods are sorted so
+// the output can be compared with a pod env.
+func RenderSPDKStartupConfig(options SPDKStartupOptions) (string, error) {
+	type configEntry struct {
+		Method string                 `json:"method"`
+		Params map[string]interface{} `json:"params"`
+	}
+	type subsystemEntry struct {
+		Subsystem string        `json:"subsystem"`
+		Config    []configEntry `json:"config"`
+	}
+
+	subsystems := []subsystemEntry{}
+	for _, method := range slices.Sorted(maps.Keys(options)) {
+		if len(options[method]) == 0 {
+			continue
+		}
+		subsystem, _, _ := strings.Cut(method, "_")
+		subsystems = append(subsystems, subsystemEntry{
+			Subsystem: subsystem,
+			Config:    []configEntry{{Method: method, Params: options[method]}},
+		})
+	}
+	if len(subsystems) == 0 {
+		return "", nil
+	}
+
+	configBytes, err := json.Marshal(map[string]interface{}{"subsystems": subsystems})
+	if err != nil {
+		return "", err
+	}
+	return string(configBytes), nil
 }
