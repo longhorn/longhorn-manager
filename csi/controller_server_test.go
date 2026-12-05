@@ -1162,6 +1162,78 @@ func TestPinToDomain(t *testing.T) {
 	}
 }
 
+func TestPinExistingToDomain(t *testing.T) {
+	zoneKey := types.KubernetesTopologyZoneLabelKey
+	hostnameKey := corev1.LabelHostname
+	rackKey := "example.com/rack"
+
+	// The selected node comes first, as in a delayed-binding request.
+	request := []*csi.Topology{
+		{Segments: map[string]string{rackKey: "rack-a", zoneKey: "zone-a", hostnameKey: "node-1"}},
+		{Segments: map[string]string{rackKey: "rack-b", zoneKey: "zone-a", hostnameKey: "node-2"}},
+		{Segments: map[string]string{rackKey: "rack-c", zoneKey: "zone-b", hostnameKey: "node-3"}},
+	}
+
+	testCases := map[string]struct {
+		topology       []*csi.Topology
+		terms          []longhornclient.VolumeTopologyTerm
+		strictTopology bool
+		expected       []map[string]string
+	}{
+		"strictTopology keeps only the first entry inside the domain": {
+			topology:       request,
+			terms:          []longhornclient.VolumeTopologyTerm{{Zone: "zone-a"}},
+			strictTopology: true,
+			expected:       []map[string]string{{rackKey: "rack-a", zoneKey: "zone-a"}},
+		},
+		"strictTopology finds the first entry inside the domain past the first entry": {
+			topology:       request,
+			terms:          []longhornclient.VolumeTopologyTerm{{Zone: "zone-b"}},
+			strictTopology: true,
+			expected:       []map[string]string{{rackKey: "rack-c", zoneKey: "zone-b"}},
+		},
+		"without strictTopology every entry inside the domain is kept": {
+			topology: request,
+			terms:    []longhornclient.VolumeTopologyTerm{{Zone: "zone-a"}},
+			expected: []map[string]string{{rackKey: "rack-a", zoneKey: "zone-a"}, {rackKey: "rack-b", zoneKey: "zone-a"}},
+		},
+		"strictTopology falls back to the domain keys": {
+			topology:       request,
+			terms:          []longhornclient.VolumeTopologyTerm{{Zone: "zone-c"}},
+			strictTopology: true,
+			expected:       []map[string]string{{zoneKey: "zone-c"}},
+		},
+		"strictTopology keeps multiple terms as they are": {
+			topology:       request,
+			terms:          []longhornclient.VolumeTopologyTerm{{Zone: "zone-a"}, {Zone: "zone-b"}},
+			strictTopology: true,
+			expected:       []map[string]string{{zoneKey: "zone-a"}, {zoneKey: "zone-b"}},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			var segments []map[string]string
+			for _, topology := range pinExistingToDomain(tc.topology, tc.terms, tc.strictTopology) {
+				segments = append(segments, topology.Segments)
+			}
+			if !reflect.DeepEqual(segments, tc.expected) {
+				t.Errorf("expected segments %+v, got %+v", tc.expected, segments)
+			}
+		})
+	}
+
+	t.Run("strictTopology retry matches the first call", func(t *testing.T) {
+		terms := []longhornclient.VolumeTopologyTerm{{Zone: "zone-a"}}
+		// The first call pins the request that strictTopology cut to its first entry.
+		created := pinToDomain(request[:1], terms)
+		retried := pinExistingToDomain(request, terms, true)
+		if !reflect.DeepEqual(created, retried) {
+			t.Errorf("expected the retry to return %+v, got %+v", created, retried)
+		}
+	})
+}
+
 func TestRequirementsHaveTopologyKey(t *testing.T) {
 	zoneKey := types.KubernetesTopologyZoneLabelKey
 	regionKey := types.KubernetesTopologyRegionLabelKey
