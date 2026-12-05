@@ -144,6 +144,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 
 	var accessibleTopology, requestTopology []*csi.Topology
 	topologyConsidered := false
+	strictTopology := false
 
 	if volumeParameters["dataLocality"] == string(longhorn.DataLocalityStrictLocal) {
 		log.Infof(
@@ -151,7 +152,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 			volumeID,
 		)
 	} else {
-		strictTopology := volumeParameters["strictTopology"] == "true"
+		strictTopology = volumeParameters["strictTopology"] == "true"
 		accessibleTopology = cs.getAccessibleTopologyFromRequirements(ctx, req.GetAccessibilityRequirements(), strictTopology)
 		requestTopology = accessibleTopology
 		if strictTopology {
@@ -303,7 +304,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		// domain on retries (the preferred order is not stable under
 		// immediate binding) and diverge from the stored terms.
 		if len(existVol.TopologyRequirement) > 0 {
-			accessibleTopology = pinToDomain(requestTopology, existVol.TopologyRequirement)
+			accessibleTopology = pinExistingToDomain(requestTopology, existVol.TopologyRequirement, strictTopology)
 		}
 
 		exVolSize, err := util.ConvertSize(existVol.Size)
@@ -1863,6 +1864,16 @@ func pinToDomain(accessibleTopology []*csi.Topology, terms []longhornclient.Volu
 		return pinned
 	}
 	return termsToCSITopology(terms)
+}
+
+// pinExistingToDomain pins a retry to the stored domain. Under strictTopology
+// the first call kept only the selected node's entry, so the retry keeps one.
+func pinExistingToDomain(requestTopology []*csi.Topology, terms []longhornclient.VolumeTopologyTerm, strictTopology bool) []*csi.Topology {
+	pinned := pinToDomain(requestTopology, terms)
+	if strictTopology && len(terms) == 1 && len(pinned) > 1 {
+		return pinned[:1]
+	}
+	return pinned
 }
 
 // termsToCSITopology renders stored volume topology terms back into CSI
