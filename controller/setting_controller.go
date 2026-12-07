@@ -346,12 +346,12 @@ func (sc *SettingController) syncDangerZoneSettingsForManagedComponents(settingN
 		switch settingName {
 		case types.SettingNameEndpointNetworkForRWXVolume:
 			funcPreupdate := func() error {
-				detached, err := sc.ds.AreAllRWXVolumesDetached()
+				detached, err := sc.ds.AreRWXVolumesOnEndpointNetworkSettingDetached()
 				if err != nil {
 					return errors.Wrapf(err, "failed to check volume detachment for %v setting update", types.SettingNameEndpointNetworkForRWXVolume)
 				}
 				if !detached {
-					return &types.ErrorInvalidState{Reason: fmt.Sprintf("failed to apply %v setting to Longhorn components when there are attached volumes. It will be eventually applied", types.SettingNameEndpointNetworkForRWXVolume)}
+					return &types.ErrorInvalidState{Reason: fmt.Sprintf("failed to apply %v setting to Longhorn components when there are attached RWX volumes on the setting. It will be eventually applied", types.SettingNameEndpointNetworkForRWXVolume)}
 				}
 
 				return nil

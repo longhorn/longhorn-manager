@@ -994,7 +994,10 @@ func (s *DataStore) getMinNumCPUsFromAvailableNodes() (int64, error) {
 	return minNumCPUs, nil
 }
 
-func (s *DataStore) AreAllRWXVolumesDetached() (bool, error) {
+// AreRWXVolumesOnEndpointNetworkSettingDetached reports whether every RWX volume that
+// follows the endpoint-network-for-rwx-volume setting is detached. A volume with its own
+// endpoint network uses neither the setting nor the CSI plugin and is skipped.
+func (s *DataStore) AreRWXVolumesOnEndpointNetworkSettingDetached() (bool, error) {
 	volumes, err := s.ListVolumesRO()
 	if err != nil {
 		return false, err
@@ -1005,6 +1008,10 @@ func (s *DataStore) AreAllRWXVolumesDetached() (bool, error) {
 		}
 
 		if volume.Spec.Migratable {
+			continue
+		}
+
+		if volume.Spec.EndpointNetwork != "" {
 			continue
 		}
 
