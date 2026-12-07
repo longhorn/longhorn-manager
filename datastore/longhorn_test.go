@@ -519,6 +519,65 @@ func TestGetVolumeEndpointNetwork(t *testing.T) {
 	}
 }
 
+func TestAreRWXVolumesOnEndpointNetworkSettingDetached(t *testing.T) {
+	const (
+		testNamespace  = "longhorn-system"
+		testVolumeName = "test-volume"
+	)
+
+	tests := map[string]struct {
+		volumeNetwork string
+		attached      bool
+		expected      bool
+	}{
+		"attached volume on the setting": {
+			attached: true,
+		},
+		"attached volume with its own network": {
+			volumeNetwork: "kube-system/rwx-net-a",
+			attached:      true,
+			expected:      true,
+		},
+		"detached volume on the setting": {
+			expected: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			lhClient := lhfake.NewSimpleClientset()                    // nolint:staticcheck
+			kubeClient := fake.NewSimpleClientset()                    // nolint:staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint:staticcheck
+			informerFactories := util.NewInformerFactories(testNamespace, kubeClient, lhClient, 0)
+			ds := NewDataStoreForGlobal(testNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+			require.NoError(t, lhInformers.Volumes().Informer().GetIndexer().Add(&longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: testVolumeName, Namespace: testNamespace},
+				Spec: longhorn.VolumeSpec{
+					AccessMode:      longhorn.AccessModeReadWriteMany,
+					EndpointNetwork: tc.volumeNetwork,
+				},
+			}))
+			if tc.attached {
+				require.NoError(t, lhInformers.VolumeAttachments().Informer().GetIndexer().Add(&longhorn.VolumeAttachment{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      types.GetLHVolumeAttachmentNameFromVolumeName(testVolumeName),
+						Namespace: testNamespace,
+					},
+					Spec: longhorn.VolumeAttachmentSpec{
+						AttachmentTickets: map[string]*longhorn.AttachmentTicket{"ticket": {ID: "ticket"}},
+					},
+				}))
+			}
+
+			detached, err := ds.AreRWXVolumesOnEndpointNetworkSettingDetached()
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, detached)
+		})
+	}
+}
+
 func TestIsSameImageReference(t *testing.T) {
 	tests := map[string]struct {
 		running string
