@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -114,8 +115,11 @@ func getCommonDeployment(commonName, namespace, serviceAccount, image, rootDir s
 					},
 					Containers: []corev1.Container{
 						{
-							Name:            commonName,
-							Image:           image,
+							Name:  commonName,
+							Image: image,
+							SecurityContext: &corev1.SecurityContext{
+								AllowPrivilegeEscalation: ptr.To(false),
+							},
 							Args:            args,
 							ImagePullPolicy: imagePullPolicy,
 							Ports:           ports,
