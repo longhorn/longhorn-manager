@@ -11,6 +11,7 @@ import (
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/engineapi"
 	"github.com/longhorn/longhorn-manager/types"
+	"github.com/longhorn/longhorn-manager/util"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
@@ -189,13 +190,9 @@ func (dc *DiskCollector) Collect(ch chan<- prometheus.Metric) {
 }
 
 func (dc *DiskCollector) getDiskServiceClient(dataEngine longhorn.DataEngineType) (diskServiceClient *engineapi.DiskService, err error) {
-	settingName := types.SettingNameV2DataEngine
-	if types.IsDataEngineLocal(dataEngine) {
-		settingName = types.SettingNameLocalDataEngine
-	}
-	dataEngineEnabled, err := dc.ds.GetSettingAsBool(settingName)
+	dataEngineEnabled, err := dc.ds.IsDataEngineEnabled(dataEngine)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to get setting %v for disk collector", settingName)
+		return nil, errors.Wrapf(err, "failed to check whether data engine %v is enabled for disk collector", dataEngine)
 	}
 
 	if !dataEngineEnabled {
@@ -249,13 +246,10 @@ func (dc *DiskCollector) collectDiskStorage(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(dc.usageMetric.Desc, dc.usageMetric.Type, float64(storageUsage), dc.currentNodeID, diskName)
 		ch <- prometheus.MustNewConstMetric(dc.reservationMetric.Desc, dc.reservationMetric.Type, float64(storageReservation), dc.currentNodeID, diskName)
 
-		if disk.Spec.Type == longhorn.DiskTypeBlock || disk.Spec.Type == longhorn.DiskTypeLVM {
+		if types.IsDiskManagedByDiskService(disk.Spec.Type) {
 			diskServiceClient, initialized := diskServiceClients[disk.Spec.Type]
 			if !initialized {
-				dataEngine := longhorn.DataEngineTypeV2
-				if disk.Spec.Type == longhorn.DiskTypeLVM {
-					dataEngine = longhorn.DataEngineTypeLocal
-				}
+				dataEngine := util.GetDataEngineForDiskType(disk.Spec.Type)
 				diskServiceClient, err = dc.getDiskServiceClient(dataEngine)
 				if err != nil {
 					dc.logger.WithError(err).WithField("dataEngine", dataEngine).Warn("Failed to get disk service client")

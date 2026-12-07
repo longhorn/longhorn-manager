@@ -1737,6 +1737,13 @@ func GetEffectiveDiskProvisioningMode(disk longhorn.DiskSpec) longhorn.Provision
 	return longhorn.ProvisioningModeThin
 }
 
+// IsDiskManagedByDiskService reports whether disks of the given type are
+// managed through the instance manager disk service (v2 block disks and local
+// LVM disks) instead of being read directly from the node filesystem.
+func IsDiskManagedByDiskService(diskType longhorn.DiskType) bool {
+	return diskType == longhorn.DiskTypeBlock || diskType == longhorn.DiskTypeLVM
+}
+
 // GetEffectiveVolumeProvisioningMode is the mode a volume allocates with when
 // its immutable provisioningMode field has not been stamped by the volume
 // webhook yet: thick for local volumes, thin for the other engines, where the
