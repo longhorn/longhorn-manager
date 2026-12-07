@@ -350,3 +350,102 @@ func seedVolumesForJob(names []string, recurringJob *longhorn.RecurringJob, rebu
 	}
 	return objs, clientVols
 }
+
+// volumeOperationsDetached serves a detached volume. The purge and trim actions
+// are not offered by the API for a detached volume, so calling either one is
+// the bug of longhorn/longhorn#14700: it fails the whole recurring job.
+type volumeOperationsDetached struct {
+	longhornclient.VolumeOperations
+	t       *testing.T
+	volumes map[string]*longhornclient.Volume
+}
+
+func (o *volumeOperationsDetached) ById(id string) (*longhornclient.Volume, error) {
+	return o.volumes[id], nil
+}
+
+func (o *volumeOperationsDetached) ActionSnapshotCRList(*longhornclient.Volume) (*longhornclient.SnapshotCRListOutput, error) {
+	return &longhornclient.SnapshotCRListOutput{}, nil
+}
+
+func (o *volumeOperationsDetached) ActionSnapshotPurge(*longhornclient.Volume) (*longhornclient.Volume, error) {
+	o.t.Error("ActionSnapshotPurge must not be called for a detached volume")
+	return nil, errors.New("Action [snapshotPurge] not available on detached volume")
+}
+
+func (o *volumeOperationsDetached) ActionTrimFilesystem(*longhornclient.Volume) (*longhornclient.Volume, error) {
+	o.t.Error("ActionTrimFilesystem must not be called for a detached volume")
+	return nil, errors.New("Action [trimFilesystem] not available on detached volume")
+}
+
+// TestStartVolumeJobsSkipsDetachedVolumes verifies longhorn/longhorn#14700: with
+// allow-recurring-job-while-volume-detached=true a detached volume is selected,
+// but snapshot-cleanup and filesystem-trim need an attached volume. The volume
+// must be skipped without failing the sweep, or the Job pod exits non-zero and
+// ends in BackoffLimitExceeded every run.
+func TestStartVolumeJobsSkipsDetachedVolumes(t *testing.T) {
+	for _, task := range []longhorn.RecurringJobType{
+		longhorn.RecurringJobTypeSnapshotCleanup,
+		longhorn.RecurringJobTypeFilesystemTrim,
+	} {
+		t.Run(string(task), func(t *testing.T) {
+			setting := newSetting()
+			setting.Value = "true"
+			volume := &longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      volumeName,
+					Namespace: namespace,
+					Labels:    types.GetRecurringJobLabelValueMap(types.LonghornLabelRecurringJob, jobName),
+				},
+				Status: longhorn.VolumeStatus{
+					State:      longhorn.VolumeStateDetached,
+					Robustness: longhorn.VolumeRobustnessUnknown,
+				},
+			}
+			recurringJob := &longhorn.RecurringJob{
+				ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: namespace},
+				Spec:       longhorn.RecurringJobSpec{Concurrency: 1},
+			}
+			logger := logrus.New()
+			logger.SetOutput(io.Discard)
+			job := &Job{
+				api: &longhornclient.RancherClient{
+					Volume: &volumeOperationsDetached{t: t, volumes: map[string]*longhornclient.Volume{
+						volumeName: {Name: volumeName, State: string(longhorn.VolumeStateDetached)},
+					}},
+				},
+				lhClient:      lhfake.NewSimpleClientset(setting, volume, recurringJob), // nolint: staticcheck
+				logger:        logger,
+				eventRecorder: record.NewFakeRecorder(10),
+				name:          jobName,
+				namespace:     namespace,
+				task:          task,
+			}
+
+			err := StartVolumeJobs(job, recurringJob)
+
+			assert.NoError(t, err, "a detached volume must be skipped, not fail the sweep")
+		})
+	}
+}
+
+// TestTaskRequiresAttachedVolume pins which job types may not run on a detached
+// volume. Snapshot and backup attach the volume themselves through their
+// snapshot/backup CRs, so they must keep running.
+func TestTaskRequiresAttachedVolume(t *testing.T) {
+	needs := map[longhorn.RecurringJobType]bool{
+		longhorn.RecurringJobTypeSnapshotCleanup: true,
+		longhorn.RecurringJobTypeFilesystemTrim:  true,
+	}
+	for _, task := range []longhorn.RecurringJobType{
+		longhorn.RecurringJobTypeSnapshot,
+		longhorn.RecurringJobTypeSnapshotForceCreate,
+		longhorn.RecurringJobTypeSnapshotDelete,
+		longhorn.RecurringJobTypeSnapshotCleanup,
+		longhorn.RecurringJobTypeBackup,
+		longhorn.RecurringJobTypeBackupForceCreate,
+		longhorn.RecurringJobTypeFilesystemTrim,
+	} {
+		assert.Equal(t, needs[task], taskRequiresAttachedVolume(task), "task %v", task)
+	}
+}
