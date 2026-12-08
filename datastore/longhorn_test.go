@@ -2,9 +2,13 @@ package datastore
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,8 +20,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	lhns "github.com/longhorn/go-common-libs/ns"
 
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
@@ -597,4 +604,293 @@ func TestListVolumePDBProtectedHealthyReplicasROSkipsReplicaOnDeletedNode(t *tes
 	require.NoError(t, err)
 	require.Len(t, replicas, 1)
 	assert.Contains(t, replicas, "replica")
+}
+
+// hostlessJoiner runs host namespace functions in the test process, so the
+// filesystem-type default disk can be created under t.TempDir().
+type hostlessJoiner struct{}
+
+func (hostlessJoiner) Revert() error { return nil }
+
+func (hostlessJoiner) Run(fn func() (any, error)) (any, error) { return fn() }
+
+func defaultDataPathValue(t *testing.T, v1, v2 string) string {
+	t.Helper()
+	value, err := json.Marshal(map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1: v1,
+		longhorn.DataEngineTypeV2: v2,
+	})
+	require.NoError(t, err)
+	return string(value)
+}
+
+// setTestKubeNodes backs the Kubernetes node lister of ds with the given nodes.
+func setTestKubeNodes(t *testing.T, ds *DataStore, nodes ...*corev1.Node) {
+	t.Helper()
+	nodeInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes() // nolint: staticcheck
+	for _, node := range nodes {
+		require.NoError(t, nodeInformer.Informer().GetIndexer().Add(node))
+	}
+	ds.kubeNodeLister = nodeInformer.Lister()
+}
+
+// addTestSettings stores the non-empty values in the setting informer cache;
+// settings with an empty value fall back to their defaults.
+func addTestSettings(t *testing.T, ds *DataStore, indexer cache.Indexer, values map[types.SettingName]string) {
+	t.Helper()
+	for name, value := range values {
+		if value == "" {
+			continue
+		}
+		require.NoError(t, indexer.Add(&longhorn.Setting{
+			ObjectMeta: metav1.ObjectMeta{Name: string(name), Namespace: ds.namespace},
+			Value:      value,
+		}))
+	}
+}
+
+// A legacy single default-data-path from Helm must be split by format rather than
+// broadcast to both data engines; otherwise V2 gets a directory, fails validation
+// and the manager cannot start.
+func TestApplyCustomizedDefaultDataPathLegacyValue(t *testing.T) {
+	original, ok := types.GetSettingDefinition(types.SettingNameDefaultDataPath)
+	require.True(t, ok)
+	t.Cleanup(func() { types.SetSettingDefinition(types.SettingNameDefaultDataPath, original) })
+
+	for _, tc := range []struct {
+		name        string
+		raw         string
+		wantDefault string
+		wantErr     string
+	}{
+		{name: "legacy directory becomes the V1 path", raw: "/mnt/disk", wantDefault: defaultDataPathValue(t, "/mnt/disk", "")},
+		{name: "legacy device path becomes the V2 path", raw: "/dev/sdb", wantDefault: defaultDataPathValue(t, "", "/dev/sdb")},
+		{name: "legacy BDF address becomes the V2 path", raw: "0000:00:1e.0", wantDefault: defaultDataPathValue(t, "", "0000:00:1e.0")},
+		{name: "legacy value with trailing newline is trimmed", raw: "/mnt/disk\n", wantDefault: defaultDataPathValue(t, "/mnt/disk", "")},
+		{name: "JSON value is kept per engine", raw: `{"v2":"/dev/sdb","v1":"/mnt/disk"}`, wantDefault: defaultDataPathValue(t, "/mnt/disk", "/dev/sdb")},
+		{name: "malformed JSON is rejected", raw: `{"v1":"/mnt/disk","v2":"/dev/sdb",}`, wantErr: "invalid JSON value"},
+		{name: "non-string JSON value is rejected", raw: `{"v1":123,"v2":""}`, wantErr: "failed to parse JSON-formatted value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			types.SetSettingDefinition(types.SettingNameDefaultDataPath, original)
+
+			ds := &DataStore{}
+			err := ds.applyCustomizedDefaultSettingsToDefinitions(map[string]string{
+				string(types.SettingNameDefaultDataPath): tc.raw,
+			})
+
+			definition, ok := types.GetSettingDefinition(types.SettingNameDefaultDataPath)
+			require.True(t, ok)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, original.Default, definition.Default, "a rejected value must not replace the default")
+				return
+			}
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.wantDefault, definition.Default)
+		})
+	}
+}
+
+func TestGetDefaultDataPathIfEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		value                string // empty leaves default-data-path unset
+		v1Enabled, v2Enabled string // empty leaves the setting unset
+		wantV1, wantV2       string
+		wantErr              string
+	}{
+		{name: "definition default", v2Enabled: "true", wantV1: types.DefaultDiskDataPathV1},
+		{name: "both empty uses the V1 default", value: `{"v1":"","v2":""}`, v2Enabled: "true",
+			wantV1: types.DefaultDiskDataPathV1},
+		{name: "empty V1 with V2 path", value: `{"v1":"","v2":"/dev/sdb"}`, v2Enabled: "true",
+			wantV1: types.DefaultDiskDataPathV1, wantV2: "/dev/sdb"},
+		{name: "custom paths", value: `{"v1":"/mnt/disk","v2":"0000:00:1e.0"}`, v2Enabled: "true",
+			wantV1: "/mnt/disk", wantV2: "0000:00:1e.0"},
+		{name: "V1 disabled ignores the V1 path", value: `{"v1":"","v2":"/dev/sdb"}`, v1Enabled: "false", v2Enabled: "true",
+			wantV2: "/dev/sdb"},
+		{name: "V2 disabled ignores the V2 path", value: `{"v1":"","v2":"/dev/sdb"}`, v2Enabled: "false",
+			wantV1: types.DefaultDiskDataPathV1},
+		{name: "V2 setting unset defaults to disabled", value: `{"v1":"/mnt/disk","v2":"/dev/sdb"}`,
+			wantV1: "/mnt/disk"},
+		{name: "unconverted legacy value", value: "/mnt/disk", wantErr: "failed to parse JSON-formatted value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, _, indexer := newSettingTestDataStore(t, nil)
+			addTestSettings(t, ds, indexer, map[types.SettingName]string{
+				types.SettingNameDefaultDataPath: tc.value,
+				types.SettingNameV1DataEngine:    tc.v1Enabled,
+				types.SettingNameV2DataEngine:    tc.v2Enabled,
+			})
+
+			v1, err := ds.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV1)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantV1, v1)
+
+			v2, err := ds.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV2)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantV2, v2)
+		})
+	}
+}
+
+func TestCreateDefaultDisks(t *testing.T) {
+	origJoiner := lhns.NewJoiner
+	t.Cleanup(func() { lhns.NewJoiner = origJoiner })
+	lhns.NewJoiner = func(string, time.Duration) (lhns.JoinerInterface, error) {
+		return hostlessJoiner{}, nil
+	}
+
+	const (
+		tempDir    = "<dir>"
+		bdfAddress = "0000:00:1e.0"
+		// Does not exist on the test host; V2 paths are used as is without probing.
+		missingDevice = "/dev/disk/by-id/longhorn-test-missing-device"
+		testNodeName  = "test-node"
+	)
+
+	for _, tc := range []struct {
+		name string
+		// v1 and v2 are the per-data-engine values of default-data-path.
+		// tempDir is replaced with a temporary directory.
+		v1, v2 string
+		// rawValue, when set, is stored as default-data-path instead of v1 and v2.
+		rawValue string
+		// Setting values; an empty string leaves the setting unset so the default applies.
+		v1Enabled   string
+		v2Enabled   string
+		reservedPct string
+		// v1IsFile replaces the V1 path with a regular file, so creating the disk fails.
+		v1IsFile bool
+		// v2DisabledOnNode labels the Kubernetes node to disable the V2 Data Engine.
+		v2DisabledOnNode bool
+		// noKubeNode leaves the Kubernetes node out of the lister.
+		noKubeNode bool
+		wantFS     bool
+		wantBlock  string // path of the expected block-type disk; empty means none
+		wantErr    string
+	}{
+		// An empty V1 path with V1 enabled resolves to DefaultDiskDataPathV1, which is
+		// covered by TestGetDefaultDataPathIfEnabled so that no host directory is created here.
+		{name: "V1 only with V2 disabled", v1: tempDir, v2Enabled: "false", wantFS: true},
+		{name: "V1 only with V2 enabled", v1: tempDir, v2Enabled: "true", wantFS: true},
+		{name: "V2 path ignored when V2 disabled", v1: tempDir, v2: bdfAddress, v2Enabled: "false", wantFS: true},
+		{name: "V2 path ignored when V2 setting unset", v1: tempDir, v2: bdfAddress, wantFS: true},
+		{name: "both disks with BDF address", v1: tempDir, v2: bdfAddress, v2Enabled: "true",
+			wantFS: true, wantBlock: bdfAddress},
+		{name: "both disks with device path", v1: tempDir, v2: missingDevice, v2Enabled: "true",
+			wantFS: true, wantBlock: missingDevice},
+		{name: "V2 only with V1 and V2 disabled creates no disk", v2: bdfAddress, v1Enabled: "false", v2Enabled: "false"},
+		{name: "both empty with V1 disabled creates no disk", v1Enabled: "false", v2Enabled: "true"},
+		{name: "V2 disabled on node skips the block disk", v1: tempDir, v2: bdfAddress, v2Enabled: "true",
+			v2DisabledOnNode: true, wantFS: true},
+		{name: "missing Kubernetes node", v1: tempDir, v2: bdfAddress, v2Enabled: "true", noKubeNode: true,
+			wantErr: "failed to check whether the V2 Data Engine is disabled on node"},
+		// The node is only looked up when a block-type disk would be created.
+		{name: "missing Kubernetes node ignored without V2 path", v1: tempDir, v2Enabled: "true", noKubeNode: true,
+			wantFS: true},
+		{name: "zero storage reserved percentage", v1: tempDir, reservedPct: "0", wantFS: true},
+		{name: "filesystem disk creation failure", v1: tempDir, v1IsFile: true, v2: bdfAddress, v2Enabled: "true",
+			wantErr: "failed to create default v1 disk for path"},
+		{name: "invalid storage reserved percentage", v1: tempDir, reservedPct: "invalid", wantErr: "invalid syntax"},
+		{name: "invalid V2 Data Engine setting", v1: tempDir, v2Enabled: "invalid", wantErr: "invalid syntax"},
+		{name: "V1 path ignored when V1 disabled", v1: tempDir, v1Enabled: "false"},
+		{name: "V2 only when V1 disabled", v1: tempDir, v2: bdfAddress, v1Enabled: "false", v2Enabled: "true",
+			wantBlock: bdfAddress},
+		{name: "both engines disabled creates no disk", v1: tempDir, v2: bdfAddress, v1Enabled: "false", v2Enabled: "false"},
+		// The reserved percentage is only read for the V1 disk.
+		{name: "invalid storage reserved percentage ignored when V1 disabled", v1: tempDir, v1Enabled: "false",
+			reservedPct: "invalid"},
+		{name: "invalid V1 Data Engine setting", v1: tempDir, v1Enabled: "invalid", wantErr: "invalid syntax"},
+		// A legacy single value that was not converted by the upgrade cannot be read per data engine.
+		{name: "unconverted legacy value", rawValue: "/mnt/disk", wantErr: "failed to parse JSON-formatted value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, _, indexer := newSettingTestDataStore(t, nil)
+
+			v1 := tc.v1
+			if v1 == tempDir {
+				v1 = t.TempDir()
+			}
+			if tc.v1IsFile {
+				v1 = filepath.Join(v1, "not-a-directory")
+				require.NoError(t, os.WriteFile(v1, nil, 0644))
+			}
+			dataPath := tc.rawValue
+			if dataPath == "" {
+				dataPath = defaultDataPathValue(t, v1, tc.v2)
+			}
+
+			addTestSettings(t, ds, indexer, map[types.SettingName]string{
+				types.SettingNameDefaultDataPath:                         dataPath,
+				types.SettingNameV1DataEngine:                            tc.v1Enabled,
+				types.SettingNameV2DataEngine:                            tc.v2Enabled,
+				types.SettingNameStorageReservedPercentageForDefaultDisk: tc.reservedPct,
+			})
+
+			kubeNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNodeName}}
+			if tc.v2DisabledOnNode {
+				kubeNode.Labels = map[string]string{types.NodeDisableV2DataEngineLabelKey: types.NodeDisableV2DataEngineLabelKeyTrue}
+			}
+			if tc.noKubeNode {
+				setTestKubeNodes(t, ds)
+			} else {
+				setTestKubeNodes(t, ds, kubeNode)
+			}
+
+			disks, err := ds.CreateDefaultDisks(testNodeName)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, disks)
+				return
+			}
+			require.NoError(t, err)
+
+			var fsDisks, blockDisks []longhorn.DiskSpec
+			for name, disk := range disks {
+				require.True(t, strings.HasPrefix(name, types.DefaultDiskPrefix), "disk name %v", name)
+				require.True(t, disk.AllowScheduling, "disk %v", name)
+				require.Equal(t, []string{}, disk.Tags, "disk %v", name)
+				switch disk.Type {
+				case longhorn.DiskTypeFilesystem:
+					fsDisks = append(fsDisks, disk)
+				case longhorn.DiskTypeBlock:
+					blockDisks = append(blockDisks, disk)
+				default:
+					t.Fatalf("unexpected disk type %v for disk %v", disk.Type, name)
+				}
+			}
+
+			if tc.wantFS {
+				require.Len(t, fsDisks, 1)
+				require.Equal(t, v1, fsDisks[0].Path)
+				require.Equal(t, longhorn.DiskDriverNone, fsDisks[0].DiskDriver)
+				require.DirExists(t, filepath.Join(v1, util.ReplicaDirectory))
+				if tc.reservedPct == "0" {
+					require.Zero(t, fsDisks[0].StorageReserved)
+				} else {
+					// Default storage-reserved-percentage-for-default-disk is 30.
+					require.Positive(t, fsDisks[0].StorageReserved)
+				}
+			} else {
+				require.Empty(t, fsDisks)
+				if v1 != "" {
+					require.NoDirExists(t, filepath.Join(v1, util.ReplicaDirectory))
+				}
+			}
+
+			if tc.wantBlock != "" {
+				require.Len(t, blockDisks, 1)
+				require.Equal(t, tc.wantBlock, blockDisks[0].Path)
+				require.Equal(t, longhorn.DiskDriverAuto, blockDisks[0].DiskDriver)
+				require.Zero(t, blockDisks[0].StorageReserved)
+			} else {
+				require.Empty(t, blockDisks)
+			}
+		})
+	}
 }
