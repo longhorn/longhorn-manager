@@ -521,7 +521,7 @@ func (v *volumeMutator) mutate(oldObj, newObj runtime.Object, moreLabels map[str
 		// allocate, the field is informational for them.
 		provisioningMode := longhorn.ProvisioningModeThin
 		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
-			provisioningMode = longhorn.ProvisioningModeThick
+			provisioningMode = types.DefaultLocalDataEngineProvisioningMode
 		}
 		patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/provisioningMode", "value": "%s"}`, provisioningMode))
 	}

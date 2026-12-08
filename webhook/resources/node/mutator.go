@@ -12,6 +12,7 @@ import (
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
 
 	"github.com/longhorn/longhorn-manager/datastore"
+	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/webhook/admission"
 	"github.com/longhorn/longhorn-manager/webhook/common"
 
@@ -105,7 +106,7 @@ func mutate(newObj runtime.Object) (admission.PatchOps, error) {
 				// allocate from.
 				provisioningMode := longhorn.ProvisioningModeThin
 				if disk.Type == longhorn.DiskTypeLVM {
-					provisioningMode = longhorn.ProvisioningModeThick
+					provisioningMode = types.DefaultLocalDataEngineProvisioningMode
 				}
 				patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/disks/%s/provisioningMode", "value": "%s"}`, name, provisioningMode))
 			}

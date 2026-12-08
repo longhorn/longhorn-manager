@@ -1730,6 +1730,18 @@ func IsDiskManagedByDiskService(diskType longhorn.DiskType) bool {
 	return diskType == longhorn.DiskTypeBlock || diskType == longhorn.DiskTypeLVM
 }
 
+// DefaultLocalDataEngineProvisioningMode is the provisioning mode the
+// mutating webhooks stamp on local volumes and LVM disks when the field is
+// empty; thick is what gives the local data engine its near direct disk
+// performance.
+const DefaultLocalDataEngineProvisioningMode = longhorn.ProvisioningModeThick
+
+// FrontendLocal is the instance frontend name of the local data engine,
+// aligned with the frontend names of the other engines. The replica LV is
+// exposed directly as a kernel block device, so no frontend process runs
+// behind it and the endpoint is the device path the instance manager reports.
+const FrontendLocal = "local-blockdev"
+
 func MergeStringMaps(baseMap, overwriteMap map[string]string) map[string]string {
 	result := map[string]string{}
 	for k, v := range baseMap {
