@@ -302,7 +302,9 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 			if disk.Type == longhorn.DiskTypeLVM && newDisk.Path != disk.Path {
 				return werror.NewInvalidError(fmt.Sprintf("update disk on node %v error: the path of LVM disk %v cannot change", newNode.Name, name), "")
 			}
-			if types.GetEffectiveDiskProvisioningMode(disk) != types.GetEffectiveDiskProvisioningMode(newDisk) {
+			// A disk created before the field existed carries "" until the
+			// mutator stamps the default on this write.
+			if disk.ProvisioningMode != "" && disk.ProvisioningMode != newDisk.ProvisioningMode {
 				return werror.NewInvalidError(fmt.Sprintf("update disk on node %v error: the provisioning mode of disk %v cannot change; remove the disk and add it again instead", newNode.Name, name), "")
 			}
 		}

@@ -939,22 +939,3 @@ func TestSplitLVMDiskPath(t *testing.T) {
 		}
 	}
 }
-
-func TestGetEffectiveVolumeProvisioningMode(t *testing.T) {
-	testCases := []struct {
-		dataEngine longhorn.DataEngineType
-		mode       longhorn.ProvisioningMode
-		want       longhorn.ProvisioningMode
-	}{
-		{longhorn.DataEngineTypeLocal, "", longhorn.ProvisioningModeThick},
-		{longhorn.DataEngineTypeV1, "", longhorn.ProvisioningModeThin},
-		{longhorn.DataEngineTypeV2, "", longhorn.ProvisioningModeThin},
-		{longhorn.DataEngineTypeLocal, longhorn.ProvisioningModeThin, longhorn.ProvisioningModeThin},
-		{longhorn.DataEngineTypeV1, longhorn.ProvisioningModeThin, longhorn.ProvisioningModeThin},
-	}
-	for _, tc := range testCases {
-		if got := GetEffectiveVolumeProvisioningMode(tc.dataEngine, tc.mode); got != tc.want {
-			t.Errorf("GetEffectiveVolumeProvisioningMode(%v, %q) = %v, want %v", tc.dataEngine, tc.mode, got, tc.want)
-		}
-	}
-}

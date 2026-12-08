@@ -4162,11 +4162,12 @@ func (s *TestSuite) TestCheckReplicaDiskPressuredSchedulableCandidatesSkipUnheal
 }
 
 func (s *TestSuite) TestReconcileLocalVolumeActualSize(c *C) {
+	// The volume mutating webhook stamps the provisioning mode of every local
+	// volume, so an empty mode does not occur.
 	tests := []struct {
 		mode     longhorn.ProvisioningMode
 		expected int64
 	}{
-		{mode: "", expected: TestVolumeSize},
 		{mode: longhorn.ProvisioningModeThick, expected: TestVolumeSize},
 		{mode: longhorn.ProvisioningModeThin, expected: 0},
 	}

@@ -1,6 +1,7 @@
 package v113xto1140
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -123,6 +124,7 @@ func TestUpgradeResourcesAnnotatesBackingImageManagerPods(t *testing.T) {
 			resourceMaps := map[string]any{
 				types.LonghornKindNode:                map[string]*longhorn.Node{node.Name: node},
 				types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{bim.Name: bim},
+				types.LonghornKindSetting:             map[string]*longhorn.Setting{},
 			}
 			require.NoError(t, UpgradeResources(bimUpgradeNamespace, nil, kube, resourceMaps))
 			checkPod := func() {
@@ -185,6 +187,7 @@ func TestUpgradeResourcesRetriesBackingImageManagerPodErrors(t *testing.T) {
 			resourceMaps := map[string]any{
 				types.LonghornKindNode:                map[string]*longhorn.Node{node.Name: node},
 				types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{bim.Name: bim},
+				types.LonghornKindSetting:             map[string]*longhorn.Setting{},
 			}
 			require.Error(t, UpgradeResources(bimUpgradeNamespace, nil, kube, resourceMaps))
 			actual, err := kube.CoreV1().Pods(bimUpgradeNamespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
@@ -200,4 +203,47 @@ func TestUpgradeResourcesRetriesBackingImageManagerPodErrors(t *testing.T) {
 
 func TestUpgradeResourcesRejectsNilCache(t *testing.T) {
 	require.ErrorContains(t, UpgradeResources(bimUpgradeNamespace, nil, nil, nil), "resourceMaps cannot be nil")
+}
+
+// TestUpgradeSettingsAddsLocalDataEngineKey pins the setting migration: a
+// data-engine-specific value customized before the local data engine existed
+// gains the local key with its default from the setting definition.
+func TestUpgradeSettingsAddsLocalDataEngineKey(t *testing.T) {
+	replicaCount := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultReplicaCount), Namespace: bimUpgradeNamespace},
+		Value:      `{"v1":"5","v2":"5"}`,
+	}
+	dataIntegrity := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameSnapshotDataIntegrity), Namespace: bimUpgradeNamespace},
+		Value:      `{"v1":"enabled","v2":"enabled"}`,
+	}
+	defaultedValue := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameEngineReplicaTimeout), Namespace: bimUpgradeNamespace},
+		Value:      "",
+	}
+	notEngineSpecific := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameUpgradeChecker), Namespace: bimUpgradeNamespace},
+		Value:      "false",
+	}
+	resourceMaps := map[string]any{
+		types.LonghornKindSetting: map[string]*longhorn.Setting{
+			replicaCount.Name:      replicaCount,
+			dataIntegrity.Name:     dataIntegrity,
+			defaultedValue.Name:    defaultedValue,
+			notEngineSpecific.Name: notEngineSpecific,
+		},
+	}
+
+	require.NoError(t, upgradeSettings(bimUpgradeNamespace, nil, resourceMaps))
+
+	asMap := func(value string) map[string]string {
+		t.Helper()
+		values := map[string]string{}
+		require.NoError(t, json.Unmarshal([]byte(value), &values))
+		return values
+	}
+	require.Equal(t, map[string]string{"v1": "5", "v2": "5", "local": "1"}, asMap(replicaCount.Value))
+	require.Equal(t, map[string]string{"v1": "enabled", "v2": "enabled", "local": "disabled"}, asMap(dataIntegrity.Value))
+	require.Empty(t, defaultedValue.Value)
+	require.Equal(t, "false", notEngineSpecific.Value)
 }

@@ -268,9 +268,8 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 		return err
 	}
 	// A volume created before the field existed carries "" until the mutator
-	// stamps the default on its next write, so compare effective modes.
-	oldProvisioningMode := types.GetEffectiveVolumeProvisioningMode(oldVolume.Spec.DataEngine, oldVolume.Spec.ProvisioningMode)
-	if newVolume.Spec.ProvisioningMode != oldProvisioningMode {
+	// stamps the default on this write.
+	if oldVolume.Spec.ProvisioningMode != "" && newVolume.Spec.ProvisioningMode != oldVolume.Spec.ProvisioningMode {
 		return werror.NewInvalidError("provisioning mode is immutable", "spec.provisioningMode")
 	}
 

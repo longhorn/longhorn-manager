@@ -1723,39 +1723,11 @@ func IsDataEngineLocal(dataEngine longhorn.DataEngineType) bool {
 	return dataEngine == longhorn.DataEngineTypeLocal
 }
 
-// GetEffectiveDiskProvisioningMode is the mode a disk allocates with when its
-// immutable provisioningMode field has not been stamped by the node webhook
-// yet: lvm disks default to thick, the other disk types allocate thin by
-// nature.
-func GetEffectiveDiskProvisioningMode(disk longhorn.DiskSpec) longhorn.ProvisioningMode {
-	if disk.ProvisioningMode != "" {
-		return disk.ProvisioningMode
-	}
-	if disk.Type == longhorn.DiskTypeLVM {
-		return longhorn.ProvisioningModeThick
-	}
-	return longhorn.ProvisioningModeThin
-}
-
 // IsDiskManagedByDiskService reports whether disks of the given type are
 // managed through the instance manager disk service (v2 block disks and local
 // LVM disks) instead of being read directly from the node filesystem.
 func IsDiskManagedByDiskService(diskType longhorn.DiskType) bool {
 	return diskType == longhorn.DiskTypeBlock || diskType == longhorn.DiskTypeLVM
-}
-
-// GetEffectiveVolumeProvisioningMode is the mode a volume allocates with when
-// its immutable provisioningMode field has not been stamped by the volume
-// webhook yet: thick for local volumes, thin for the other engines, where the
-// field is informational and nothing schedules or validates on it.
-func GetEffectiveVolumeProvisioningMode(dataEngine longhorn.DataEngineType, mode longhorn.ProvisioningMode) longhorn.ProvisioningMode {
-	if mode != "" {
-		return mode
-	}
-	if IsDataEngineLocal(dataEngine) {
-		return longhorn.ProvisioningModeThick
-	}
-	return longhorn.ProvisioningModeThin
 }
 
 func MergeStringMaps(baseMap, overwriteMap map[string]string) map[string]string {

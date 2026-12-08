@@ -1374,8 +1374,8 @@ func (rcs *ReplicaScheduler) IsDiskEligibleForVolume(diskSpec longhorn.DiskSpec,
 	// A local volume allocates thick or thin LVs, and a disk's volume group
 	// holds LVs of its own immutable mode only.
 	if isLocalEngineLVMDisk {
-		volumeMode := types.GetEffectiveVolumeProvisioningMode(volume.Spec.DataEngine, volume.Spec.ProvisioningMode)
-		diskMode := types.GetEffectiveDiskProvisioningMode(diskSpec)
+		volumeMode := volume.Spec.ProvisioningMode
+		diskMode := diskSpec.ProvisioningMode
 		if volumeMode != diskMode {
 			return false, longhorn.ErrorReplicaScheduleDiskUnavailable,
 				fmt.Sprintf("a %v provisioned volume cannot use the %v provisioned disk", volumeMode, diskMode)
@@ -1660,7 +1660,8 @@ func (rcs *ReplicaScheduler) GetDiskSchedulingInfo(disk longhorn.DiskSpec, diskS
 	}
 	// A thick LVM disk fully allocates every LV, so over-provisioning beyond
 	// its real capacity can never be satisfied.
-	if disk.Type == longhorn.DiskTypeLVM && types.GetEffectiveDiskProvisioningMode(disk) == longhorn.ProvisioningModeThick && overProvisioningPercentage > 100 {
+	if disk.Type == longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick && overProvisioningPercentage > 100 {
+		logrus.Debugf("Capping the over-provisioning percentage from %v to 100 for thick LVM disk %v", overProvisioningPercentage, diskStatus.DiskUUID)
 		overProvisioningPercentage = 100
 	}
 	info := &DiskSchedulingInfo{

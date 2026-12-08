@@ -240,8 +240,7 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 				oldNode.Spec.Disks["disk-1"] = oldDisk
 
 				newDisk := oldDisk
-				// The empty mode is the type default, thick for an lvm disk,
-				// so clearing a thin disk's mode is a change.
+				// Clearing a stamped mode is a change.
 				newDisk.ProvisioningMode = ""
 				newNode.Spec.Disks["disk-1"] = newDisk
 			},

@@ -3573,7 +3573,7 @@ func (c *VolumeController) reconcileVolumeSize(v *longhorn.Volume, e *longhorn.E
 	log := getLoggerForVolume(c.logger, v)
 
 	if types.IsDataEngineLocal(v.Spec.DataEngine) {
-		if types.GetEffectiveVolumeProvisioningMode(v.Spec.DataEngine, v.Spec.ProvisioningMode) == longhorn.ProvisioningModeThick {
+		if v.Spec.ProvisioningMode == longhorn.ProvisioningModeThick {
 			v.Status.ActualSize = v.Spec.Size
 		} else {
 			// TODO: Report the unique physical chunks used by the thin head and

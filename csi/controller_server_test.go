@@ -282,7 +282,7 @@ func TestGetCapacity(t *testing.T) {
 			},
 		},
 		{
-			testName:                   "local engine without provisioning mode defaults to thick and caps over-provisioning at 100%",
+			testName:                   "local engine without a storage class provisioning mode defaults to thick and caps over-provisioning at 100%",
 			overProvisioningPercentage: "200",
 			node:                       newNode("node-0", "storage", "", true, true, true, false),
 			dataEngine:                 "local",
@@ -577,6 +577,12 @@ func thinDisk(d *disk) *disk {
 }
 
 func newDiskWithType(storageMaximum, storageReserved, storageScheduled int64, tags string, diskType longhorn.DiskType, isCondOk, allowScheduling, evictionRequested bool) *disk {
+	// The node mutating webhook stamps every disk's provisioning mode, thick
+	// for lvm disks and thin for the others.
+	provisioningMode := longhorn.ProvisioningModeThin
+	if diskType == longhorn.DiskTypeLVM {
+		provisioningMode = longhorn.ProvisioningModeThick
+	}
 	disk := &disk{
 		spec: longhorn.DiskSpec{
 			Type:              diskType,
@@ -584,6 +590,7 @@ func newDiskWithType(storageMaximum, storageReserved, storageScheduled int64, ta
 			Tags:              strings.Split(tags, ","),
 			AllowScheduling:   allowScheduling,
 			EvictionRequested: evictionRequested,
+			ProvisioningMode:  provisioningMode,
 		},
 		status: longhorn.DiskStatus{
 			StorageMaximum:   storageMaximum,

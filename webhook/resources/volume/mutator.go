@@ -517,8 +517,13 @@ func (v *volumeMutator) mutate(oldObj, newObj runtime.Object, moreLabels map[str
 		patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/dataEngine", "value": "%s"}`, longhorn.DataEngineTypeV1))
 	}
 	if volume.Spec.ProvisioningMode == "" {
-		patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/provisioningMode", "value": "%s"}`,
-			types.GetEffectiveVolumeProvisioningMode(volume.Spec.DataEngine, "")))
+		// Thick for local volumes; thin matches how the other engines
+		// allocate, the field is informational for them.
+		provisioningMode := longhorn.ProvisioningModeThin
+		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
+			provisioningMode = longhorn.ProvisioningModeThick
+		}
+		patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/provisioningMode", "value": "%s"}`, provisioningMode))
 	}
 	if string(volume.Spec.FreezeFilesystemForSnapshot) == "" {
 		patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/freezeFilesystemForSnapshot", "value": "%s"}`, longhorn.FreezeFilesystemForSnapshotDefault))

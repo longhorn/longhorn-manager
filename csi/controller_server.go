@@ -861,7 +861,7 @@ func (cs *ControllerServer) GetCapacity(ctx context.Context, req *csi.GetCapacit
 			validDisk := (dataEngine == longhorn.DataEngineTypeV1 && diskStatus.Type == longhorn.DiskTypeFilesystem) ||
 				(dataEngine == longhorn.DataEngineTypeV2 && diskStatus.Type == longhorn.DiskTypeBlock) ||
 				(dataEngine == longhorn.DataEngineTypeLocal && diskStatus.Type == longhorn.DiskTypeLVM &&
-					types.GetEffectiveDiskProvisioningMode(diskSpec) == scProvisioningMode)
+					diskSpec.ProvisioningMode == scProvisioningMode)
 
 			if validDisk {
 				maximumVolumeSize = max(maximumVolumeSize, storageSchedulable)
