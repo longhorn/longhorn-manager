@@ -34,9 +34,11 @@ const (
 	// From `maximumChainLength` in longhorn-engine/pkg/replica/replica.go
 	MaxSnapshotNum = 250
 
-	DefaultMinNumberOfCopies = 3
-
+	DefaultMinNumberOfCopies            = 3
 	DefaultRWXVolumeNumberOfConnections = 4
+
+	// DefaultDiskDataPathV1 is the V1 default disk path, also used when the V1 value of default-data-path is empty.
+	DefaultDiskDataPathV1 = "/var/lib/longhorn/"
 
 	DefaultBackupstorePollInterval = 300 * time.Second
 
@@ -595,14 +597,16 @@ var (
 	}
 
 	SettingDefinitionDefaultDataPath = SettingDefinition{
-		DisplayName:        "Default Data Path",
-		Description:        "Default path to use for storing data on a host. An absolute directory path indicates a filesystem-type disk used by the V1 Data Engine, while a path to a block device indicates a block-type disk used by the V2 Data Engine.",
+		DisplayName: "Default Data Path",
+		Description: "Default path to use for storing data on a host, specified per data engine. " +
+			"The V1 value is an absolute directory path for a filesystem-type disk; if empty, /var/lib/longhorn/ is used. " +
+			"The V2 value is a block device path or a PCI BDF address for a block-type disk; if empty, no block-type disk is created, and V2 volumes require a block-type disk to be added manually.",
 		Category:           SettingCategoryGeneral,
 		Type:               SettingTypeString,
 		Required:           true,
 		ReadOnly:           false,
-		DataEngineSpecific: false,
-		Default:            "/var/lib/longhorn/",
+		DataEngineSpecific: true,
+		Default:            fmt.Sprintf("{%q:%q,%q:%q}", longhorn.DataEngineTypeV1, DefaultDiskDataPathV1, longhorn.DataEngineTypeV2, ""),
 	}
 
 	SettingDefinitionDefaultEngineImage = SettingDefinition{
@@ -3006,6 +3010,11 @@ func validateSettingString(name SettingName, definition SettingDefinition, value
 	var values map[longhorn.DataEngineType]any
 	var defaultValues map[longhorn.DataEngineType]any
 
+	value, err = PrepareSettingValue(name, value)
+	if err != nil {
+		return errors.Wrapf(err, "failed to prepare values for setting %s", definition.DisplayName)
+	}
+
 	if definition.DataEngineSpecific && IsJSONFormat(strings.TrimSpace(value)) {
 		values, err = ParseDataEngineSpecificSetting(definition, value)
 	} else {
@@ -3038,7 +3047,7 @@ func validateSettingString(name SettingName, definition SettingDefinition, value
 		}
 	}
 
-	for _, raw := range values {
+	for dataEngine, raw := range values {
 		strValue, ok := raw.(string)
 		if !ok {
 			return fmt.Errorf("expected string value but got %T", raw)
@@ -3101,6 +3110,10 @@ func validateSettingString(name SettingName, definition SettingDefinition, value
 
 		case SettingNameDataEngineCPUMask:
 			if _, err := NormalizeCPUMask(strValue); err != nil {
+				return errors.Wrapf(err, "the value of %v is invalid", name)
+			}
+		case SettingNameDefaultDataPath:
+			if err := ValidateDefaultDataPath(dataEngine, strValue); err != nil {
 				return errors.Wrapf(err, "the value of %v is invalid", name)
 			}
 		}

@@ -1,6 +1,7 @@
 package types
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -626,26 +627,28 @@ func (s *TestSuite) TestIsBDF(c *C) {
 	}
 }
 
-func (s *TestSuite) TestCreateDefaultDiskWithBlockDiskPath(c *C) {
+func (s *TestSuite) TestCreateDefaultBlockDisk(c *C) {
 	testCases := map[string]string{
 		"bdf":        "0000:00:1f.0",
 		"disk by id": "/dev/disk/by-id/scsi-36001405b8f1e2d3c4b5a697887766554",
+		// Exists on the host but is not a device; the path must not be probed.
+		"non-device under /dev": "/dev/fd",
 	}
 
 	for testName, dataPath := range testCases {
-		disks, err := CreateDefaultDisk(dataPath, 30)
-		c.Assert(err, IsNil, Commentf(TestErrErrorFmt, testName, err))
-		c.Assert(disks, HasLen, 1, Commentf(TestErrResultFmt, testName))
+		diskName, disk := CreateDefaultBlockDisk(dataPath)
+		c.Assert(strings.HasPrefix(diskName, DefaultDiskPrefix), Equals, true, Commentf(TestErrResultFmt, testName))
+		c.Assert(disk, DeepEquals, longhorn.DiskSpec{
+			Type:            longhorn.DiskTypeBlock,
+			Path:            dataPath,
+			DiskDriver:      longhorn.DiskDriverAuto,
+			AllowScheduling: true,
+			StorageReserved: 0,
+			Tags:            []string{},
+		}, Commentf(TestErrResultFmt, testName))
 
-		for diskName, disk := range disks {
-			c.Assert(strings.HasPrefix(diskName, DefaultDiskPrefix), Equals, true, Commentf(TestErrResultFmt, testName))
-			c.Assert(disk.Type, Equals, longhorn.DiskTypeBlock, Commentf(TestErrResultFmt, testName))
-			c.Assert(disk.Path, Equals, dataPath, Commentf(TestErrResultFmt, testName))
-			c.Assert(disk.DiskDriver, Equals, longhorn.DiskDriverAuto, Commentf(TestErrResultFmt, testName))
-			c.Assert(disk.AllowScheduling, Equals, true, Commentf(TestErrResultFmt, testName))
-			c.Assert(disk.StorageReserved, Equals, int64(0), Commentf(TestErrResultFmt, testName))
-			c.Assert(disk.Tags, DeepEquals, []string{}, Commentf(TestErrResultFmt, testName))
-		}
+		otherName, _ := CreateDefaultBlockDisk(dataPath)
+		c.Assert(otherName, Not(Equals), diskName, Commentf("disk names must be unique: %v", testName))
 	}
 }
 
@@ -845,4 +848,125 @@ func (s *TestSuite) TestIobufPoolSizeSettingDefinitions(c *C) {
 
 	// The default must stay above the SPDK built-in default so that new pods always carry the flag.
 	c.Assert(DefaultIobufLargePoolSize > BuiltinIobufLargePoolSize, Equals, true)
+}
+
+func unmarshalDefaultDataPath(c *C, value string) map[longhorn.DataEngineType]string {
+	paths := map[longhorn.DataEngineType]string{}
+	c.Assert(json.Unmarshal([]byte(value), &paths), IsNil, Commentf("value %q is not JSON", value))
+	return paths
+}
+
+func (s *TestSuite) TestIsBlockDevicePathFormat(c *C) {
+	testCases := map[string]struct {
+		path     string
+		expected bool
+	}{
+		"device path":         {path: "/dev/sdb", expected: true},
+		"device path by id":   {path: "/dev/disk/by-id/nvme-1", expected: true},
+		"device path doubled": {path: "/dev//sdb", expected: true},
+		"BDF address":         {path: "0000:00:1e.0", expected: true},
+		"escapes /dev":        {path: "/dev/../mnt", expected: false},
+		"directory":           {path: "/var/lib/longhorn/", expected: false},
+		"relative dev":        {path: "dev/sdb", expected: false},
+		"empty":               {path: "", expected: false},
+	}
+
+	for name, tc := range testCases {
+		c.Assert(IsBlockDevicePathFormat(tc.path), Equals, tc.expected, Commentf(TestErrResultFmt, name))
+	}
+}
+
+func (s *TestSuite) TestConvertDefaultDataPathSingleValue(c *C) {
+	testCases := map[string]struct {
+		value  string
+		wantV1 string
+		wantV2 string
+	}{
+		"empty keeps both paths empty":        {value: ""},
+		"blank keeps both paths empty":        {value: "  "},
+		"default directory":                   {value: DefaultDiskDataPathV1, wantV1: DefaultDiskDataPathV1},
+		"custom directory":                    {value: "/mnt/disk", wantV1: "/mnt/disk"},
+		"custom directory with spaces":        {value: " /mnt/disk ", wantV1: "/mnt/disk"},
+		"device path becomes the V2 path":     {value: "/dev/sdb", wantV2: "/dev/sdb"},
+		"BDF address becomes the V2 path":     {value: "0000:00:1e.0", wantV2: "0000:00:1e.0"},
+		"device path with spaces is trimmed":  {value: " /dev/sdb\n", wantV2: "/dev/sdb"},
+		"escaped device path is a directory":  {value: "/dev/../mnt", wantV1: "/dev/../mnt"},
+		"device path by id becomes V2 path":   {value: "/dev/disk/by-id/nvme-1", wantV2: "/dev/disk/by-id/nvme-1"},
+		"relative device path is a directory": {value: "dev/sdb", wantV1: "dev/sdb"},
+	}
+
+	for name, tc := range testCases {
+		result, err := ConvertDefaultDataPathSingleValue(tc.value)
+		c.Assert(err, IsNil, Commentf(TestErrErrorFmt, name, err))
+		c.Assert(unmarshalDefaultDataPath(c, result), DeepEquals, map[longhorn.DataEngineType]string{
+			longhorn.DataEngineTypeV1: tc.wantV1,
+			longhorn.DataEngineTypeV2: tc.wantV2,
+		}, Commentf(TestErrResultFmt, name))
+	}
+
+	// JSON values are already data-engine-specific and must be returned unchanged,
+	// so re-running the conversion (upgrade retries, every mutator call) is a no-op.
+	for _, value := range []string{
+		`{"v1":"/mnt/disk","v2":"/dev/sdb"}`,
+		`{"v1":"","v2":""}`,
+		`{"v2":"/dev/sdb","v1":""}`,
+	} {
+		result, err := ConvertDefaultDataPathSingleValue(value)
+		c.Assert(err, IsNil, Commentf(TestErrErrorFmt, value, err))
+		c.Assert(result, Equals, value, Commentf(TestErrResultFmt, value))
+
+		again, err := ConvertDefaultDataPathSingleValue(result)
+		c.Assert(err, IsNil, Commentf(TestErrErrorFmt, value, err))
+		c.Assert(again, Equals, value, Commentf(TestErrResultFmt, value))
+	}
+}
+
+func (s *TestSuite) TestPrepareSettingValue(c *C) {
+	result, err := PrepareSettingValue(SettingNameDefaultDataPath, "/dev/sdb")
+	c.Assert(err, IsNil)
+	c.Assert(unmarshalDefaultDataPath(c, result), DeepEquals, map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1: "",
+		longhorn.DataEngineTypeV2: "/dev/sdb",
+	})
+
+	// Other settings keep the generic broadcast semantics, so their value is untouched.
+	for _, name := range []SettingName{SettingNameTaintToleration, SettingNameDataEngineLogLevel} {
+		result, err := PrepareSettingValue(name, "/dev/sdb")
+		c.Assert(err, IsNil)
+		c.Assert(result, Equals, "/dev/sdb", Commentf("setting %v", name))
+	}
+}
+
+func (s *TestSuite) TestValidateDefaultDataPathSetting(c *C) {
+	testCases := map[string]struct {
+		value      string
+		wantErrMsg string
+	}{
+		"definition default":          {value: SettingDefinitionDefaultDataPath.Default},
+		"V1 directory and V2 device":  {value: `{"v1":"/mnt/disk","v2":"/dev/sdb"}`},
+		"V1 directory and V2 BDF":     {value: `{"v1":"/mnt/disk","v2":"0000:00:1e.0"}`},
+		"V2 only":                     {value: `{"v1":"","v2":"/dev/sdb"}`},
+		"both empty":                  {value: `{"v1":"","v2":""}`},
+		"legacy directory":            {value: "/mnt/disk"},
+		"legacy device path":          {value: "/dev/sdb"},
+		"legacy BDF address":          {value: "0000:00:1e.0"},
+		"legacy empty value":          {value: "", wantErrMsg: "shouldn't be empty"},
+		"V1 device path":              {value: `{"v1":"/dev/sdb","v2":""}`, wantErrMsg: "must be a directory"},
+		"V1 BDF address":              {value: `{"v1":"0000:00:1e.0","v2":""}`, wantErrMsg: "must be a directory"},
+		"V2 directory":                {value: `{"v1":"/mnt/disk","v2":"/mnt/other"}`, wantErrMsg: "must be empty or a block device"},
+		"missing V2 key":              {value: `{"v1":"/mnt/disk"}`, wantErrMsg: "mismatched data engines"},
+		"unsupported data engine key": {value: `{"v1":"/mnt/disk","v3":""}`, wantErrMsg: "not supported"},
+		"extra data engine key":       {value: `{"v1":"/mnt/disk","v2":"","v3":""}`, wantErrMsg: "mismatched data engines"},
+	}
+
+	for name, tc := range testCases {
+		err := ValidateSetting(string(SettingNameDefaultDataPath), tc.value)
+		if tc.wantErrMsg == "" {
+			c.Assert(err, IsNil, Commentf(TestErrErrorFmt, name, err))
+			continue
+		}
+		c.Assert(err, NotNil, Commentf("Expected error for test case: %s", name))
+		c.Assert(strings.Contains(err.Error(), tc.wantErrMsg), Equals, true,
+			Commentf("test case %s: error %q does not contain %q", name, err.Error(), tc.wantErrMsg))
+	}
 }
