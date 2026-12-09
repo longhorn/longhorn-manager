@@ -1764,7 +1764,7 @@ func getCurrentNodesAndZones(replicas map[string]*longhorn.Replica, nodeInfo map
 		}
 
 		if node, ok := nodeInfo[r.Spec.NodeID]; ok {
-			if r.Spec.EvictionRequested {
+			if isReplicaEvictionStillRequested(r, node) {
 				if _, ok := usedNodes[r.Spec.NodeID]; !ok {
 					// This is an evicting replica on a thus far unused node. We won't change this again unless we
 					// find a non-evicting replica on this node.
@@ -1788,6 +1788,27 @@ func getCurrentNodesAndZones(replicas map[string]*longhorn.Replica, nodeInfo map
 	}
 
 	return usedNodes, usedZones, onlyEvictingNodes, onlyEvictingZones
+}
+
+// isReplicaEvictionStillRequested returns true only if the replica is flagged for eviction and its node or disk still
+// requests eviction. The node controller clears replica.Spec.EvictionRequested asynchronously, so the flag can be
+// stale right after an eviction is cancelled. Trusting a stale flag would let the scheduler reuse the node, and even
+// the same disk, for a new replica despite hard node anti-affinity.
+// Ref: https://github.com/longhorn/longhorn/issues/14208
+func isReplicaEvictionStillRequested(r *longhorn.Replica, node *longhorn.Node) bool {
+	if !r.Spec.EvictionRequested {
+		return false
+	}
+	if node.Spec.EvictionRequested {
+		return true
+	}
+	for diskName, diskStatus := range node.Status.DiskStatus {
+		if diskStatus == nil || diskStatus.DiskUUID != r.Spec.DiskID {
+			continue
+		}
+		return node.Spec.Disks[diskName].EvictionRequested
+	}
+	return false
 }
 
 // timeToReplacementReplica returns the amount of time until Longhorn should create a new replica for a degraded volume,

@@ -16,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 
+	"github.com/longhorn/backupstore"
+
 	lhtypes "github.com/longhorn/go-common-libs/types"
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
@@ -170,6 +172,10 @@ func (v *volumeValidator) Create(request *admission.Request, newObj runtime.Obje
 	}
 
 	if err := verifyVolumeDataSource(v.ds, volume); err != nil {
+		return err
+	}
+
+	if err := v.validateRestoreEncryption(volume); err != nil {
 		return err
 	}
 
@@ -1072,6 +1078,32 @@ func validateNoNewRecurringJobLabels(oldVolume, newVolume *longhorn.Volume) erro
 				return werror.NewInvalidError("cannot add recurring jobs to legacy linked-clone volumes (pre-entrypoint architecture)", "metadata.labels")
 			}
 		}
+	}
+	return nil
+}
+
+// validateRestoreEncryption rejects restoring a backup of an encrypted volume to an
+// unencrypted volume. The backup data contains the LUKS2 header, so it is larger than
+// the restored volume and cannot be decrypted without the key, and the restoration
+// would never complete.
+func (v *volumeValidator) validateRestoreEncryption(vol *longhorn.Volume) error {
+	if vol.Spec.FromBackup == "" || vol.Spec.Encrypted {
+		return nil
+	}
+
+	bName, _, _, err := backupstore.DecodeBackupURL(vol.Spec.FromBackup)
+	if err != nil {
+		return werror.NewInvalidError(errors.Wrapf(err, "failed to get backup name from backup URL %v", vol.Spec.FromBackup).Error(), "spec.fromBackup")
+	}
+	backup, err := v.ds.GetBackupRO(bName)
+	if err != nil {
+		return werror.NewInvalidError(errors.Wrapf(err, "failed to get backup %v", bName).Error(), "spec.fromBackup")
+	}
+
+	if backup.Status.Labels[types.LonghornLabelVolumeEncrypted] == types.LonghornLabelValueEnabled {
+		return werror.NewInvalidError(fmt.Sprintf(
+			"cannot restore backup %v of an encrypted volume to unencrypted volume %v: the restored volume must be encrypted",
+			bName, vol.Name), "spec.encrypted")
 	}
 	return nil
 }
