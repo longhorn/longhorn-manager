@@ -920,6 +920,25 @@ func (s *TestSuite) TestIobufPoolSizeSettingDefinitions(c *C) {
 	c.Assert(DefaultIobufLargePoolSize > BuiltinIobufLargePoolSize, Equals, true)
 }
 
+func (s *TestSuite) TestGetCNINetworkFromAnnotation(c *C) {
+	annotation := CreateCniAnnotation(CniNetwork{Name: "kube-system/rwx-net-a", Interface: EndpointNetworkInterface})
+
+	network, err := GetCNINetworkFromAnnotation(annotation, EndpointNetworkInterface)
+	c.Assert(err, IsNil)
+	c.Assert(network, Equals, "kube-system/rwx-net-a")
+
+	network, err = GetCNINetworkFromAnnotation(annotation, StorageNetworkInterface)
+	c.Assert(err, IsNil)
+	c.Assert(network, Equals, CniNetworkNone)
+
+	network, err = GetCNINetworkFromAnnotation("", EndpointNetworkInterface)
+	c.Assert(err, IsNil)
+	c.Assert(network, Equals, CniNetworkNone)
+
+	_, err = GetCNINetworkFromAnnotation("not-json", EndpointNetworkInterface)
+	c.Assert(err, NotNil)
+}
+
 func unmarshalDefaultDataPath(c *C, value string) map[longhorn.DataEngineType]string {
 	paths := map[longhorn.DataEngineType]string{}
 	c.Assert(json.Unmarshal([]byte(value), &paths), IsNil, Commentf("value %q is not JSON", value))
