@@ -108,10 +108,20 @@ func (n *nodeValidator) Create(request *admission.Request, newObj runtime.Object
 	return nil
 }
 
-// validateLVMDiskDevices rejects a block device listed by more than one LVM
-// disk, or twice by one: a device belongs to exactly one volume group.
+// validateLVMDiskDevices rejects a block device that another disk already
+// uses, whatever its type: creating the volume group would overwrite the
+// device in place, e.g. an SPDK superblock of a block disk. It also rejects a
+// device listed by more than one LVM disk, or twice by one: a device belongs
+// to exactly one volume group.
 func validateLVMDiskDevices(disks map[string]longhorn.DiskSpec) error {
 	owners := map[string]string{}
+	for _, name := range util.GetSortedKeysFromMap(disks) {
+		disk := disks[name]
+		if disk.Type == longhorn.DiskTypeLVM {
+			continue
+		}
+		owners[filepath.Clean(disk.Path)] = name
+	}
 	for _, name := range util.GetSortedKeysFromMap(disks) {
 		disk := disks[name]
 		if disk.Type != longhorn.DiskTypeLVM {
@@ -119,6 +129,9 @@ func validateLVMDiskDevices(disks map[string]longhorn.DiskSpec) error {
 		}
 		for _, device := range types.SplitLVMDiskPath(disk.Path) {
 			if owner, listed := owners[device]; listed {
+				if disks[owner].Type != longhorn.DiskTypeLVM {
+					return fmt.Errorf("device %v of LVM disk %v is already the path of %v disk %v", device, name, disks[owner].Type, owner)
+				}
 				return fmt.Errorf("device %v is listed by LVM disks %v and %v; a device belongs to one volume group", device, owner, name)
 			}
 			owners[device] = name
