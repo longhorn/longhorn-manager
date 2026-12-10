@@ -177,12 +177,11 @@ type DiskSpec struct {
 	// +kubebuilder:validation:Enum="";auto;aio;nvme
 	// +optional
 	DiskDriver DiskDriver `json:"diskDriver"`
-	// ProvisioningMode is the immutable allocation mode of the disk's
-	// storage: thick (the default for lvm disks) or thin. A thin lvm disk's
-	// volume group carries the thin pool its replicas allocate from, and
-	// local volumes are scheduled onto disks of their own mode. For
-	// filesystem and block disks the field is informational and defaults to
-	// thin, matching how those data engines allocate.
+	// ProvisioningMode is the immutable allocation mode of an lvm disk's
+	// storage: thick (the default) or thin. A thin lvm disk's volume group
+	// carries the thin pool its replicas allocate from, and local volumes
+	// are scheduled onto disks of their own mode.
+	// It is empty for filesystem and block disks.
 	// +optional
 	ProvisioningMode ProvisioningMode `json:"provisioningMode,omitempty"`
 	// +optional

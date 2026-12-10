@@ -247,6 +247,41 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 			expectedErrorMsg: "provisioning mode of disk disk-1 cannot change",
 		},
 		{
+			name:            "requesting eviction of an lvm disk is rejected",
+			kubeNodeExists:  true,
+			disksSynced:     true,
+			localDataEngine: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				lvmDisk := oldNode.Spec.Disks["disk-1"]
+				lvmDisk.Type = longhorn.DiskTypeLVM
+				oldNode.Spec.Disks["disk-1"] = lvmDisk
+
+				lvmDisk.AllowScheduling = false
+				lvmDisk.EvictionRequested = true
+				newNode.Spec.Disks["disk-1"] = lvmDisk
+			},
+			expectedErrorMsg: "cannot be evicted",
+		},
+		{
+			name:            "an lvm disk whose stored spec already requests eviction can still be updated",
+			kubeNodeExists:  true,
+			disksSynced:     true,
+			localDataEngine: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				lvmDisk := oldNode.Spec.Disks["disk-1"]
+				lvmDisk.Type = longhorn.DiskTypeLVM
+				lvmDisk.AllowScheduling = false
+				lvmDisk.EvictionRequested = true
+				oldNode.Spec.Disks["disk-1"] = lvmDisk
+
+				newNode.Spec.Disks["disk-1"] = lvmDisk
+				if newNode.Annotations == nil {
+					newNode.Annotations = make(map[string]string)
+				}
+				newNode.Annotations["example.com/test-annotation"] = "updated-value"
+			},
+		},
+		{
 			name:           "thick provisioning mode on a non-lvm disk is rejected",
 			kubeNodeExists: true,
 			disksSynced:    true,

@@ -805,14 +805,16 @@ func (cs *ControllerServer) GetCapacity(ctx context.Context, req *csi.GetCapacit
 	if dataEngineType, ok := scParameters["dataEngine"]; ok {
 		dataEngine = longhorn.DataEngineType(dataEngineType)
 	}
-	scProvisioningMode := longhorn.ProvisioningModeThick
-	if mode, ok := scParameters["provisioningMode"]; ok && mode != "" {
-		scProvisioningMode = longhorn.ProvisioningMode(mode)
-		if scProvisioningMode != longhorn.ProvisioningModeThick && scProvisioningMode != longhorn.ProvisioningModeThin {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid provisioningMode parameter %q", mode)
-		}
-	}
+	// Only the local engine consumes the provisioning mode, so the parameter
+	// is not even validated for the others.
+	scProvisioningMode := types.DefaultLocalDataEngineProvisioningMode
 	if types.IsDataEngineLocal(dataEngine) {
+		if mode, ok := scParameters["provisioningMode"]; ok && mode != "" {
+			scProvisioningMode = longhorn.ProvisioningMode(mode)
+			if scProvisioningMode != longhorn.ProvisioningModeThick && scProvisioningMode != longhorn.ProvisioningModeThin {
+				return nil, status.Errorf(codes.InvalidArgument, "invalid provisioningMode parameter %q", mode)
+			}
+		}
 		// Thick mode does not support over-provisioning, so it is capped at 100%.
 		if scProvisioningMode == longhorn.ProvisioningModeThick && overProvisioningPercentage > 100 {
 			overProvisioningPercentage = 100

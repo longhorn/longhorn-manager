@@ -4320,8 +4320,18 @@ func (s *TestSuite) TestLocalVolumeNeverReplacesOrEvictsReplica(c *C) {
 
 	err = vc.replenishReplicas(v, e, rs, "")
 	c.Assert(err, IsNil)
+	fakeRecorder := record.NewFakeRecorder(10)
+	vc.eventRecorder = fakeRecorder
 	err = vc.EvictReplicas(v, e, rs, 0)
 	c.Assert(err, IsNil)
+
+	// The refused eviction must be surfaced, not silently ignored.
+	select {
+	case event := <-fakeRecorder.Events:
+		c.Assert(event, Matches, ".*Warning.*cannot be evicted.*")
+	default:
+		c.Fatal("expected a warning event for the refused local replica eviction")
+	}
 
 	// Neither reused as a rebuilding replica ...
 	c.Assert(r.Spec.FailedAt, Equals, failedAt)

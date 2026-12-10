@@ -1967,19 +1967,17 @@ func (nc *NodeController) deleteDisk(nodeName string, diskType longhorn.DiskType
 func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) error {
 	nc.logger.Info("Cleaning up disks before node deletion")
 
-	if _, settingExist := types.GetSettingDefinition(types.SettingNameV2DataEngine); !settingExist {
-		nc.logger.Info("Skipping disk cleanup as v2 data engine setting not exist")
-		return nil
+	v2DataEngineEnabled := false
+	if _, settingExist := types.GetSettingDefinition(types.SettingNameV2DataEngine); settingExist {
+		enabled, err := nc.ds.GetSettingAsBool(types.SettingNameV2DataEngine)
+		if err != nil {
+			return errors.Wrapf(err, "failed to get v2 data engine setting")
+		}
+		v2DataEngineEnabled = enabled
 	}
-
-	v2DataEngineEnabled, err := nc.ds.GetSettingAsBool(types.SettingNameV2DataEngine)
+	localDataEngineEnabled, err := nc.ds.GetSettingAsBool(types.SettingNameLocalDataEngine)
 	if err != nil {
-		return errors.Wrapf(err, "failed to get v2 data engine setting")
-	}
-
-	if !v2DataEngineEnabled {
-		nc.logger.Info("Skipping disk cleanup as v2 data engine is not enabled")
-		return nil
+		return errors.Wrapf(err, "failed to get local data engine setting")
 	}
 
 	errs := multierr.NewMultiError()
@@ -1989,11 +1987,22 @@ func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) er
 		if diskStatus == nil {
 			continue
 		}
-		nc.logger.Infof("Cleaning up disk %s", diskName)
-		// Skip non-SPDK disks
-		if diskStatus.Type != longhorn.DiskTypeBlock {
+		// Only disks owned by a disk service hold state (an SPDK disk, or the
+		// volume group of an lvm disk) that the node deletion must release,
+		// and releasing it needs the matching engine's instance manager.
+		switch diskStatus.Type {
+		case longhorn.DiskTypeBlock:
+			if !v2DataEngineEnabled {
+				continue
+			}
+		case longhorn.DiskTypeLVM:
+			if !localDataEngineEnabled {
+				continue
+			}
+		default:
 			continue
 		}
+		nc.logger.Infof("Cleaning up disk %s", diskName)
 
 		if diskStatus.DiskDriver == longhorn.DiskDriverNone && diskStatus.DiskPath == "" {
 			continue
@@ -2003,8 +2012,8 @@ func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) er
 		//   diskName:        default-disk-block-1
 		//   diskStatus.Name: default-disk-block-1n1
 		if err := nc.deleteDisk(node.Name, diskStatus.Type, diskName, diskStatus.DiskUUID, diskStatus.DiskPath, string(diskStatus.DiskDriver)); err != nil {
-			nc.logger.WithError(err).Errorf("Failed to delete SPDK disk %v during node cleanup", diskStatus.DiskName)
-			errs.Append("errors", errors.Wrapf(err, "failed to delete SPDK disk %v during node cleanup", diskStatus.DiskName))
+			nc.logger.WithError(err).Errorf("Failed to delete %v disk %v during node cleanup", diskStatus.Type, diskStatus.DiskName)
+			errs.Append("errors", errors.Wrapf(err, "failed to delete %v disk %v during node cleanup", diskStatus.Type, diskStatus.DiskName))
 			continue
 		}
 	}

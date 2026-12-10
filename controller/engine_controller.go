@@ -610,10 +610,14 @@ func (ec *EngineController) syncLocalEngineExpansion(engine *longhorn.Engine) {
 		return
 	}
 	if err := ec.expandLocalEngine(engine); err != nil {
+		// The expansion retries every few seconds; repeat the event only when
+		// the failure changes, not on every attempt.
+		if engine.Status.LastExpansionError != err.Error() {
+			ec.eventRecorder.Eventf(engine, corev1.EventTypeWarning, constant.EventReasonFailedExpansion,
+				"Failed to expand the local engine to %v bytes: %v", engine.Spec.VolumeSize, err)
+		}
 		engine.Status.LastExpansionError = err.Error()
 		engine.Status.LastExpansionFailedAt = util.Now()
-		ec.eventRecorder.Eventf(engine, corev1.EventTypeWarning, constant.EventReasonFailedExpansion,
-			"Failed to expand the local engine to %v bytes: %v", engine.Spec.VolumeSize, err)
 		ec.enqueueEngineAfter(engine, localEngineExpansionRetryInterval)
 		return
 	}

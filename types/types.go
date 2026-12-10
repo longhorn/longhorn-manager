@@ -445,11 +445,6 @@ func (e *NotFoundError) Error() string {
 	return fmt.Sprintf("cannot find %v", e.Name)
 }
 
-func (e *NotFoundError) Is(target error) bool {
-	_, ok := target.(*NotFoundError)
-	return ok
-}
-
 type ErrorInvalidState struct {
 	Reason string
 }
@@ -1413,6 +1408,13 @@ func CreateDisksFromAnnotation(annotation string, storageReservedPercentage int6
 	for _, disk := range disks {
 		if disk.Path == "" {
 			return nil, fmt.Errorf("invalid disk %+v", disk)
+		}
+
+		// The filesystem branch below would stat an lvm disk's device list as
+		// a mount point, so lvm disks must be added through the node spec
+		// instead.
+		if disk.Type == longhorn.DiskTypeLVM {
+			return nil, fmt.Errorf("disk %v is an lvm disk, which the default disks annotation does not support; add it to the node spec instead", disk.Path)
 		}
 
 		for _, vDisk := range validDisks {

@@ -267,9 +267,10 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 	if err := v.validateProvisioningMode(newVolume); err != nil {
 		return err
 	}
-	// A volume created before the field existed carries "" until the mutator
-	// stamps the default on this write.
-	if oldVolume.Spec.ProvisioningMode != "" && newVolume.Spec.ProvisioningMode != oldVolume.Spec.ProvisioningMode {
+	// The mode is informational and unstamped for the other engines, so it is
+	// only pinned for local volumes, whose replicas allocate by it.
+	if types.IsDataEngineLocal(newVolume.Spec.DataEngine) &&
+		oldVolume.Spec.ProvisioningMode != "" && newVolume.Spec.ProvisioningMode != oldVolume.Spec.ProvisioningMode {
 		return werror.NewInvalidError("provisioning mode is immutable", "spec.provisioningMode")
 	}
 
@@ -815,8 +816,8 @@ func validateLocalVolume(volume *longhorn.Volume) error {
 func (v *volumeValidator) validateProvisioningMode(volume *longhorn.Volume) error {
 	mode := volume.Spec.ProvisioningMode
 	if mode == "" && !types.IsDataEngineLocal(volume.Spec.DataEngine) {
-		// Volumes created before the field existed keep "" until the mutator
-		// stamps them on their next write.
+		// Only local volumes get a mode stamped; for the other engines the
+		// field stays empty.
 		return nil
 	}
 

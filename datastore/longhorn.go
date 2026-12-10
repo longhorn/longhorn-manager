@@ -446,7 +446,7 @@ func GetSettingValidValue(definition types.SettingDefinition, value string) (str
 
 	// Get values from customized value
 	if types.IsJSONFormat(value) {
-		values, err = types.ParseDataEngineSpecificSetting(definition, value)
+		values, err = types.ParseDataEngineSpecificSettingWithDefaults(definition, value)
 	} else {
 		values, err = types.ParseSettingSingleValue(definition, value)
 	}
@@ -987,6 +987,19 @@ func (s *DataStore) ValidateLocalDataEngineEnabled(dataEngineEnabled bool) (ims 
 		return nil, &types.ErrorInvalidState{Reason: fmt.Sprintf("cannot apply %v setting to Longhorn workloads when there are attached local volumes", types.SettingNameLocalDataEngine)}
 	}
 
+	// A local replica's LV is removed only by a running local instance
+	// manager, so disabling the engine while local replicas exist would leave
+	// their deletion waiting forever for an IM that no longer runs.
+	replicas, err := s.ListReplicasRO()
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to list replicas for %v setting update", types.SettingNameLocalDataEngine)
+	}
+	for _, replica := range replicas {
+		if types.IsDataEngineLocal(replica.Spec.DataEngine) {
+			return nil, &types.ErrorInvalidState{Reason: fmt.Sprintf("cannot disable %v setting while local replicas exist; delete the local volumes first so their logical volumes are cleaned up", types.SettingNameLocalDataEngine)}
+		}
+	}
+
 	return ims, nil
 }
 
@@ -1218,7 +1231,7 @@ func (s *DataStore) getSettingValueByDataEngineFromValue(settingName types.Setti
 		return "", err
 	}
 
-	values, err := types.ParseDataEngineSpecificSetting(definition, validValue)
+	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, validValue)
 	if err != nil {
 		return "", err
 	}
@@ -1256,7 +1269,7 @@ func (s *DataStore) GetSettingValueExistedByDataEngine(settingName types.Setting
 		return "", err
 	}
 
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
 	if err != nil {
 		return "", err
 	}
@@ -4698,7 +4711,7 @@ func (s *DataStore) GetSettingAsFloatByDataEngine(settingName types.SettingName,
 	}
 
 	// Parse the setting value as a map of floats map[dataEngine]float64]{...}
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
 	if err != nil {
 		return -1, err
 	}
@@ -4771,7 +4784,7 @@ func (s *DataStore) GetSettingAsIntByDataEngine(settingName types.SettingName, d
 		return -1, err
 	}
 
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
 	if err != nil {
 		return -1, err
 	}
@@ -4844,7 +4857,7 @@ func (s *DataStore) GetSettingAsBoolByDataEngine(settingName types.SettingName, 
 		return false, err
 	}
 
-	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
 	if err != nil {
 		return false, err
 	}

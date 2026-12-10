@@ -88,6 +88,12 @@ func (n *nodeValidator) Create(request *admission.Request, newObj runtime.Object
 		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick {
 			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be thick provisioned; only lvm disks choose a provisioning mode", name, disk.Type), "")
 		}
+
+		// A local replica is its volume's only copy, so there is nothing to
+		// evict it to and the eviction would stall silently forever.
+		if disk.Type == longhorn.DiskTypeLVM && disk.EvictionRequested {
+			return werror.NewInvalidError(fmt.Sprintf("disk %v is an lvm disk, whose local replicas cannot be evicted; delete their volumes instead", name), "")
+		}
 	}
 
 	// Validate no duplicate disk paths
@@ -271,6 +277,17 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick {
 			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be thick provisioned; only lvm disks choose a provisioning mode", name, disk.Type), "")
 		}
+
+		// A local replica is its volume's only copy, so there is nothing to
+		// evict it to and the eviction would stall silently forever. Only the
+		// transition is rejected, so a node whose stored spec already carries
+		// the flag can still be updated.
+		if disk.Type == longhorn.DiskTypeLVM && disk.EvictionRequested {
+			oldDisk, existed := oldNode.Spec.Disks[name]
+			if !existed || !oldDisk.EvictionRequested {
+				return werror.NewInvalidError(fmt.Sprintf("disk %v is an lvm disk, whose local replicas cannot be evicted; delete their volumes instead", name), "")
+			}
+		}
 	}
 
 	// Validate no duplicate disk paths
@@ -302,9 +319,11 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 			if disk.Type == longhorn.DiskTypeLVM && newDisk.Path != disk.Path {
 				return werror.NewInvalidError(fmt.Sprintf("update disk on node %v error: the path of LVM disk %v cannot change", newNode.Name, name), "")
 			}
-			// A disk created before the field existed carries "" until the
-			// mutator stamps the default on this write.
-			if disk.ProvisioningMode != "" && disk.ProvisioningMode != newDisk.ProvisioningMode {
+			// The mode is unstamped for the disk types the other engines
+			// allocate from, so it is only pinned for lvm disks, whose
+			// volume group layout depends on it.
+			if disk.Type == longhorn.DiskTypeLVM &&
+				disk.ProvisioningMode != "" && disk.ProvisioningMode != newDisk.ProvisioningMode {
 				return werror.NewInvalidError(fmt.Sprintf("update disk on node %v error: the provisioning mode of disk %v cannot change; remove the disk and add it again instead", newNode.Name, name), "")
 			}
 		}

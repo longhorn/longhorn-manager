@@ -144,6 +144,35 @@ func TestSnapshotValidatorUpdateSnapshotGroupLabelImmutable(t *testing.T) {
 	}
 }
 
+// The snapshot controller also creates Snapshot CRs for engine-reported
+// snapshots, e.g. while the volume is being deleted, so a failed volume
+// lookup must not reject the creation.
+func TestSnapshotValidatorCreateToleratesMissingVolume(t *testing.T) {
+	newSnapshot := func(volumeName string) *longhorn.Snapshot {
+		return &longhorn.Snapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: testNamespace},
+			Spec:       longhorn.SnapshotSpec{Volume: volumeName},
+		}
+	}
+
+	localVolume := &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: "local-vol", Namespace: testNamespace},
+		Spec:       longhorn.VolumeSpec{DataEngine: longhorn.DataEngineTypeLocal},
+	}
+	v1Volume := &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: "v1-vol", Namespace: testNamespace},
+		Spec:       longhorn.VolumeSpec{DataEngine: longhorn.DataEngineTypeV1},
+	}
+	validator := NewValidator(newTestDataStore(t, localVolume, v1Volume))
+
+	require.NoError(t, validator.Create(nil, newSnapshot("v1-vol")))
+	require.NoError(t, validator.Create(nil, newSnapshot("deleted-vol")))
+
+	err := validator.Create(nil, newSnapshot("local-vol"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not supported for local data engine")
+}
+
 func TestValidateLocalVolumeSnapshot(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

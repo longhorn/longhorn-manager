@@ -2278,6 +2278,15 @@ func (info *ClusterInfo) collectNodeDiskCount() error {
 			deviceType, err = types.GetDeviceTypeOf(disk.Path)
 		case longhorn.DiskTypeBlock:
 			deviceType, err = types.GetBlockDeviceType(disk.Path)
+		case longhorn.DiskTypeLVM:
+			// An lvm disk is made from one or more block devices; report the
+			// type of the first one.
+			devices := types.SplitLVMDiskPath(disk.Path)
+			if len(devices) == 0 {
+				err = fmt.Errorf("lvm disk %v has no devices in its path", disk.Path)
+			} else {
+				deviceType, err = types.GetBlockDeviceType(devices[0])
+			}
 		default:
 			err = fmt.Errorf("unknown disk type %v", disk.Type)
 		}

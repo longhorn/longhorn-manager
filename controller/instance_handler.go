@@ -415,7 +415,11 @@ func (h *InstanceHandler) ReconcileInstanceState(obj interface{}, spec *longhorn
 		(im == nil || im.DeletionTimestamp != nil || im.Status.CurrentState != longhorn.InstanceManagerStateRunning) {
 		im, err = h.ds.GetRunningInstanceManagerByNodeRO(spec.NodeID, spec.DataEngine)
 		if err != nil {
-			if !datastore.ErrorIsNotFound(err) {
+			// No running IM on the node is expected here; errors.As keeps the
+			// shared NotFoundError type free of an Is method that would change
+			// how every other caller's errors.Is behaves.
+			notFoundErr := &types.NotFoundError{}
+			if !errors.As(err, &notFoundErr) {
 				return err
 			}
 			im = nil
@@ -516,13 +520,9 @@ func (h *InstanceHandler) ReconcileInstanceState(obj interface{}, spec *longhorn
 			return nil
 		}
 		if _, exists := instances[instanceName]; !exists {
-			// A replacement IM can be running before its first InstanceList result is
-			// reflected in the CR. Query the local device directly only on this miss.
-			instanceGetter := h.instanceGetter
-			if instanceGetter == nil {
-				instanceGetter = getInstanceFromInstanceManager
-			}
-			instance, getErr := instanceGetter(im, spec.DataEngine, instanceName, runtimeObj)
+			// A running IM may not have its first InstanceList result reflected in the CR
+			// yet. Ask the IM directly on this miss before treating the instance as gone.
+			instance, getErr := h.instanceGetter(im, spec.DataEngine, instanceName, runtimeObj)
 			if getErr == nil {
 				instances[instanceName] = *instance
 			} else if grpcstatus.Code(getErr) != grpccodes.NotFound && !types.ErrorIsNotFound(getErr) {

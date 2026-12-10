@@ -516,14 +516,11 @@ func (v *volumeMutator) mutate(oldObj, newObj runtime.Object, moreLabels map[str
 	if string(volume.Spec.DataEngine) == "" {
 		patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/dataEngine", "value": "%s"}`, longhorn.DataEngineTypeV1))
 	}
-	if volume.Spec.ProvisioningMode == "" {
-		// Thick for local volumes; thin matches how the other engines
-		// allocate, the field is informational for them.
-		provisioningMode := longhorn.ProvisioningModeThin
-		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
-			provisioningMode = types.DefaultLocalDataEngineProvisioningMode
-		}
-		patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/provisioningMode", "value": "%s"}`, provisioningMode))
+	// Only local volumes get a provisioning mode: stamping the other engines'
+	// volumes would make their writes conflict with managers from before the
+	// field existed during a rolling upgrade.
+	if volume.Spec.ProvisioningMode == "" && types.IsDataEngineLocal(volume.Spec.DataEngine) {
+		patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/provisioningMode", "value": "%s"}`, types.DefaultLocalDataEngineProvisioningMode))
 	}
 	if string(volume.Spec.FreezeFilesystemForSnapshot) == "" {
 		patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/freezeFilesystemForSnapshot", "value": "%s"}`, longhorn.FreezeFilesystemForSnapshotDefault))
@@ -569,11 +566,6 @@ func (v *volumeMutator) mutate(oldObj, newObj runtime.Object, moreLabels map[str
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	dataEngine := volume.Spec.DataEngine
-	if dataEngine == "" {
-		dataEngine = longhorn.DataEngineTypeV1
-	}
-	labels[types.GetLonghornLabelKey(types.LonghornLabelDataEngine)] = string(dataEngine)
 	for k, v := range moreLabels {
 		labels[k] = v
 	}

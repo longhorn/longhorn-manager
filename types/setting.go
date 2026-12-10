@@ -2707,7 +2707,32 @@ func validateSettingBool(definition SettingDefinition, value string) (err error)
 	return err
 }
 
+// ParseDataEngineSpecificSetting parses the value exactly as given: a data
+// engine key the value does not carry stays absent, so validation can reject
+// a partial value. Reading a stored value belongs to
+// ParseDataEngineSpecificSettingWithDefaults.
 func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) (map[longhorn.DataEngineType]any, error) {
+	if !definition.DataEngineSpecific {
+		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value is not supported for non-data-engine-specific setting")
+	}
+
+	var jsonValues map[longhorn.DataEngineType]string
+	if err := json.Unmarshal([]byte(value), &jsonValues); err != nil {
+		return map[longhorn.DataEngineType]any{}, errors.Wrapf(err, "failed to parse JSON-formatted value %v", value)
+	}
+	if jsonValues == nil {
+		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value %v is empty", value)
+	}
+
+	return parseDataEngineSpecificValues(definition, jsonValues)
+}
+
+// ParseDataEngineSpecificSettingWithDefaults parses a stored value, filling
+// data engine keys it does not carry with the definition defaults: a value
+// persisted before a data engine was added to the definition (e.g. across an
+// upgrade) lacks the new key, and an absent key means "not customized", not
+// "not applicable".
+func ParseDataEngineSpecificSettingWithDefaults(definition SettingDefinition, value string) (map[longhorn.DataEngineType]any, error) {
 	if !definition.DataEngineSpecific {
 		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value is not supported for non-data-engine-specific setting")
 	}
@@ -2722,10 +2747,6 @@ func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) 
 		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value %v is empty", value)
 	}
 
-	// Fill data engine keys missing from the stored value with the definition
-	// defaults: a value persisted before a data engine was added to the
-	// definition (e.g. across an upgrade) lacks the new key, and an absent key
-	// means "not customized", not "not applicable".
 	var defaultValues map[longhorn.DataEngineType]string
 	if err := json.Unmarshal([]byte(definition.Default), &defaultValues); err != nil {
 		return map[longhorn.DataEngineType]any{}, errors.Wrapf(err, "failed to parse JSON-formatted default value %v", definition.Default)
@@ -2736,6 +2757,10 @@ func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) 
 		}
 	}
 
+	return parseDataEngineSpecificValues(definition, jsonValues)
+}
+
+func parseDataEngineSpecificValues(definition SettingDefinition, jsonValues map[longhorn.DataEngineType]string) (map[longhorn.DataEngineType]any, error) {
 	switch definition.Type {
 	case SettingTypeBool:
 		return parseDataEngineSpecificSettingBools(jsonValues)

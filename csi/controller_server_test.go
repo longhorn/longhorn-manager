@@ -577,9 +577,9 @@ func thinDisk(d *disk) *disk {
 }
 
 func newDiskWithType(storageMaximum, storageReserved, storageScheduled int64, tags string, diskType longhorn.DiskType, isCondOk, allowScheduling, evictionRequested bool) *disk {
-	// The node mutating webhook stamps every disk's provisioning mode, thick
-	// for lvm disks and thin for the others.
-	provisioningMode := longhorn.ProvisioningModeThin
+	// The node mutating webhook stamps only lvm disks, thick by default; the
+	// other disk types carry no provisioning mode.
+	var provisioningMode longhorn.ProvisioningMode
 	if diskType == longhorn.DiskTypeLVM {
 		provisioningMode = longhorn.ProvisioningModeThick
 	}
