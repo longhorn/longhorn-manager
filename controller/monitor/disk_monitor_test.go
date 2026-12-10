@@ -288,3 +288,213 @@ func newTestFilesystemDiskNode(recordedDiskUUID string) *longhorn.Node {
 		},
 	}
 }
+<<<<<<< HEAD
+=======
+
+// getMissingDiskConfig returns the error the host returns when longhorn-disk.cfg is absent at the data path.
+func getMissingDiskConfig(diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver, client *DiskServiceClient) (*util.DiskConfig, error) {
+	return nil, errors.New("failed to read host disk config file longhorn-disk.cfg: cannot find file /mnt/disk/longhorn-disk.cfg")
+}
+
+// TestCollectDiskDataDoesNotGenerateConfigForInitializedFilesystemDisk covers longhorn/longhorn#14102: after a
+// node reboot the manager can come up before the disk is mounted, so the data path is an empty directory on the
+// root filesystem. Generating a config there writes longhorn-disk.cfg and replicas/ to the root filesystem under a
+// new UUID, so the monitor must report the disk as not mounted instead.
+func TestCollectDiskDataDoesNotGenerateConfigForInitializedFilesystemDisk(t *testing.T) {
+	assert := require.New(t)
+
+	generateCalls := 0
+	m := newTestDiskMonitor(t, getMissingDiskConfig,
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+			generateCalls++
+			return &util.DiskConfig{DiskName: diskName, DiskUUID: "new-uuid", State: string(spdkdisk.DiskStateReady)}, nil
+		},
+	)
+
+	diskInfoMap := m.collectDiskData(newTestFilesystemDiskNode(testFilesystemDiskUUID))
+
+	assert.Equal(0, generateCalls)
+	diskInfo, ok := diskInfoMap[testFilesystemDiskName]
+	assert.True(ok)
+	assert.NotNil(diskInfo.Condition)
+	assert.Equal(string(longhorn.DiskConditionReasonDiskFilesystemChanged), diskInfo.Condition.Reason)
+	// The recorded UUID is kept, so the disk is recognized as the same disk once it is mounted.
+	assert.Equal(testFilesystemDiskUUID, diskInfo.DiskUUID)
+}
+
+// TestCollectDiskDataGeneratesConfigForUninitializedFilesystemDisk makes sure a newly added disk, which has no
+// recorded UUID yet, is still initialized by generating its disk config.
+func TestCollectDiskDataGeneratesConfigForUninitializedFilesystemDisk(t *testing.T) {
+	assert := require.New(t)
+
+	generateCalls := 0
+	m := newTestDiskMonitor(t, getMissingDiskConfig,
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+			generateCalls++
+			return &util.DiskConfig{DiskName: diskName, DiskUUID: "new-uuid", State: string(spdkdisk.DiskStateReady)}, nil
+		},
+	)
+
+	diskInfoMap := m.collectDiskData(newTestFilesystemDiskNode(""))
+
+	assert.Equal(1, generateCalls)
+	diskInfo, ok := diskInfoMap[testFilesystemDiskName]
+	assert.True(ok)
+	if diskInfo.Condition != nil {
+		assert.NotEqual(string(longhorn.DiskConditionReasonDiskFilesystemChanged), diskInfo.Condition.Reason)
+	}
+}
+
+// TestCollectDiskDataRecreatesInitializedBlockDisk guards the v2 recovery path from the filesystem-only gate: after
+// an instance manager restart the disk service no longer knows the lvstore, and the monitor has to re-create it with
+// the recorded UUID so the existing lvstore is loaded instead of a new one.
+func TestCollectDiskDataRecreatesInitializedBlockDisk(t *testing.T) {
+	assert := require.New(t)
+
+	generateCalls := 0
+	generatedUUID := ""
+	m := newTestDiskMonitor(t,
+		func(diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver, client *DiskServiceClient) (*util.DiskConfig, error) {
+			return nil, errors.New("cannot find disk info")
+		},
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+			generateCalls++
+			generatedUUID = diskUUID
+			return &util.DiskConfig{DiskName: diskName, DiskUUID: diskUUID, State: string(spdkdisk.DiskStateReady)}, nil
+		},
+	)
+
+	m.collectDiskData(newTestBlockDiskNode())
+
+	assert.Equal(1, generateCalls)
+	assert.Equal(testBlockDiskUUID, generatedUUID)
+}
+
+// TestCollectDiskDataKeepsDiskOnFailedReplicaDataStoreLookup covers longhorn/longhorn#14680: when listing a disk's
+// replica data stores fails, the disk must still be reported with its stat. Skipping it left the entry created before
+// the lookup, which has no disk stat and, with a reachable instance manager, no condition, so the node controller
+// treated the disk as ready and dereferenced the nil stat in updateReadyDiskStatusReadyCondition. The lookup only
+// feeds orphan detection, so the disk stays ready and its orphaned set is unknown (nil).
+func TestCollectDiskDataKeepsDiskOnFailedReplicaDataStoreLookup(t *testing.T) {
+	assert := require.New(t)
+
+	m := newTestDiskMonitor(t,
+		func(diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver, client *DiskServiceClient) (*util.DiskConfig, error) {
+			return &util.DiskConfig{DiskName: diskName, DiskUUID: testFilesystemDiskUUID, State: string(spdkdisk.DiskStateReady)}, nil
+		},
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+			return nil, errors.New("unexpected disk config generation")
+		},
+	)
+	// The default instance manager image setting lets the instance manager lookup succeed, as it does in a
+	// cluster, so the entry created before the replica data store lookup carries no condition.
+	assert.NoError(m.ds.SettingInformer.GetStore().Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultInstanceManagerImage), Namespace: testNamespace},
+		Value:      "longhornio/longhorn-instance-manager:test",
+	}))
+	m.getReplicaDataStoresHandler = func(diskType longhorn.DiskType, node *longhorn.Node, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient) (map[string]string, error) {
+		return nil, errors.New("context deadline exceeded")
+	}
+
+	diskInfo, ok := m.collectDiskData(newTestFilesystemDiskNode(testFilesystemDiskUUID))[testFilesystemDiskName]
+	assert.True(ok)
+	assert.Nil(diskInfo.Condition, "a disk with a valid config and stat must not be reported not ready")
+	assert.NotNil(diskInfo.DiskStat)
+	assert.Equal(testFilesystemDiskUUID, diskInfo.DiskUUID)
+	assert.Nil(diskInfo.OrphanedReplicaDataStores, "an unknown orphaned set must be nil, not empty")
+}
+
+func newTestReadyBlockDiskNode() *longhorn.Node {
+	node := newTestBlockDiskNode()
+	node.Status.DiskStatus[testBlockDiskName].Conditions = []longhorn.Condition{
+		{Type: longhorn.DiskConditionTypeReady, Status: longhorn.ConditionStatusTrue},
+	}
+	return node
+}
+
+// TestGetReplicaDataStoresOfBlockDiskWaitsForSavedReadyDisk covers longhorn/longhorn#14539: after a node reboot, the
+// disk monitor listed the replica lvols of a v2 block disk before the node status with the disk Ready was saved. The
+// orphan controller then read the old node status and set the DataCleanable condition of the new orphan to False,
+// and the node controller removed the orphan. A block disk must use the same check as a filesystem disk. When the
+// check fails, the replica data stores are unknown (nil), not empty, so that the node controller keeps the existing
+// orphans of the disk, and the disk service is not called.
+func TestGetReplicaDataStoresOfBlockDiskWaitsForSavedReadyDisk(t *testing.T) {
+	testCases := map[string]struct {
+		node     func() *longhorn.Node
+		diskUUID string
+	}{
+		"saved disk status is not ready": {
+			node:     newTestBlockDiskNode,
+			diskUUID: testBlockDiskUUID,
+		},
+		"lvstore UUID is different from the saved disk UUID": {
+			node:     newTestReadyBlockDiskNode,
+			diskUUID: "other-lvstore-uuid",
+		},
+		"node eviction is requested": {
+			node: func() *longhorn.Node {
+				node := newTestReadyBlockDiskNode()
+				node.Spec.EvictionRequested = true
+				return node
+			},
+			diskUUID: testBlockDiskUUID,
+		},
+		"disk eviction is requested": {
+			node: func() *longhorn.Node {
+				node := newTestReadyBlockDiskNode()
+				disk := node.Spec.Disks[testBlockDiskName]
+				disk.EvictionRequested = true
+				node.Spec.Disks[testBlockDiskName] = disk
+				return node
+			},
+			diskUUID: testBlockDiskUUID,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			assert := require.New(t)
+
+			// The nil client makes the disk service call fail, so no error means that the disk service is not called.
+			dataStores, err := getReplicaDataStores(longhorn.DiskTypeBlock, tc.node(), testBlockDiskName, tc.diskUUID,
+				testBlockDiskPath, string(longhorn.DiskDriverAuto), nil)
+			assert.NoError(err)
+			assert.Nil(dataStores, "unknown replica data stores must be nil, not empty")
+		})
+	}
+}
+
+// TestGetReplicaDataStoresOfSavedReadyBlockDiskCallsDiskService makes sure that the check of
+// TestGetReplicaDataStoresOfBlockDiskWaitsForSavedReadyDisk does not stop the listing of a block disk that is saved as
+// Ready with the same lvstore UUID.
+func TestGetReplicaDataStoresOfSavedReadyBlockDiskCallsDiskService(t *testing.T) {
+	assert := require.New(t)
+
+	_, err := getReplicaDataStores(longhorn.DiskTypeBlock, newTestReadyBlockDiskNode(), testBlockDiskName, testBlockDiskUUID,
+		testBlockDiskPath, string(longhorn.DiskDriverAuto), nil)
+	assert.ErrorContains(err, "disk service client is nil")
+}
+
+// TestCollectDiskDataKeepsUnknownReplicaDataStoresOfBlockDisk covers longhorn/longhorn#14539: replica data stores that
+// are unknown (nil) because the saved disk status is not ready yet must reach the node controller as nil. An empty set
+// would make the node controller remove the existing orphans of the disk as missing. The disk itself stays ready.
+func TestCollectDiskDataKeepsUnknownReplicaDataStoresOfBlockDisk(t *testing.T) {
+	assert := require.New(t)
+
+	m := newTestDiskMonitor(t, getReadyBlockDiskConfig,
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+			return nil, errors.New("unexpected disk config generation")
+		},
+	)
+	m.getReplicaDataStoresHandler = func(diskType longhorn.DiskType, node *longhorn.Node, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient) (map[string]string, error) {
+		return nil, nil
+	}
+
+	diskInfo, ok := m.collectDiskData(newTestBlockDiskNode())[testBlockDiskName]
+	assert.True(ok)
+	assert.Nil(diskInfo.Condition, "a disk with a valid config and stat must not be reported not ready")
+	assert.NotNil(diskInfo.DiskStat)
+	assert.Equal(testBlockDiskUUID, diskInfo.DiskUUID)
+	assert.Nil(diskInfo.OrphanedReplicaDataStores, "an unknown orphaned set must be nil, not empty")
+}
+>>>>>>> cf716ad (fix(monitor): wait for saved disk Ready before listing v2 replica lvols)
