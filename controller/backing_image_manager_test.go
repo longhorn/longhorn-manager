@@ -402,3 +402,47 @@ func TestBackingImageManagerEmptyReadyTimestampContinuesReconcile(t *testing.T) 
 	require.Len(t, f.kube.Actions(), 1)
 	require.Equal(t, "delete", f.kube.Actions()[0].GetVerb(), "a corrected timestamp must resume stale-pod replacement")
 }
+
+func TestSyncBackingImageManagerPod(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		podFamily  string
+		expectGone bool
+	}{
+		{name: "pod with the preferred IP family is retained", podFamily: types.DataEngineIPFamilyIPv6},
+		{name: "pod with another IP family is deleted", podFamily: types.DataEngineIPFamilyIPv4, expectGone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()
+			lhClient := lhfake.NewClientset()
+			extensionsClient := apiextensionsfake.NewSimpleClientset()
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			require.NoError(t, ds.SettingInformer.GetStore().Add(newSetting(string(types.SettingNamePreferredDataEngineIPFamily), types.DataEngineIPFamilyIPv6)))
+
+			bim := &longhorn.BackingImageManager{
+				ObjectMeta: metav1.ObjectMeta{Name: "bim-family-test", Namespace: TestNamespace},
+				Spec:       longhorn.BackingImageManagerSpec{NodeID: "node-1", DiskUUID: "disk-1"},
+				Status:     longhorn.BackingImageManagerStatus{CurrentState: longhorn.BackingImageManagerStateStarting},
+			}
+			args := appendBackingImageIPFamilyArgs([]string{"backing-image-manager", "--debug", "daemon"}, tc.podFamily)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: bim.Name, Namespace: TestNamespace, Labels: map[string]string{types.GetLonghornLabelComponentKey(): types.LonghornLabelBackingImageManager}},
+				Spec:       corev1.PodSpec{NodeName: bim.Spec.NodeID, Containers: []corev1.Container{{Name: BackingImageManagerPodContainerName, Args: args}}},
+				Status:     corev1.PodStatus{Phase: corev1.PodPending},
+			}
+			_, err := kubeClient.CoreV1().Pods(TestNamespace).Create(t.Context(), pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, ds.PodInformer.GetStore().Add(pod))
+			bimc := &BackingImageManagerController{baseController: newBaseController("test", logrus.New()), namespace: TestNamespace, ds: ds, lock: &sync.RWMutex{}, monitorMap: map[string]chan struct{}{}}
+			t.Cleanup(bimc.queue.ShutDown)
+			require.NoError(t, bimc.syncBackingImageManagerPod(bim, "", flowcontrol.NewBackOff(time.Minute, time.Minute)))
+			_, err = kubeClient.CoreV1().Pods(TestNamespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			if tc.expectGone {
+				require.True(t, apierrors.IsNotFound(err), "expected pod deletion, got %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

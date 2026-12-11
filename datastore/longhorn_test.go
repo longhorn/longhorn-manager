@@ -539,3 +539,67 @@ func TestGetVolumeCurrentEngineFrontendDoesNotPromoteCachedEngineFrontend(t *tes
 	require.NoError(t, err)
 	assert.False(t, efs[cachedEF.Name].Spec.Active, "readers of the cache must not see the in-memory promotion")
 }
+
+// newIPFamilyGateDataStore returns a data store with one volume in the given
+// state. A non-empty family also stores the preferred data engine IP family
+// setting with that value.
+func newIPFamilyGateDataStore(t *testing.T, volumeState longhorn.VolumeState, family string) *DataStore {
+	t.Helper()
+	const namespace = "longhorn-system"
+	objects := []runtime.Object{
+		&longhorn.Volume{ObjectMeta: metav1.ObjectMeta{Name: "volume-1", Namespace: namespace}, Status: longhorn.VolumeStatus{State: volumeState}},
+	}
+	if family != "" {
+		objects = append(objects, &longhorn.Setting{ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNamePreferredDataEngineIPFamily), Namespace: namespace}, Value: family})
+	}
+	lhClient := lhfake.NewClientset(objects...)
+	kubeClient := fake.NewSimpleClientset()
+	informerFactories := util.NewInformerFactories(namespace, kubeClient, lhClient, 0)
+	ds := NewDataStoreForGlobal(namespace, lhClient, kubeClient, apiextensionsfake.NewSimpleClientset(), informerFactories)
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	informerFactories.Start(stopCh)
+	require.True(t, cache.WaitForCacheSync(stopCh, ds.SettingInformer.HasSynced, ds.VolumeInformer.HasSynced))
+	return ds
+}
+
+func TestValidateSetting(t *testing.T) {
+	name := string(types.SettingNamePreferredDataEngineIPFamily)
+	for _, tc := range []struct {
+		desc        string
+		volumeState longhorn.VolumeState
+		stored      string
+		value       string
+		wantError   bool
+	}{
+		{desc: "missing setting, explicit family, attached", volumeState: longhorn.VolumeStateAttached, value: types.DataEngineIPFamilyIPv4, wantError: true},
+		{desc: "missing setting, explicit family, detached", volumeState: longhorn.VolumeStateDetached, value: types.DataEngineIPFamilyIPv4},
+		{desc: "missing setting, default, attached", volumeState: longhorn.VolumeStateAttached, value: types.DataEngineIPFamilyDefault},
+		{desc: "unchanged explicit family, attached", volumeState: longhorn.VolumeStateAttached, stored: types.DataEngineIPFamilyIPv6, value: types.DataEngineIPFamilyIPv6},
+		{desc: "explicit to explicit family, attached", volumeState: longhorn.VolumeStateAttached, stored: types.DataEngineIPFamilyIPv4, value: types.DataEngineIPFamilyIPv6, wantError: true},
+		{desc: "explicit family to default, detaching", volumeState: longhorn.VolumeStateDetaching, stored: types.DataEngineIPFamilyIPv4, value: types.DataEngineIPFamilyDefault, wantError: true},
+		{desc: "explicit to explicit family, detached", volumeState: longhorn.VolumeStateDetached, stored: types.DataEngineIPFamilyIPv4, value: types.DataEngineIPFamilyIPv6},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			ds := newIPFamilyGateDataStore(t, tc.volumeState, tc.stored)
+			err := ds.ValidateSetting(name, tc.value)
+			if !tc.wantError {
+				require.NoError(t, err)
+				return
+			}
+			var invalidState *types.ErrorInvalidState
+			require.ErrorAs(t, err, &invalidState)
+		})
+	}
+}
+
+func TestFilterCustomizedDefaultSettings(t *testing.T) {
+	name := string(types.SettingNamePreferredDataEngineIPFamily)
+	customized := map[string]string{name: types.DataEngineIPFamilyIPv6}
+
+	ds := newIPFamilyGateDataStore(t, longhorn.VolumeStateAttached, "")
+	require.NotContains(t, ds.filterCustomizedDefaultSettings(customized, "1"), name)
+
+	ds = newIPFamilyGateDataStore(t, longhorn.VolumeStateDetached, "")
+	require.Equal(t, types.DataEngineIPFamilyIPv6, ds.filterCustomizedDefaultSettings(customized, "1")[name])
+}
