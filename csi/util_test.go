@@ -1,15 +1,89 @@
 package csi
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"k8s.io/mount-utils"
+
 	longhornclient "github.com/longhorn/longhorn-manager/client"
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
+
+func TestEnsureMountPointLeavesUnmountedDirectoryUntouched(t *testing.T) {
+	target := t.TempDir()
+	probe := filepath.Join(target, tempTestMountPointValidStatusFile)
+	const content = "existing contents"
+	require.NoError(t, os.WriteFile(probe, []byte(content), 0600))
+
+	mounter := mount.NewFakeMounter(nil)
+	mounted, err := ensureMountPoint(target, mounter)
+	require.NoError(t, err)
+	assert.False(t, mounted)
+	remaining, err := os.ReadFile(probe)
+	require.NoError(t, err)
+	assert.Equal(t, content, string(remaining))
+}
+
+func TestUnmountAndCleanupMountPointRemovesOnlyTheStaleProbe(t *testing.T) {
+	tests := []struct {
+		name          string
+		probeContents func(string) string
+		keepTarget    bool
+	}{
+		{name: "stale probe", probeContents: func(path string) string { return path }},
+		{name: "unrecognized file", probeContents: func(path string) string { return strings.Repeat("x", len(path)) }, keepTarget: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			target := t.TempDir()
+			probe := filepath.Join(target, tempTestMountPointValidStatusFile)
+			content := test.probeContents(probe)
+			require.NoError(t, os.WriteFile(probe, []byte(content), 0600))
+			mounter := mount.NewFakeMounter(nil)
+
+			err := unmountAndCleanupMountPoint(target, mounter)
+			if test.keepTarget {
+				require.Error(t, err)
+				remaining, err := os.ReadFile(probe)
+				require.NoError(t, err)
+				assert.Equal(t, content, string(remaining))
+				return
+			}
+			require.NoError(t, err)
+			assert.NoDirExists(t, target)
+			require.NoError(t, unmountAndCleanupMountPoint(target, mounter))
+		})
+	}
+	t.Run("other files in the target", func(t *testing.T) {
+		target := t.TempDir()
+		probe := filepath.Join(target, tempTestMountPointValidStatusFile)
+		other := filepath.Join(target, "keep")
+		require.NoError(t, os.WriteFile(probe, []byte(probe), 0600))
+		require.NoError(t, os.WriteFile(other, []byte("other file"), 0600))
+
+		require.Error(t, unmountAndCleanupMountPoint(target, mount.NewFakeMounter(nil)))
+		assert.NoFileExists(t, probe)
+		assert.FileExists(t, other)
+	})
+	t.Run("remaining mount layer", func(t *testing.T) {
+		target := t.TempDir()
+		probe := filepath.Join(target, tempTestMountPointValidStatusFile)
+		require.NoError(t, os.WriteFile(probe, []byte(probe), 0600))
+		mounted := mount.NewFakeMounter([]mount.MountPoint{{Path: target}})
+
+		removed, err := removeStaleMountPointProbe(target, mounted)
+		require.NoError(t, err)
+		assert.False(t, removed)
+		assert.FileExists(t, probe)
+	})
+}
 
 func TestGetVolumeOptions(t *testing.T) {
 	tests := map[string]struct {

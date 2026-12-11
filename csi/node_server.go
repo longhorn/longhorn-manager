@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -66,6 +67,8 @@ type NodeServer struct {
 	lhNamespace string
 	kubeClient  *clientset.Clientset
 	lhClient    *lhclientset.Clientset
+
+	publishTargets sync.Map
 }
 
 func NewNodeServer(apiClient *longhornclient.RancherClient, nodeID string) (*NodeServer, error) {
@@ -157,6 +160,13 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "volume id missing in request")
 	}
+
+	// Kubelet can retry a timed-out RPC while the original mount is still running.
+	targetKey := filepath.Clean(targetPath)
+	if _, inProgress := ns.publishTargets.LoadOrStore(targetKey, struct{}{}); inProgress {
+		return nil, status.Errorf(codes.Aborted, "a publish or unpublish operation is already in progress for target %s", targetPath)
+	}
+	defer ns.publishTargets.Delete(targetKey)
 
 	volume, err := ns.apiClient.Volume.ById(volumeID)
 	if err != nil {
@@ -545,6 +555,12 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "volume id missing in request")
 	}
+
+	targetKey := filepath.Clean(targetPath)
+	if _, inProgress := ns.publishTargets.LoadOrStore(targetKey, struct{}{}); inProgress {
+		return nil, status.Errorf(codes.Aborted, "a publish or unpublish operation is already in progress for target %s", targetPath)
+	}
+	defer ns.publishTargets.Delete(targetKey)
 
 	if err := unmountAndCleanupMountPoint(targetPath, mount.New("")); err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to cleanup volume %s mount point %v: %v", volumeID, targetPath, err)
