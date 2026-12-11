@@ -28,6 +28,14 @@ const (
 	BackingImageStateUnknown          = BackingImageState("unknown")
 )
 
+const (
+	BackingImageConditionTypeFailed       = "Failed"
+	BackingImageConditionReasonDataSource = "DataSource"
+	// BackingImageConditionReasonNoAvailableDisk means all copies are unavailable and
+	// there is no schedulable v1 disk without an existing copy to re-download the backing image to.
+	BackingImageConditionReasonNoAvailableDisk = "NoAvailableDisk"
+)
+
 type BackingImageDiskFileStatus struct {
 	// +optional
 	// +kubebuilder:validation:Enum=v1;v2
@@ -95,6 +103,9 @@ type BackingImageStatus struct {
 	RealSize int64 `json:"realSize"`
 	// +optional
 	Checksum string `json:"checksum"`
+	// +optional
+	// +nullable
+	Conditions []Condition `json:"conditions"`
 	// +optional
 	// +nullable
 	DiskFileStatusMap map[string]*BackingImageDiskFileStatus `json:"diskFileStatusMap"`

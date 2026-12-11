@@ -1150,6 +1150,7 @@ func (bic *BackingImageController) handleBackingImageDataSource(bi *longhorn.Bac
 		}
 	}
 
+	noDiskForRestart := false
 	// Check if the data source already finished the 1st file preparing.
 	if !bids.Spec.FileTransferred && bids.Status.CurrentState == longhorn.BackingImageStateReady {
 		fileStatus, exists := bi.Status.DiskFileStatusMap[bids.Spec.DiskUUID]
@@ -1160,11 +1161,23 @@ func (bic *BackingImageController) handleBackingImageDataSource(bi *longhorn.Bac
 	} else if bids.Spec.FileTransferred && allFilesUnavailable {
 		switch bids.Spec.SourceType {
 		case longhorn.BackingImageDataSourceTypeDownload:
+			// Pick the disk before touching the data source. Disks that already hold a
+			// failed copy are excluded, so when there is no other schedulable v1 disk the
+			// restart cannot proceed; keep the data source unchanged and report it instead
+			// of failing the whole reconcile, which would also drop the status update.
+			readyNode, readyDiskName, err := bic.ds.GetReadyNodeDiskForBackingImage(bi, longhorn.DataEngineTypeV1, nil)
+			if err != nil {
+				if !errors.Is(err, datastore.ErrNoReadyNodeDisk) {
+					return err
+				}
+				noDiskForRestart = true
+				break
+			}
 			log.Info("Preparing to re-download backing image via data source since all existing files become unavailable")
 			bids.Spec.FileTransferred = false
-			bids.Spec.NodeID = ""
-			bids.Spec.DiskUUID = ""
-			bids.Spec.DiskPath = ""
+			bids.Spec.NodeID = readyNode.Name
+			bids.Spec.DiskUUID = readyNode.Status.DiskStatus[readyDiskName].DiskUUID
+			bids.Spec.DiskPath = readyNode.Spec.Disks[readyDiskName].Path
 
 			if types.IsDataEngineV2(bi.Spec.DataEngine) {
 				log.Info("Prepare to re-prepare the first v2 copy")
@@ -1200,6 +1213,16 @@ func (bic *BackingImageController) handleBackingImageDataSource(bi *longhorn.Bac
 			bids.Spec.DiskPath = readyNode.Spec.Disks[readyDiskName].Path
 		}
 	}
+
+	if noDiskForRestart {
+		if cond := types.GetCondition(bi.Status.Conditions, longhorn.BackingImageConditionTypeFailed); cond.Status != longhorn.ConditionStatusTrue || cond.Reason != longhorn.BackingImageConditionReasonNoAvailableDisk {
+			log.Warn("Failed to re-download backing image since there is no schedulable v1 disk without an existing copy")
+		}
+	}
+
+	unrecoverable := bids.Spec.FileTransferred && allFilesUnavailable &&
+		bids.Spec.SourceType != longhorn.BackingImageDataSourceTypeDownload
+	syncBackingImageDataSourceCondition(bi, bids, unrecoverable, noDiskForRestart)
 
 	if !reflect.DeepEqual(bids, existingBIDS) {
 		if _, err := bic.ds.UpdateBackingImageDataSource(bids); err != nil {
@@ -1810,4 +1833,46 @@ func (bic *BackingImageController) deleteUnknownV2Copy(bi *longhorn.BackingImage
 		return false, errors.Wrapf(err, "failed to delete the v2 copy on diskUUID %v", v2DiskUUID)
 	}
 	return true, nil
+}
+
+func syncBackingImageDataSourceCondition(bi *longhorn.BackingImage, bids *longhorn.BackingImageDataSource, unrecoverable, noDiskForRestart bool) {
+	if bids == nil {
+		bi.Status.Conditions = types.SetCondition(bi.Status.Conditions,
+			longhorn.BackingImageConditionTypeFailed, longhorn.ConditionStatusFalse, "", "")
+		return
+	}
+	// Non-download sources cannot restart after FileTransferred. Once every copy is
+	// unavailable past the recovery wait, surface Failed instead of looking healthy.
+	if unrecoverable {
+		msg := fmt.Sprintf("all existing files became unavailable and data source type %v does not support restarting", bids.Spec.SourceType)
+		bi.Status.Conditions = types.SetCondition(bi.Status.Conditions,
+			longhorn.BackingImageConditionTypeFailed, longhorn.ConditionStatusTrue,
+			longhorn.BackingImageConditionReasonDataSource, msg)
+		return
+	}
+	if noDiskForRestart {
+		msg := "all existing files became unavailable and there is no schedulable v1 disk without an existing copy to re-download the backing image"
+		bi.Status.Conditions = types.SetCondition(bi.Status.Conditions,
+			longhorn.BackingImageConditionTypeFailed, longhorn.ConditionStatusTrue,
+			longhorn.BackingImageConditionReasonNoAvailableDisk, msg)
+		return
+	}
+	if bids.Spec.FileTransferred ||
+		bids.Status.CurrentState == longhorn.BackingImageStateReady ||
+		bids.Status.CurrentState == longhorn.BackingImageStateReadyForTransfer ||
+		bids.Status.CurrentState == longhorn.BackingImageStateStarting ||
+		bids.Status.CurrentState == longhorn.BackingImageStatePending ||
+		bids.Status.CurrentState == "" ||
+		bids.Status.CurrentState == longhorn.BackingImageStateInProgress {
+		bi.Status.Conditions = types.SetCondition(bi.Status.Conditions,
+			longhorn.BackingImageConditionTypeFailed, longhorn.ConditionStatusFalse, "", "")
+		return
+	}
+	msg := bids.Status.Message
+	if msg == "" {
+		msg = fmt.Sprintf("backing image data source is %v", bids.Status.CurrentState)
+	}
+	bi.Status.Conditions = types.SetCondition(bi.Status.Conditions,
+		longhorn.BackingImageConditionTypeFailed, longhorn.ConditionStatusTrue,
+		longhorn.BackingImageConditionReasonDataSource, msg)
 }

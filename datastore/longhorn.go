@@ -4033,7 +4033,7 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 		}
 	}
 
-	return nil, "", fmt.Errorf("unable to get a ready node disk")
+	return nil, "", ErrNoReadyNodeDisk
 }
 
 // RemoveFinalizerForNode will result in deletion if DeletionTimestamp was set
