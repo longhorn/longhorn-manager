@@ -362,7 +362,7 @@ func (m *EnvironmentCheckMonitor) checkPackageInstalled(packageProbeExecutables 
 }
 
 func (m *EnvironmentCheckMonitor) checkHugePages(kubeNode *corev1.Node, collectedData *CollectedEnvironmentCheckInfo) {
-	hugePageLimitInMiB, err := m.ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineMemorySize, longhorn.DataEngineTypeV2)
+	hugePageLimitInMiB, err := m.ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineMemorySize, longhorn.DataEngineTypeV2, kubeNode.Name)
 	if err != nil {
 		m.logger.Warnf("Failed to get setting %v for data engine %v, using default value %d",
 			types.SettingNameDataEngineMemorySize, longhorn.DataEngineTypeV2, defaultHugePageLimitInMiB)

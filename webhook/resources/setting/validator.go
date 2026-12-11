@@ -40,6 +40,8 @@ func (v *settingValidator) Resource() admission.Resource {
 }
 
 func (v *settingValidator) Create(request *admission.Request, newObj runtime.Object) error {
+	// A setting CR is created by Longhorn itself (the default-setting ConfigMap sync at startup,
+	// which may run during a rolling upgrade), so the mixed-image gate applies to updates only.
 	return v.validateSetting(newObj)
 }
 
@@ -84,6 +86,9 @@ func (v *settingValidator) validateSetting(newObj runtime.Object) error {
 
 	err := v.ds.ValidateSetting(setting.Name, setting.Value)
 	if err == nil {
+		if _, err := v.ds.ValidateSettingNodeGroupOverrides(setting.Name, setting.Value, setting.NodeGroupOverrides); err != nil {
+			return werror.NewInvalidError(err.Error(), "nodeGroupOverrides")
+		}
 		return nil
 	}
 

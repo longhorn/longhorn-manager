@@ -45,6 +45,9 @@ func (m *VolumeManager) CreateOrUpdateSetting(s *longhorn.Setting) (*longhorn.Se
 	if err != nil {
 		return nil, err
 	}
+	if _, err := m.ds.ValidateSettingNodeGroupOverrides(s.Name, s.Value, s.NodeGroupOverrides); err != nil {
+		return nil, err
+	}
 	setting, err := m.ds.UpdateSetting(s)
 	if err != nil {
 		if apierrors.IsNotFound(err) {

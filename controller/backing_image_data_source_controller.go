@@ -855,6 +855,14 @@ func (c *BackingImageDataSourceController) generateBackingImageDataSourcePodMani
 		},
 	}
 
+	resourceReq, err := c.ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentBackingImageDataSource, bids.Spec.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	if resourceReq != nil {
+		podSpec.Spec.Containers[0].Resources = *resourceReq
+	}
+
 	registrySecretSetting, err := c.ds.GetSettingWithAutoFillingRO(types.SettingNameRegistrySecret)
 	if err != nil {
 		return nil, err

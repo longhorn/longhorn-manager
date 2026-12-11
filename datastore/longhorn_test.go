@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -538,4 +539,261 @@ func TestGetVolumeCurrentEngineFrontendDoesNotPromoteCachedEngineFrontend(t *tes
 	efs, err := ds.ListEngineFrontends()
 	require.NoError(t, err)
 	assert.False(t, efs[cachedEF.Name].Spec.Active, "readers of the cache must not see the in-memory promotion")
+}
+
+func newNodeGroupTestDataStore(t *testing.T) (*DataStore, *lhfake.Clientset, *fake.Clientset, *util.InformerFactories) {
+	t.Helper()
+	const testNamespace = "longhorn-system"
+
+	lhClient := lhfake.NewSimpleClientset()                    // nolint:staticcheck
+	kubeClient := fake.NewSimpleClientset()                    // nolint:staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint:staticcheck
+	informerFactories := util.NewInformerFactories(testNamespace, kubeClient, lhClient, 0)
+	ds := NewDataStoreForGlobal(testNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+	return ds, lhClient, kubeClient, informerFactories
+}
+
+func TestNodeAwareSettingAccessors(t *testing.T) {
+	const testNamespace = "longhorn-system"
+	ds, lhClient, kubeClient, informerFactories := newNodeGroupTestDataStore(t)
+	settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	nodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+
+	for name, group := range map[string]string{"node-compute": "compute", "node-storage": "storage", "node-plain": ""} {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if group != "" {
+			node.Labels = map[string]string{types.NodeSettingGroupLabelKey: group}
+		}
+		created, err := kubeClient.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, nodeIndexer.Add(created))
+	}
+
+	for name, setting := range map[types.SettingName]*longhorn.Setting{
+		types.SettingNameGuaranteedInstanceManagerCPU: {
+			Value:              `{"v1":"12","v2":"12"}`,
+			NodeGroupOverrides: map[string]string{"compute": `{"v2":"5"}`, "storage": `{"v1":"20","v2":"20"}`},
+		},
+		types.SettingNameDataEngineCPUMask: {
+			Value:              `{"v2":"0x3"}`,
+			NodeGroupOverrides: map[string]string{"compute": `{"v2":"0x1"}`},
+		},
+		types.SettingNameDataEngineHugepageEnabled: {
+			Value:              `{"v2":"true"}`,
+			NodeGroupOverrides: map[string]string{"storage": `{"v2":"false"}`},
+		},
+	} {
+		setting.Name = string(name)
+		setting.Namespace = testNamespace
+		created, err := lhClient.LonghornV1beta2().Settings(testNamespace).Create(context.TODO(), setting, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, settingIndexer.Add(created))
+	}
+
+	group, err := ds.getNodeSettingGroup("node-compute")
+	require.NoError(t, err)
+	assert.Equal(t, "compute", group)
+	group, err = ds.getNodeSettingGroup("node-plain")
+	require.NoError(t, err)
+	assert.Equal(t, "", group)
+	group, err = ds.getNodeSettingGroup("node-gone")
+	require.NoError(t, err)
+	assert.Equal(t, "", group)
+
+	// Float: compute overrides only v2, storage overrides both, plain and unknown nodes use the global value.
+	for node, expected := range map[string]map[longhorn.DataEngineType]float64{
+		"node-compute": {"v1": 12, "v2": 5},
+		"node-storage": {"v1": 20, "v2": 20},
+		"node-plain":   {"v1": 12, "v2": 12},
+		"node-gone":    {"v1": 12, "v2": 12},
+	} {
+		for engine, want := range expected {
+			got, err := ds.GetSettingAsFloatByDataEngineForNode(types.SettingNameGuaranteedInstanceManagerCPU, engine, node)
+			require.NoError(t, err, node)
+			assert.Equal(t, want, got, "%v %v", node, engine)
+		}
+	}
+
+	// String value.
+	mask, err := ds.GetSettingValueExistedByDataEngineForNode(types.SettingNameDataEngineCPUMask, longhorn.DataEngineTypeV2, "node-compute")
+	require.NoError(t, err)
+	assert.Equal(t, "0x1", mask)
+	mask, err = ds.GetSettingValueExistedByDataEngineForNode(types.SettingNameDataEngineCPUMask, longhorn.DataEngineTypeV2, "node-storage")
+	require.NoError(t, err)
+	assert.Equal(t, "0x3", mask)
+
+	// Bool value.
+	enabled, err := ds.GetSettingAsBoolByDataEngineForNode(types.SettingNameDataEngineHugepageEnabled, longhorn.DataEngineTypeV2, "node-storage")
+	require.NoError(t, err)
+	assert.False(t, enabled)
+	enabled, err = ds.GetSettingAsBoolByDataEngineForNode(types.SettingNameDataEngineHugepageEnabled, longhorn.DataEngineTypeV2, "node-compute")
+	require.NoError(t, err)
+	assert.True(t, enabled)
+
+	// Int value of a setting without a CR falls back to the definition default on every node.
+	cores, err := ds.GetSettingAsIntByDataEngineForNode(types.SettingNameDataEngineNumberOfCPUCores, longhorn.DataEngineTypeV2, "node-compute")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), cores)
+
+	// The global accessors keep their cluster-global meaning.
+	global, err := ds.GetSettingAsFloatByDataEngine(types.SettingNameGuaranteedInstanceManagerCPU, longhorn.DataEngineTypeV2)
+	require.NoError(t, err)
+	assert.Equal(t, float64(12), global)
+}
+
+func TestValidateSettingNodeGroupOverridesInDataStore(t *testing.T) {
+	const testNamespace = "longhorn-system"
+	ds, _, _, informerFactories := newNodeGroupTestDataStore(t)
+
+	_, err := ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineCPUMask), `{"v2":"0x3"}`, map[string]string{"storage": `{"v2":"0xf"}`})
+	require.NoError(t, err)
+
+	// Plain values are normalized like the mutator does before merging: the override applies to every engine, a CPU list becomes a mask.
+	normalized, err := ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameGuaranteedInstanceManagerCPU), "12", map[string]string{"storage": "5"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"storage": `{"v1":"5","v2":"5"}`}, normalized)
+	normalized, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineCPUMask), "0-1", map[string]string{"storage": "0-3"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"storage": `{"v2":"0xf"}`}, normalized)
+
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameReplicaSoftAntiAffinity), "true", map[string]string{"storage": "false"})
+	require.Error(t, err)
+
+	// A zero core number is rejected for a group whose resolved CPU mask is zero; the mask setting has no CR, so the default 0x3 applies.
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineNumberOfCPUCores), `{"v2":"0"}`, map[string]string{"storage": `{"v2":"0"}`})
+	require.NoError(t, err)
+
+	// A positive core number for a group with no nodes passes the static CPU policy check vacuously.
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineNumberOfCPUCores), `{"v2":"0"}`, map[string]string{"storage": `{"v2":"2"}`})
+	require.NoError(t, err)
+
+	// Per node: node-storage (group storage) has no CPU manager static policy, so a positive core
+	// number is rejected whether it comes from the global value or the group override, and a group
+	// override of 0 shields the node from a positive global value.
+	cores := string(types.SettingNameDataEngineNumberOfCPUCores)
+	require.NoError(t, informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-storage", Labels: map[string]string{types.NodeSettingGroupLabelKey: "storage"}}}))
+	require.NoError(t, informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(
+		&longhorn.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-storage", Namespace: testNamespace}}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(cores, `{"v2":"2"}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(cores, `{"v2":"0"}`, map[string]string{"storage": `{"v2":"2"}`})
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(cores, `{"v2":"2"}`, map[string]string{"storage": `{"v2":"0"}`})
+	require.NoError(t, err)
+
+	// The zero-core rule uses the node's effective CPU mask: a mask override of 0 for group storage
+	// rejects a global core number of 0 on node-storage, which the global mask alone would allow.
+	require.NoError(t, informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer().Add(&longhorn.Setting{
+		ObjectMeta:         metav1.ObjectMeta{Name: string(types.SettingNameDataEngineCPUMask), Namespace: testNamespace},
+		Value:              `{"v2":"0x3"}`,
+		NodeGroupOverrides: map[string]string{"storage": `{"v2":"0x0"}`},
+	}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(cores, `{"v2":"0"}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+}
+
+func TestValidateV2InstanceManagerMemoryPerNode(t *testing.T) {
+	const testNamespace = "longhorn-system"
+	ds, _, _, informerFactories := newNodeGroupTestDataStore(t)
+	settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	require.NoError(t, informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-storage", Labels: map[string]string{types.NodeSettingGroupLabelKey: "storage"}}}))
+	require.NoError(t, informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(
+		&longhorn.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-storage", Namespace: testNamespace}}))
+
+	requirements := string(types.SettingNameSystemManagedNodeComponentsResourceRequirements)
+
+	// With hugepages enabled (the default), SPDK memory comes from hugepages, so the memory
+	// limit is not held against data-engine-memory-size.
+	_, err := ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "1Gi"}}}`, nil)
+	require.NoError(t, err)
+
+	// With hugepages disabled, SPDK allocates data-engine-memory-size (default 2048Mi) of
+	// regular memory, so a limit below that would get the instance manager OOM-killed.
+	require.NoError(t, settingIndexer.Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataEngineHugepageEnabled), Namespace: testNamespace},
+		Value:      `{"v2":"false"}`,
+	}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "1Gi"}}}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "4Gi"}}}`, nil)
+	require.NoError(t, err)
+
+	// The check resolves per node: a too-low group override is rejected even when the global
+	// block is fine.
+	_, err = ds.ValidateSettingNodeGroupOverrides(requirements, `{"instance-manager-v2": {"limits": {"memory": "4Gi"}}}`,
+		map[string]string{"storage": `{"instance-manager-v2": {"limits": {"memory": "1Gi"}}}`})
+	require.ErrorContains(t, err, "node-storage")
+
+	// Changing the other settings involved is checked against the stored memory limit too:
+	// raising data-engine-memory-size above the limit is rejected.
+	require.NoError(t, settingIndexer.Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: requirements, Namespace: testNamespace},
+		Value:      `{"instance-manager-v2": {"limits": {"memory": "4Gi"}}}`,
+	}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineMemorySize), `{"v2":"8192"}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineMemorySize), `{"v2":"1024"}`, nil)
+	require.NoError(t, err)
+
+	// And so is disabling hugepages while the stored limit is below the stored memory size.
+	require.NoError(t, settingIndexer.Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataEngineMemorySize), Namespace: testNamespace},
+		Value:      `{"v2":"8192"}`,
+	}))
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineHugepageEnabled), `{"v2":"false"}`, nil)
+	require.ErrorContains(t, err, "node-storage")
+	_, err = ds.ValidateSettingNodeGroupOverrides(string(types.SettingNameDataEngineHugepageEnabled), `{"v2":"true"}`, nil)
+	require.NoError(t, err)
+}
+
+func TestGetNodeComponentResourceRequirementsForNode(t *testing.T) {
+	const testNamespace = "longhorn-system"
+	ds, lhClient, kubeClient, informerFactories := newNodeGroupTestDataStore(t)
+	settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	nodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-storage", Labels: map[string]string{types.NodeSettingGroupLabelKey: "storage"}}}
+	created, err := kubeClient.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, nodeIndexer.Add(created))
+
+	setting := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameSystemManagedNodeComponentsResourceRequirements), Namespace: testNamespace},
+		Value:      `{"instance-manager-v2": {"requests": {"cpu": "2"}}, "share-manager": {"requests": {"cpu": "50m"}}}`,
+		NodeGroupOverrides: map[string]string{
+			"storage": `{"instance-manager-v2": {"requests": {"cpu": "4", "memory": "1Gi"}, "limits": {"cpu": "4"}}}`,
+		},
+	}
+	createdSetting, err := lhClient.LonghornV1beta2().Settings(testNamespace).Create(context.TODO(), setting, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, settingIndexer.Add(createdSetting))
+
+	// The storage group replaces the instance manager block as a whole and inherits the share manager block.
+	im, err := ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentInstanceManagerV2, "node-storage")
+	require.NoError(t, err)
+	require.NotNil(t, im)
+	assert.Equal(t, "4", im.Requests.Cpu().String())
+	assert.Equal(t, "1Gi", im.Requests.Memory().String())
+	assert.Equal(t, "4", im.Limits.Cpu().String())
+	sm, err := ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentShareManager, "node-storage")
+	require.NoError(t, err)
+	require.NotNil(t, sm)
+	assert.Equal(t, "50m", sm.Requests.Cpu().String())
+
+	// An unlabeled node and the global accessor see the global block.
+	im, err = ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentInstanceManagerV2, "node-plain")
+	require.NoError(t, err)
+	require.NotNil(t, im)
+	assert.Equal(t, "2", im.Requests.Cpu().String())
+	assert.Nil(t, im.Limits)
+	sm, err = ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentShareManager, "")
+	require.NoError(t, err)
+	assert.Equal(t, "50m", sm.Requests.Cpu().String())
+
+	// A component the setting does not configure is nil.
+	bim, err := ds.GetNodeComponentResourceRequirementsForNode(types.NodeComponentBackingImageManager, "node-storage")
+	require.NoError(t, err)
+	assert.Nil(t, bim)
 }
