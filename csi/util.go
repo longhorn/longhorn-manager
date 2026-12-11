@@ -17,6 +17,8 @@ import (
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"k8s.io/mount-utils"
 
@@ -155,6 +157,8 @@ func getVolumeOptions(volumeID string, volOptions map[string]string) (*longhornc
 		}
 		vol.Migratable = isMigratable
 	}
+
+	vol.EndpointNetwork = volOptions["endpointNetwork"]
 
 	if encrypted, ok := volOptions["encrypted"]; ok {
 		isEncrypted, err := strconv.ParseBool(encrypted)
@@ -661,6 +665,19 @@ func requireExclusiveAccess(vol *longhornclient.Volume, capability *csi.VolumeCa
 	}
 
 	return isExclusive || mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER
+}
+
+// checkVolumeEndpointNetwork returns an error if the volume has its own
+// endpoint network. The CSI plugin is attached only to the network from the
+// endpoint-network-for-rwx-volume setting, so it cannot reach the share
+// manager of such a volume.
+func checkVolumeEndpointNetwork(vol *longhornclient.Volume) error {
+	if vol.EndpointNetwork == "" {
+		return nil
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s uses endpoint network %s and cannot be mounted by the Longhorn CSI driver; mount it from a client on that network",
+		vol.Name, vol.EndpointNetwork)
 }
 
 func getStageBlockVolumePath(stagingTargetPath, volumeID string) string {

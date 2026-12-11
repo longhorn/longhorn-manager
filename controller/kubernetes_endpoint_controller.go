@@ -19,6 +19,8 @@ import (
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
+
+	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
 
 const (
@@ -243,10 +245,19 @@ func (c *KubernetesEndpointController) syncShareManager(endpoint *corev1.Endpoin
 
 	log := getLoggerForKubernetesEndpoint(c.logger, endpoint)
 
+	// The Endpoint is named after the share manager, which is named after the volume.
+	volume, err := c.ds.GetVolumeRO(endpoint.Name)
+	if err != nil && !datastore.ErrorIsNotFound(err) {
+		return errors.Wrapf(err, "failed to get volume %v", endpoint.Name)
+	}
+
 	// A map of desired share manager IP and its pod.
 	desiredIPPod := make(map[string]*corev1.Pod)
 	for _, pod := range shareManagerPods {
-		endpointNetworkIP := c.ds.GetIPFromPodByCNISetting(pod, types.SettingNameEndpointNetworkForRWXVolume)
+		endpointNetworkIP, ok := shareManagerPodEndpointIP(pod, volume, log)
+		if !ok {
+			continue
+		}
 		if _, exist := desiredIPPod[endpointNetworkIP]; exist {
 			log.Warnf("Found duplicated share manager pod endpoint network IP %v", endpointNetworkIP)
 			continue
@@ -276,6 +287,46 @@ func (c *KubernetesEndpointController) syncShareManager(endpoint *corev1.Endpoin
 	updateEndpointSubsets(endpoint, ipSubsetToDelete, ipSubsetToAdd, addressToUpdate, log)
 
 	return nil
+}
+
+// shareManagerPodEndpointIP returns the IP to publish for a share manager pod.
+// It returns false when no IP should be published for the pod. The volume is nil
+// when it is not found.
+func shareManagerPodEndpointIP(pod *corev1.Pod, volume *longhorn.Volume, log logrus.FieldLogger) (string, bool) {
+	volumeHasOwnNetwork := volume != nil && volume.Spec.EndpointNetwork != types.CniNetworkNone
+	volumeFollowsSetting := volume != nil && volume.Spec.EndpointNetwork == types.CniNetworkNone
+
+	// Read the network from the pod annotation, not from the setting. The pod stays
+	// on the network it was created with, and the setting may have changed since then.
+	podNetwork, err := types.GetCNINetworkFromAnnotation(pod.Annotations[string(types.CNIAnnotationNetworks)], types.EndpointNetworkInterface)
+	if err != nil {
+		log.WithError(err).Warnf("Skipping share manager pod %v with an unreadable networks annotation", pod.Name)
+		return "", false
+	}
+
+	if podNetwork == types.CniNetworkNone {
+		if volumeHasOwnNetwork {
+			// A pod of this volume is always created with the network. Never publish the pod IP for it.
+			log.Warnf("Skipping share manager pod %v because it has no endpoint network annotation", pod.Name)
+			return "", false
+		}
+		return pod.Status.PodIP, true
+	}
+
+	ip, err := datastore.GetPodIPOnNetwork(pod, podNetwork)
+	if err == nil {
+		return ip, true
+	}
+	if volumeFollowsSetting {
+		// Volumes on the global setting keep the pod IP fallback for backward compatibility.
+		log.WithError(err).Warnf("Failed to get the IP of share manager pod %v on network %v, use pod IP %v", pod.Name, podNetwork, pod.Status.PodIP)
+		return pod.Status.PodIP, true
+	}
+	// Do not fall back to the pod IP here. Clients on a volume's own network cannot
+	// reach it. A missing volume is handled the same way, because Longhorn cannot
+	// tell whether it had its own network.
+	log.WithError(err).Infof("Skipping share manager pod %v without an IP on its endpoint network", pod.Name)
+	return "", false
 }
 
 func (c *KubernetesEndpointController) identifyIPSubsetToDelete(endpoint *corev1.Endpoints, desiredIPPod map[string]*corev1.Pod) map[string]bool { // nolint: staticcheck

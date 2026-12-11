@@ -994,7 +994,10 @@ func (s *DataStore) getMinNumCPUsFromAvailableNodes() (int64, error) {
 	return minNumCPUs, nil
 }
 
-func (s *DataStore) AreAllRWXVolumesDetached() (bool, error) {
+// AreRWXVolumesOnEndpointNetworkSettingDetached reports whether every RWX volume that
+// follows the endpoint-network-for-rwx-volume setting is detached. A volume with its own
+// endpoint network uses neither the setting nor the CSI plugin and is skipped.
+func (s *DataStore) AreRWXVolumesOnEndpointNetworkSettingDetached() (bool, error) {
 	volumes, err := s.ListVolumesRO()
 	if err != nil {
 		return false, err
@@ -1005,6 +1008,10 @@ func (s *DataStore) AreAllRWXVolumesDetached() (bool, error) {
 		}
 
 		if volume.Spec.Migratable {
+			continue
+		}
+
+		if volume.Spec.EndpointNetwork != "" {
 			continue
 		}
 
@@ -7946,6 +7953,31 @@ func (s *DataStore) IsEndpointNetworkForRWXVolumeInSetting() (bool, error) {
 	}
 
 	return endpointNetworkForRWXVolumeSetting.Value != "", nil
+}
+
+// GetVolumeEndpointNetwork returns the endpoint network of an RWX volume.
+//
+// Longhorn determines the endpoint network in the following order:
+//  1. The endpoint network specified in the volume (Spec.EndpointNetwork).
+//  2. The endpoint-network-for-rwx-volume setting.
+//
+// The returned value is a NetworkAttachmentDefinition in <namespace>/<name>
+// format. An empty value indicates that the volume uses the default Kubernetes
+// cluster network.
+func (s *DataStore) GetVolumeEndpointNetwork(volumeName string) (string, error) {
+	volume, err := s.GetVolumeRO(volumeName)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get volume %v", volumeName)
+	}
+	if volume.Spec.EndpointNetwork != "" {
+		return volume.Spec.EndpointNetwork, nil
+	}
+
+	setting, err := s.GetSettingWithAutoFillingRO(types.SettingNameEndpointNetworkForRWXVolume)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get setting %v", types.SettingNameEndpointNetworkForRWXVolume)
+	}
+	return setting.Value, nil
 }
 
 func (s *DataStore) IsVolumeLinkedCloneVolume(volName string) (bool, error) {

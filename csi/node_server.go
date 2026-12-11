@@ -582,6 +582,10 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 	}
 
+	if err := checkVolumeEndpointNetwork(volume); err != nil {
+		return nil, err
+	}
+
 	mounter, err := ns.getMounter(volume, volumeCapability, req.VolumeContext)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())

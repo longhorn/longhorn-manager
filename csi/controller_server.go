@@ -589,6 +589,10 @@ func (cs *ControllerServer) ControllerPublishVolume(ctx context.Context, req *cs
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
 	}
 
+	if err := checkVolumeEndpointNetwork(volume); err != nil {
+		return nil, err
+	}
+
 	if volume.Frontend != string(longhorn.VolumeFrontendBlockDev) &&
 		volume.Frontend != string(longhorn.VolumeFrontendUblk) {
 		return nil, status.Errorf(codes.InvalidArgument, "volume %s invalid frontend type %s", volumeID, volume.Frontend)

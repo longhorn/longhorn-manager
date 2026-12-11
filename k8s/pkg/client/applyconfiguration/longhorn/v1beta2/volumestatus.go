@@ -52,6 +52,9 @@ type VolumeStatusApplyConfiguration struct {
 	LastAutoSalvagedAt     *string                              `json:"lastAutoSalvagedAt,omitempty"`
 	ShareEndpoint          *string                              `json:"shareEndpoint,omitempty"`
 	ShareState             *longhornv1beta2.ShareManagerState   `json:"shareState,omitempty"`
+	// EndpointNetwork is the NAD (<namespace>/<name>) the share manager pod of this RWX volume is on,
+	// or will be on when it starts. Empty means the cluster network.
+	EndpointNetwork *string `json:"endpointNetwork,omitempty"`
 	// LastOnDemandSnapshotHashingCompleteAt is the RFC3339 timestamp (e.g., "2026-03-16T10:30:00Z") when the
 	// most recent on-demand snapshot checksum calculation completed.
 	// When this value matches SnapshotHashingRequestedAt, the requested on-demand checksum calculation is considered complete.
@@ -253,6 +256,14 @@ func (b *VolumeStatusApplyConfiguration) WithShareEndpoint(value string) *Volume
 // If called multiple times, the ShareState field is set to the value of the last call.
 func (b *VolumeStatusApplyConfiguration) WithShareState(value longhornv1beta2.ShareManagerState) *VolumeStatusApplyConfiguration {
 	b.ShareState = &value
+	return b
+}
+
+// WithEndpointNetwork sets the EndpointNetwork field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EndpointNetwork field is set to the value of the last call.
+func (b *VolumeStatusApplyConfiguration) WithEndpointNetwork(value string) *VolumeStatusApplyConfiguration {
+	b.EndpointNetwork = &value
 	return b
 }
 

@@ -192,6 +192,7 @@ func (m *VolumeManager) Create(name string, spec *longhorn.VolumeSpec, recurring
 			Size:                            spec.Size,
 			AccessMode:                      spec.AccessMode,
 			Migratable:                      spec.Migratable,
+			EndpointNetwork:                 spec.EndpointNetwork,
 			Encrypted:                       spec.Encrypted,
 			Frontend:                        spec.Frontend,
 			Image:                           "",

@@ -176,6 +176,172 @@ func TestValidateTopologyZonePin(t *testing.T) {
 	assert.NoError(t, validateTopologyZonePin(newVolume(nil, longhorn.ReplicaZoneSoftAntiAffinityDisabled)))
 }
 
+func TestValidateEndpointNetwork(t *testing.T) {
+	testCases := []struct {
+		name            string
+		endpointNetwork string
+		accessMode      longhorn.AccessMode
+		migratable      bool
+		expectedError   string
+	}{
+		{
+			name:       "no endpoint network on an RWO volume",
+			accessMode: longhorn.AccessModeReadWriteOnce,
+		},
+		{
+			name:       "no endpoint network on a migratable volume",
+			accessMode: longhorn.AccessModeReadWriteMany,
+			migratable: true,
+		},
+		{
+			name:            "endpoint network on a regular RWX volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+		},
+		{
+			name:            "endpoint network without a namespace",
+			endpointNetwork: "rwx-net",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "<NAMESPACE>/<NETWORK-ATTACHMENT-DEFINITION>",
+		},
+		{
+			name:            "endpoint network with an empty namespace",
+			endpointNetwork: "/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid namespace",
+		},
+		{
+			name:            "endpoint network with an invalid namespace",
+			endpointNetwork: "Kube System/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid namespace",
+		},
+		{
+			name:            "endpoint network with an empty name",
+			endpointNetwork: "kube-system/",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid network attachment definition name",
+		},
+		{
+			name:            "endpoint network with an invalid name",
+			endpointNetwork: "kube-system/rwx net a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid network attachment definition name",
+		},
+		{
+			name:            "endpoint network on an RWO volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteOnce,
+			expectedError:   "only supported in ReadWriteMany",
+		},
+		{
+			name:            "endpoint network on an RWOP volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteOncePod,
+			expectedError:   "only supported in ReadWriteMany",
+		},
+		{
+			name:            "endpoint network on a migratable volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			migratable:      true,
+			expectedError:   "not supported for migratable volumes",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateEndpointNetwork(&longhorn.Volume{
+				Spec: longhorn.VolumeSpec{
+					EndpointNetwork: tc.endpointNetwork,
+					AccessMode:      tc.accessMode,
+					Migratable:      tc.migratable,
+				},
+			})
+			if tc.expectedError == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.expectedError)
+		})
+	}
+}
+
+// newEndpointNetworkTestVolume returns an RWX volume that passes the checks in
+// Update up to the endpoint network checks.
+func newEndpointNetworkTestVolume(endpointNetwork string) *longhorn.Volume {
+	return &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-vol", Namespace: linkedCloneTestNamespace},
+		Spec: longhorn.VolumeSpec{
+			Size:                        1 << 30,
+			NumberOfReplicas:            1,
+			AccessMode:                  longhorn.AccessModeReadWriteMany,
+			DataEngine:                  longhorn.DataEngineTypeV1,
+			DataLocality:                longhorn.DataLocalityDisabled,
+			ReplicaAutoBalance:          longhorn.ReplicaAutoBalanceIgnored,
+			UnmapMarkSnapChainRemoved:   longhorn.UnmapMarkSnapChainRemovedIgnored,
+			ReplicaSoftAntiAffinity:     longhorn.ReplicaSoftAntiAffinityDefault,
+			ReplicaZoneSoftAntiAffinity: longhorn.ReplicaZoneSoftAntiAffinityDefault,
+			ReplicaDiskSoftAntiAffinity: longhorn.ReplicaDiskSoftAntiAffinityDefault,
+			OfflineRebuilding:           longhorn.VolumeOfflineRebuildingIgnored,
+			EndpointNetwork:             endpointNetwork,
+		},
+	}
+}
+
+func TestUpdateRejectsEndpointNetworkChange(t *testing.T) {
+	v := &volumeValidator{ds: newLinkedCloneTestDataStore(t, nil, nil)}
+	oldVolume := newEndpointNetworkTestVolume("kube-system/rwx-net-a")
+
+	// Update has later checks that this test does not set up. Without a change of
+	// the endpoint network, none of its errors is about the endpoint network.
+	if err := v.Update(nil, oldVolume, newEndpointNetworkTestVolume("kube-system/rwx-net-a")); err != nil {
+		assert.NotContains(t, err.Error(), "endpointNetwork")
+	}
+
+	for name, endpointNetwork := range map[string]string{
+		"changed": "kube-system/rwx-net-b",
+		"cleared": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := v.Update(nil, oldVolume, newEndpointNetworkTestVolume(endpointNetwork))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), ".spec.endpointNetwork")
+		})
+	}
+}
+
+func TestUpdateRechecksEndpointNetworkVolumeType(t *testing.T) {
+	v := &volumeValidator{ds: newLinkedCloneTestDataStore(t, nil, nil)}
+
+	t.Run("switched to RWO", func(t *testing.T) {
+		newVolume := newEndpointNetworkTestVolume("kube-system/rwx-net-a")
+		newVolume.Spec.AccessMode = longhorn.AccessModeReadWriteOnce
+		err := v.Update(nil, newEndpointNetworkTestVolume("kube-system/rwx-net-a"), newVolume)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "only supported in ReadWriteMany")
+	})
+
+	t.Run("made migratable", func(t *testing.T) {
+		newVolume := newEndpointNetworkTestVolume("kube-system/rwx-net-a")
+		newVolume.Spec.Migratable = true
+		err := v.Update(nil, newEndpointNetworkTestVolume("kube-system/rwx-net-a"), newVolume)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not supported for migratable volumes")
+	})
+
+	// The name is checked at creation only, so that an existing volume can still be
+	// updated and deleted if the name rules change.
+	t.Run("name that is rejected at creation", func(t *testing.T) {
+		const name = "Kube System/rwx-net-a"
+		require.Error(t, validateEndpointNetwork(newEndpointNetworkTestVolume(name)))
+		if err := v.Update(nil, newEndpointNetworkTestVolume(name), newEndpointNetworkTestVolume(name)); err != nil {
+			assert.NotContains(t, err.Error(), "endpointNetwork")
+		}
+	})
+}
+
 const linkedCloneTestNamespace = "longhorn-system"
 
 // newLinkedCloneTestDataStore returns a datastore whose volume and snapshot

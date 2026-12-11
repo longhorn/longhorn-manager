@@ -93,6 +93,9 @@ type Volume struct {
 
 	Migratable bool `json:"migratable"`
 
+	EndpointNetwork        string `json:"endpointNetwork"`
+	CurrentEndpointNetwork string `json:"currentEndpointNetwork"`
+
 	Encrypted bool `json:"encrypted"`
 
 	Replicas         []Replica        `json:"replicas"`
@@ -1463,6 +1466,10 @@ func volumeSchema(volume *client.Schema) {
 	volumeAccessMode.Default = longhorn.AccessModeReadWriteOnce
 	volume.ResourceFields["accessMode"] = volumeAccessMode
 
+	volumeEndpointNetwork := volume.ResourceFields["endpointNetwork"]
+	volumeEndpointNetwork.Create = true
+	volume.ResourceFields["endpointNetwork"] = volumeEndpointNetwork
+
 	volumeStaleReplicaTimeout := volume.ResourceFields["staleReplicaTimeout"]
 	volumeStaleReplicaTimeout.Create = true
 	volumeStaleReplicaTimeout.Default = 2880
@@ -1952,6 +1959,9 @@ func toVolumeResource(v *longhorn.Volume, vefs []*longhorn.EngineFrontend, ves [
 		OfflineRebuilding: v.Spec.OfflineRebuilding,
 
 		Migratable: v.Spec.Migratable,
+
+		EndpointNetwork:        v.Spec.EndpointNetwork,
+		CurrentEndpointNetwork: v.Status.EndpointNetwork,
 
 		Encrypted: v.Spec.Encrypted,
 

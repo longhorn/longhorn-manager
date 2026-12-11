@@ -1609,6 +1609,32 @@ func CreateCniAnnotationFromSetting(setting *longhorn.Setting, interfaceName str
 	return CreateCniAnnotation(endpointNetworks)
 }
 
+// GetCNINetworkFromAnnotation returns the <namespace>/<name> of the network requested
+// on the given interface in a k8s.v1.cni.cncf.io/networks annotation written by
+// CreateCniAnnotation. It returns CniNetworkNone when the annotation is empty or has no
+// entry for the interface.
+func GetCNINetworkFromAnnotation(annotation, interfaceName string) (string, error) {
+	if annotation == "" {
+		return CniNetworkNone, nil
+	}
+
+	var networks []struct {
+		Namespace string `json:"namespace"`
+		Name      string `json:"name"`
+		Interface string `json:"interface"`
+	}
+	if err := json.Unmarshal([]byte(annotation), &networks); err != nil {
+		return "", errors.Wrapf(err, "failed to unmarshal the %v annotation %q", CNIAnnotationNetworks, annotation)
+	}
+
+	for _, network := range networks {
+		if network.Interface == interfaceName {
+			return network.Namespace + "/" + network.Name, nil
+		}
+	}
+	return CniNetworkNone, nil
+}
+
 func BackupStoreRequireCredential(backupType string) bool {
 	return backupType == BackupStoreTypeS3 || backupType == BackupStoreTypeCIFS || backupType == BackupStoreTypeAZBlob
 }
