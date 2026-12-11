@@ -64,6 +64,7 @@ jobs:
       - name: Update crds.yaml and manifests
         run: |
           curl -fL "https://github.com/longhorn/longhorn-manager/raw/${{ steps.pr_info.outputs.BASE_BRANCH }}/k8s/crds.yaml" -o chart/templates/crds.yaml
+          curl -fL "https://github.com/longhorn/longhorn-manager/raw/${{ steps.pr_info.outputs.BASE_BRANCH }}/k8s/rest-api-roles.yaml" -o chart/templates/rest-api-roles.yaml
           bash scripts/generate-longhorn-yaml.sh
           bash scripts/helm-docs.sh
 

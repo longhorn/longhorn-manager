@@ -49,13 +49,7 @@ func (s *Server) BackupBackingImageDelete(w http.ResponseWriter, req *http.Reque
 	return nil
 }
 
-func (s *Server) BackupBackingImageRestore(w http.ResponseWriter, req *http.Request) error {
-	var input BackingImageRestoreInput
-	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
-
+func (s *Server) BackupBackingImageRestore(w http.ResponseWriter, req *http.Request, input *BackingImageRestoreInput) error {
 	backupBackingImageName := mux.Vars(req)["name"]
 	if err := s.m.RestoreBackupBackingImage(backupBackingImageName, input.Secret, input.SecretNamespace, input.DataEngine); err != nil {
 		return errors.Wrapf(err, "failed to restore backup backing image '%s'", backupBackingImageName)

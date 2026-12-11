@@ -490,6 +490,26 @@ func (m *VolumeManager) Activate(volumeName string, frontend string) (v *longhor
 	return v, nil
 }
 
+// BackupVolumeSyncedOnActivation returns the name of the backup volume that
+// activating the volume asks to synchronize, and nothing when there is none
+// to synchronize.
+func (m *VolumeManager) BackupVolumeSyncedOnActivation(volume *longhorn.Volume) (string, error) {
+	backupTargetName := volume.Spec.BackupTargetName
+	volumeName := volume.Labels[types.LonghornLabelBackupVolume]
+	if backupTargetName == "" || volumeName == "" {
+		// Activate refuses such a volume itself.
+		return "", nil
+	}
+	backupVolume, err := m.ds.GetBackupVolumeByBackupTargetAndVolumeRO(backupTargetName, volumeName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", errors.Wrapf(err, "failed to get backup volume: %v", volumeName)
+	}
+	return backupVolume.Name, nil
+}
+
 func (m *VolumeManager) triggerBackupVolumeToSync(volume *longhorn.Volume) error {
 	if volume.Spec.BackupTargetName == "" {
 		return errors.Errorf("failed to find the backup target label for volume: %v", volume.Name)

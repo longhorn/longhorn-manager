@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"fmt"
 	"time"
 
@@ -11,12 +12,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/longhorn/backupstore"
+
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
+
+// PVEncryptionSecret returns the namespace and the name of the Secret that
+// the PV of an encrypted volume refers to, given what the request asks for.
+func PVEncryptionSecret(secretNamespace, secretName string) (string, string) {
+	return cmp.Or(secretNamespace, "longhorn-system"), cmp.Or(secretName, "longhorn-crypto")
+}
 
 func (m *VolumeManager) PVCreate(name, pvName, fsType, secretNamespace, secretName, storageClassName string) (v *longhorn.Volume, err error) {
 	defer func() {
@@ -78,13 +86,7 @@ func (m *VolumeManager) PVCreate(name, pvName, fsType, secretNamespace, secretNa
 
 	pv := datastore.NewPVManifestForVolume(v, pvName, storageClassName, fsType)
 	if v.Spec.Encrypted {
-		if secretName == "" {
-			secretName = "longhorn-crypto"
-		}
-
-		if secretNamespace == "" {
-			secretNamespace = "longhorn-system"
-		}
+		secretNamespace, secretName = PVEncryptionSecret(secretNamespace, secretName)
 
 		secretRef := &corev1.SecretReference{
 			Name:      secretName,

@@ -1,8 +1,10 @@
 package types
 
 import (
+	"io/fs"
 	"os"
 
+	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -132,4 +134,67 @@ func UpdateDaemonSetTemplateBasedOnCNISettings(daemonSet *appsv1.DaemonSet, endp
 	}
 
 	updateAnnotation()
+}
+
+// The driver deployer Deployment of the chart in longhorn/longhorn mounts the
+// same token at the same place; keep the two in step.
+const (
+	longhornAPITokenVolumeName = "longhorn-api-token"
+	longhornAPITokenDirectory  = "/var/run/secrets/longhorn.io/api"
+	longhornAPITokenFileName   = "token"
+
+	// LonghornAPITokenFile is where a Longhorn component finds the token it
+	// presents to the Longhorn REST API.
+	LonghornAPITokenFile = longhornAPITokenDirectory + "/" + longhornAPITokenFileName
+
+	// longhornAPITokenExpirationSeconds is how long such a token lives. The
+	// kubelet replaces it in the file well before that.
+	longhornAPITokenExpirationSeconds = 3600
+)
+
+// AddLonghornAPITokenToPodSpec gives one container of a pod a ServiceAccount
+// token for the Longhorn REST API, at LonghornAPITokenFile. The token is
+// issued for LonghornAPIAudience only, so it is of no use against the
+// Kubernetes API server.
+func AddLonghornAPITokenToPodSpec(podSpec *corev1.PodSpec, containerName string) {
+	podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
+		Name: longhornAPITokenVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{
+					{
+						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+							Audience:          LonghornAPIAudience,
+							ExpirationSeconds: new(int64(longhornAPITokenExpirationSeconds)),
+							Path:              longhornAPITokenFileName,
+						},
+					},
+				},
+			},
+		},
+	})
+
+	for i := range podSpec.Containers {
+		if podSpec.Containers[i].Name != containerName {
+			continue
+		}
+		podSpec.Containers[i].VolumeMounts = append(podSpec.Containers[i].VolumeMounts, corev1.VolumeMount{
+			Name:      longhornAPITokenVolumeName,
+			MountPath: longhornAPITokenDirectory,
+			ReadOnly:  true,
+		})
+	}
+}
+
+// GetLonghornAPITokenFile returns the token file of this pod for the Longhorn
+// REST API, or an empty string when the pod has none. That is the case when
+// the pod was created from a manifest older than its image. The REST API then
+// serves the pod only while it does not enforce authentication.
+func GetLonghornAPITokenFile() string {
+	if _, err := os.Stat(LonghornAPITokenFile); errors.Is(err, fs.ErrNotExist) {
+		logrus.Warnf("Cannot find the Longhorn API token file %v, calling the Longhorn API without a token", LonghornAPITokenFile)
+		return ""
+	}
+	// A file that exists but cannot be read fails the requests of the client.
+	return LonghornAPITokenFile
 }

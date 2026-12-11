@@ -10,10 +10,10 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	"github.com/rancher/go-rancher/api"
 	"github.com/rancher/go-rancher/client"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -52,15 +52,10 @@ func (s *Server) backupTargetList(apiContext *api.ApiContext) (*client.GenericCo
 	return toBackupTargetCollection(bts, apiContext), nil
 }
 
-func (s *Server) BackupTargetCreate(rw http.ResponseWriter, req *http.Request) error {
-	var input BackupTarget
+func (s *Server) BackupTargetCreate(rw http.ResponseWriter, req *http.Request, input *BackupTarget) error {
 	apiContext := api.GetApiContext(req)
 
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
-
-	backupTargetSpec, err := newBackupTarget(input)
+	backupTargetSpec, err := newBackupTarget(*input)
 	if err != nil {
 		return err
 	}
@@ -85,16 +80,11 @@ func newBackupTarget(input BackupTarget) (*longhorn.BackupTargetSpec, error) {
 		PollInterval:     metav1.Duration{Duration: time.Duration(pollInterval) * time.Second}}, nil
 }
 
-func (s *Server) BackupTargetUpdate(rw http.ResponseWriter, req *http.Request) error {
-	var input BackupTarget
-
+func (s *Server) BackupTargetUpdate(rw http.ResponseWriter, req *http.Request, input *BackupTarget) error {
 	apiContext := api.GetApiContext(req)
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 
 	name := input.Name
-	backupTargetSpec, err := newBackupTarget(input)
+	backupTargetSpec, err := newBackupTarget(*input)
 	if err != nil {
 		return err
 	}
@@ -319,14 +309,9 @@ func (s *Server) backupListAll(apiContext *api.ApiContext) (*client.GenericColle
 	return toBackupCollection(bs), nil
 }
 
-func (s *Server) BackupGet(w http.ResponseWriter, req *http.Request) error {
-	var input BackupInput
-
+func (s *Server) BackupGet(w http.ResponseWriter, req *http.Request, input *BackupInput) error {
 	apiContext := api.GetApiContext(req)
 
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 	if input.Name == "" {
 		return errors.New("empty backup name is not allowed")
 	}
@@ -345,14 +330,9 @@ func (s *Server) BackupGet(w http.ResponseWriter, req *http.Request) error {
 	return nil
 }
 
-func (s *Server) BackupDelete(w http.ResponseWriter, req *http.Request) error {
-	var input BackupInput
-
+func (s *Server) BackupDelete(w http.ResponseWriter, req *http.Request, input *BackupInput) error {
 	apiContext := api.GetApiContext(req)
 
-	if err := apiContext.Read(&input); err != nil {
-		return err
-	}
 	if input.Name == "" {
 		return errors.New("empty backup name is not allowed")
 	}

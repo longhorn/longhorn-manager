@@ -55,6 +55,7 @@ const (
 	FlagServiceAccount            = "service-account"
 	FlagKubeConfig                = "kube-config"
 	FlagUpgradeVersionCheck       = "upgrade-version-check"
+	FlagAPIAuthMode               = "api-auth-mode"
 )
 
 const (
@@ -104,6 +105,11 @@ func DaemonCmd() *cli.Command {
 			&cli.BoolFlag{
 				Name:  FlagUpgradeVersionCheck,
 				Usage: "Enforce version checking for upgrades. If disabled, there will be no requirement for the necessary upgrade source version",
+			},
+			&cli.StringFlag{
+				Name:  FlagAPIAuthMode,
+				Value: string(api.AuthModeDisabled),
+				Usage: "Specify how the REST API treats the caller's Kubernetes bearer token: disabled (no check), audit (check and log, never block), or enforced (reject callers without the permission a route requires)",
 			},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
@@ -299,6 +305,10 @@ func startManager(cmd *cli.Command) error {
 		return fmt.Errorf("require %v", FlagServiceAccount)
 	}
 	kubeconfigPath := cmd.String(FlagKubeConfig)
+	apiAuthMode, err := api.ParseAuthMode(cmd.String(FlagAPIAuthMode))
+	if err != nil {
+		return err
+	}
 
 	if err := environmentCheck(); err != nil {
 		return errors.Wrap(err, "failed to check environment, please make sure you have iscsiadm/open-iscsi installed on the host")
@@ -381,10 +391,20 @@ func startManager(cmd *cli.Command) error {
 		return err
 	}
 
-	server := api.NewServer(m, wsc)
+	apiAuth, err := api.NewKubeAuth(apiAuthMode, clients.Namespace, clients.RESTConfig, logger)
+	if err != nil {
+		return err
+	}
+	logger.Infof("REST API auth mode is %v", apiAuthMode)
+	apiAuth.DelegateForwarding(serviceAccount, types.LonghornAPITokenFile)
+
+	server := api.NewServer(m, wsc, apiAuth)
 	router := http.Handler(api.NewRouter(server))
 	router = util.FilteredLoggingHandler(os.Stdout, router)
 	router = handlers.ProxyHeaders(router)
+	// Outside of ProxyHeaders, which replaces the remote address of a request
+	// with the X-Forwarded-For value the client sends.
+	router = api.WithPeerAddress(router)
 
 	listen := types.GetAPIServerAddressFromIP(currentIP)
 	logger.Infof("Listening on %s", listen)
@@ -404,7 +424,10 @@ func startManager(cmd *cli.Command) error {
 		}
 	}()
 
+	go apiAuth.RunDecisionSummaries(ctx)
+
 	<-ctx.Done()
+	apiAuth.FlushDecisionSummaries()
 	return nil
 }
 
