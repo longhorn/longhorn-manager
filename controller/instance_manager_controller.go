@@ -128,7 +128,11 @@ func updateInstanceManagerVersion(im *longhorn.InstanceManager) error {
 	}
 	defer func(cli io.Closer) {
 		if closeErr := cli.Close(); closeErr != nil {
-			logrus.WithError(closeErr).Warn("Failed to close instance manager client")
+			log := logrus.WithFields(logrus.Fields{
+				"instanceManager": im.Name,
+				"nodeID":          im.Spec.NodeID,
+			})
+			log.WithError(closeErr).Warn("Failed to close instance manager client")
 		}
 	}(cli)
 	apiMinVersion, apiVersion, proxyAPIMinVersion, proxyAPIVersion, err := cli.VersionGet()
@@ -383,7 +387,10 @@ func (imc *InstanceManagerController) syncInstanceManager(key string) (err error
 	im, err := imc.ds.GetInstanceManager(name)
 	if err != nil {
 		if datastore.ErrorIsNotFound(err) {
-			imc.logger.Warnf("Deleting instance manager pod %v since the instance manager is not found", name)
+			imc.logger.WithFields(logrus.Fields{
+				"instanceManager": im.Name,
+				"pod":             name,
+			}).Warn("Deleting instance manager pod because instance manager was not found")
 			return imc.cleanupInstanceManagerPod(name)
 		}
 		return errors.Wrap(err, "failed to get instance manager")
@@ -405,11 +412,11 @@ func (imc *InstanceManagerController) syncInstanceManager(key string) (err error
 			}
 			return err
 		}
-		log.Infof("Instance Manager got new owner %v", imc.controllerID)
+		log.WithField("ownerID", imc.controllerID).Info("Instance manager acquired new owner")
 	}
 
 	if im.DeletionTimestamp != nil {
-		log.Warnf("Deleting instance manager pod %v since the instance manager is being deleted", name)
+		log.WithField("pod", name).Warn("Deleting instance manager pod because instance manager is being deleted")
 		// the orphan instance CRs will be also deleted because of owner reference
 		return imc.cleanupInstanceManagerPod(im.Name)
 	}
@@ -420,7 +427,7 @@ func (imc *InstanceManagerController) syncInstanceManager(key string) (err error
 			_, err = imc.ds.UpdateInstanceManagerStatus(im)
 		}
 		if apierrors.IsConflict(errors.Cause(err)) {
-			log.WithError(err).Debugf("Requeue %v due to conflict", key)
+			log.WithError(err).WithField("key", key).Debug("Requeueing instance manager due to conflict")
 			imc.enqueueInstanceManager(im)
 			err = nil
 		}
@@ -534,8 +541,13 @@ func (imc *InstanceManagerController) syncInPlaceUpgradedInstanceManagerPod(im *
 		return true, errors.Wrapf(err, "failed to patch instance manager pod %v image from %v to %v", pod.Name, currentImage, im.Spec.Image)
 	}
 
-	getLoggerForInstanceManager(imc.logger, im).Infof("Patched instance manager pod %v image from %v to %v for instance manager upgrade %v",
-		pod.Name, currentImage, im.Spec.Image, imu.Name)
+	getLoggerForInstanceManager(imc.logger, im).WithFields(logrus.Fields{
+		"pod":                        pod.Name,
+		"container":                  "instance-manager",
+		"previousImage":              currentImage,
+		"targetImage":                im.Spec.Image,
+		"instanceManagerUpgradeName": imu.Name,
+	}).Info("Patched instance manager pod image for in-place upgrade")
 	return true, nil
 }
 
@@ -566,7 +578,10 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 	previousState := im.Status.CurrentState
 	defer func() {
 		if previousState != im.Status.CurrentState {
-			log.Infof("Instance manager state is updated from %v to %v after syncing with the pod", previousState, im.Status.CurrentState)
+			log.WithFields(logrus.Fields{
+				"previousState": previousState,
+				"currentState":  im.Status.CurrentState,
+			}).Info("Instance manager state updated after syncing with pod")
 		}
 	}()
 
@@ -593,7 +608,10 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 			im.Status.CurrentState = longhorn.InstanceManagerStateStopped
 			return nil
 		}
-		imc.logger.Warnf("Instance manager pod %v is not found, updating the instance manager state from %s to error", im.Name, im.Status.CurrentState)
+		log.WithFields(logrus.Fields{
+			"previousState": im.Status.CurrentState,
+			"targetState":   longhorn.InstanceManagerStateError,
+		}).Warn("Instance manager pod not found, updating state to error")
 		im.Status.CurrentState = longhorn.InstanceManagerStateError
 		return nil
 	}
@@ -606,7 +624,10 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 				longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonPodUpgrading, "")
 			return nil
 		}
-		imc.logger.Warnf("Instance manager pod %v is being deleted, updating the instance manager state from %s to error", im.Name, im.Status.CurrentState)
+		log.WithFields(logrus.Fields{
+			"previousState": im.Status.CurrentState,
+			"targetState":   longhorn.InstanceManagerStateError,
+		}).Warn("Instance manager pod is being deleted, updating state to error")
 		im.Status.CurrentState = longhorn.InstanceManagerStateError
 		im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady,
 			longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonPodDeleting, "")
@@ -653,7 +674,11 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 				longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonPodUpgrading, "")
 			return nil
 		}
-		imc.logger.Warnf("Instance manager pod %v is in phase %s, updating the instance manager state from %s to error", im.Name, pod.Status.Phase, im.Status.CurrentState)
+		log.WithFields(logrus.Fields{
+			"podPhase":      pod.Status.Phase,
+			"previousState": im.Status.CurrentState,
+			"targetState":   longhorn.InstanceManagerStateError,
+		}).Warn("Instance manager pod in unexpected phase, updating state to error")
 		im.Status.CurrentState = longhorn.InstanceManagerStateError
 		im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady,
 			longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonPodFailed, fmt.Sprintf("Instance manager pod is in phase %s", pod.Status.Phase))
@@ -672,7 +697,8 @@ func (imc *InstanceManagerController) syncStatusWithNode(im *longhorn.InstanceMa
 	if isDown {
 		if im.Status.CurrentState != longhorn.InstanceManagerStateError && im.Status.CurrentState != longhorn.InstanceManagerStateUnknown {
 			im.Status.CurrentState = longhorn.InstanceManagerStateUnknown
-			log.Infof("Updated the non-error instance manager to state %v due to node down or deleted", longhorn.InstanceManagerStateUnknown)
+			log.WithField("targetState", longhorn.InstanceManagerStateUnknown).
+				Info("Updated non-error instance manager to unknown state because node is down or deleted")
 			im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeNodeReady,
 				longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonNodeDown, "Instance manager node is down or deleted")
 		}
@@ -749,13 +775,15 @@ func (imc *InstanceManagerController) syncLogSettingsToInstanceManagerPod(im *lo
 		return nil
 	}
 
+	log := getLoggerForInstanceManager(imc.logger, im)
+
 	client, err := engineapi.NewInstanceManagerClient(im, false)
 	if err != nil {
 		return errors.Wrapf(err, "failed to create instance manager client for %v", im.Name)
 	}
 	defer func(client io.Closer) {
 		if closeErr := client.Close(); closeErr != nil {
-			imc.logger.WithError(closeErr).Warn("Failed to close instance manager client")
+			log.WithError(closeErr).Warn("Failed to close instance manager client")
 		}
 	}(client)
 
@@ -805,7 +833,7 @@ func (imc *InstanceManagerController) syncLogSettingsToInstanceManagerPod(im *lo
 }
 
 func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) error {
-	log := getLoggerForInstanceManager(imc.logger, im)
+	log := getLoggerForInstanceManager(imc.logger, im).WithField("pod", im.Name)
 
 	imu, err := imc.ds.GetPendingOrActiveInstanceManagerUpgradeByNodeAndImageRO(im.Spec.NodeID, im.Spec.Image)
 	if err != nil {
@@ -814,7 +842,7 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 
 	err = imc.syncLogSettingsToInstanceManagerPod(im)
 	if err != nil {
-		log.WithError(err).Warnf("Failed to sync log settings to instance manager pod %v", im.Name)
+		log.WithError(err).Warn("Failed to sync log settings to instance manager pod")
 	}
 
 	instanceManagerUpgradeInProgress, err := imc.syncInPlaceUpgradedInstanceManagerPod(im, imu)
@@ -846,7 +874,7 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 
 	dataEngineCPUMaskIsApplied, err := imc.isDateEngineCPUMaskCoreNumberApplied(im)
 	if err != nil {
-		log.WithError(err).Warnf("Failed to sync date engine CPU mask to instance manager pod %v", im.Name)
+		log.WithError(err).Warn("Failed to sync date engine CPU mask to instance manager pod")
 	}
 
 	// hugepageSettingApplied: true means the pod is safe to keep (either settings
@@ -860,7 +888,7 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 		// claim the hugepage settings are synced when capacity/sync could not be verified.
 		hugepageSettingApplied = true
 		hugepageSettingsSynced = false
-		log.WithError(err).Warnf("Failed to check hugepage setting applied state for instance manager pod %v", im.Name)
+		log.WithError(err).Warn("Failed to check hugepage setting applied state for instance manager pod")
 	}
 
 	isSettingSynced, unSyncedSettings, isPodDeletedOrNotRunning, areInstancesRunningInPod, err := imc.areDangerZoneSettingsSyncedToIMPod(im)
@@ -881,7 +909,8 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 			im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeSettingSynced,
 				longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonSettingNotSynced,
 				fmt.Sprintf("Settings %v are not synced; skipping pod deletion because sufficient hugepage capacity for rescheduling cannot be confirmed", unSyncedSettings))
-			log.Warnf("Skipping deletion of instance manager pod %v because sufficient hugepage capacity for rescheduling cannot be confirmed", im.Name)
+			log.WithField("unsyncedSettings", unSyncedSettings).
+				Warn("Skipping deletion of instance manager pod because sufficient hugepage capacity for rescheduling cannot be confirmed")
 			return nil
 		}
 
@@ -898,10 +927,14 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 	}
 
 	if isPodDeletedOrNotRunning {
-		log.Warnf("Instance manager pod %v is deleted or not running, recreating the pod", im.Name)
+		log.Warn("Instance manager pod is deleted or not running, recreating pod")
 	} else {
-		log.Warnf("Deleting instance manager pod %v because some danger zone settings are not synced since no instances are running and the following conditions are met: "+
-			"setting is not synced (%v) or data engine CPU mask is not applied (%v) or hugepage setting is not applied (%v)", im.Name, !isSettingSynced, !dataEngineCPUMaskIsApplied, !hugepageSettingApplied)
+		log.WithFields(logrus.Fields{
+			"settingSynced":            isSettingSynced,
+			"dataEngineCPUMaskApplied": dataEngineCPUMaskIsApplied,
+			"hugepageSettingApplied":   hugepageSettingApplied,
+		}).Warn("Deleting instance manager pod because some danger zone settings are not synced since no instances are running and the following conditions are met: " +
+			"setting is not synced or data engine CPU mask is not applied or hugepage setting is not applied")
 	}
 
 	if err := imc.cleanupInstanceManagerPod(im.Name); err != nil {
@@ -926,10 +959,10 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 	backoffID := im.Name
 	if imc.backoff.IsInBackOffSinceUpdate(backoffID, time.Now()) {
 		backoffDuration := imc.backoff.Get(backoffID)
-		log.Infof("Skipping pod creation for instance manager %s, will retry after backoff of %s", im.Name, backoffDuration)
+		log.WithField("backoffDuration", backoffDuration).Infof("Skipping pod creation, will retry after backoff of %s", im.Name, backoffDuration)
 		return enqueueAfterDelay(imc.queue, im, backoffDuration)
 	}
-	log.Infof("Creating pod for instance manager %s", im.Name)
+	log.Info("Creating pod for instance manager")
 	imc.backoff.Next(backoffID, time.Now())
 	if err := imc.createInstanceManagerPod(im); err != nil {
 		return errors.Wrap(err, "failed to create pod for instance manager")
@@ -966,7 +999,11 @@ func (imc *InstanceManagerController) annotateCASafeToEvict(im *longhorn.Instanc
 		return nil
 	}
 
-	imc.logger.Infof("Updating annotation %v for pod %v/%v", types.KubernetesClusterAutoscalerSafeToEvictKey, pod.Namespace, pod.Name)
+	getLoggerForInstanceManager(imc.logger, im).WithFields(logrus.Fields{
+		"pod":          pod.Name,
+		"podNamespace": pod.Namespace,
+		"annotation":   types.KubernetesClusterAutoscalerSafeToEvictKey,
+	}).Info("Updating cluster autoscaler safe-to-evict annotation on instance manager pod")
 	if _, err := imc.kubeClient.CoreV1().Pods(pod.Namespace).Update(context.TODO(), pod, metav1.UpdateOptions{}); err != nil {
 		return err
 	}
@@ -1198,8 +1235,11 @@ func (imc *InstanceManagerController) isSettingLogPathSynced(setting *longhorn.S
 			if filepath.Clean(v.HostPath.Path) == normalizedLogPath {
 				return true, nil
 			}
-			imc.logger.Warnf("Instance manager pod %v log path %v is not synced with setting %v value %v",
-				pod.Name, filepath.Clean(v.HostPath.Path), types.SettingNameLogPath, normalizedLogPath)
+			imc.logger.WithFields(logrus.Fields{
+				"pod":         pod.Name,
+				"desiredPath": normalizedLogPath,
+				"setting":     types.SettingNameLogPath,
+			}).Warn("Instance manager pod log path is not synced with setting")
 			return false, nil
 		}
 	}
@@ -1610,6 +1650,8 @@ func (imc *InstanceManagerController) syncInstanceManagerPDB(im *longhorn.Instan
 		return nil
 	}
 
+	log := getLoggerForInstanceManager(imc.logger, im)
+
 	unschedulable, err := imc.ds.IsKubeNodeUnschedulable(im.Spec.NodeID)
 	if err != nil {
 		return err
@@ -1641,11 +1683,14 @@ func (imc *InstanceManagerController) syncInstanceManagerPDB(im *longhorn.Instan
 		}
 
 		if !canDeletePDB {
-			imc.logger.Infof("Node %v is marked unschedulable but removing %v PDB is blocked: %v ", im.Name, imc.controllerID, msg)
+			log.WithFields(logrus.Fields{
+				"pdb":    im.Name,
+				"reason": msg,
+			}).Info("Node is marked unschedulable but removing PDB is blocked")
 			return nil
 		}
 
-		imc.logger.Infof("Removing %v PDB since Node %v is marked unschedulable", im.Name, imc.controllerID)
+		log.WithField("pdb", im.Name, "node", imc.controllerID).Info("Removing PDB since node is marked unschedulable")
 		if err := imc.deleteInstanceManagerPDB(im); err != nil {
 			return err
 		}
@@ -1676,7 +1721,10 @@ func (imc *InstanceManagerController) syncInstanceManagerPDB(im *longhorn.Instan
 		}
 
 		if !canDeletePDB {
-			imc.logger.Debugf("Autoscaler is enabled but removing %v PDB for node %v is blocked: %v", im.Name, imc.controllerID, msg)
+			log.WithFields(logrus.Fields{
+				"pdb":    im.Name,
+				"reason": msg,
+			}).Debug("Autoscaler is enabled but removing PDB is blocked")
 			if imPDB == nil {
 				return imc.createInstanceManagerPDB(im)
 			}
@@ -1741,7 +1789,7 @@ func (imc *InstanceManagerController) cleanUpPDBForNonExistingIM() error {
 
 func (imc *InstanceManagerController) deleteInstanceManagerPDB(im *longhorn.InstanceManager) error {
 	name := types.GetPDBName(im)
-	imc.logger.Infof("Deleting %v PDB", name)
+	getLoggerForInstanceManager(imc.logger, im).WithField("pdb", name).Info("Deleting instance manager PDB")
 	err := imc.ds.DeletePDB(name)
 	if err != nil && !datastore.ErrorIsNotFound(err) {
 		return err
@@ -2003,7 +2051,7 @@ func (imc *InstanceManagerController) areAllInstanceRemovedFromNodeByType(nodeNa
 
 func (imc *InstanceManagerController) createInstanceManagerPDB(im *longhorn.InstanceManager) error {
 	instanceManagerPDB := imc.generateInstanceManagerPDBManifest(im)
-	imc.logger.Infof("Creating %v PDB", instanceManagerPDB.Name)
+	getLoggerForInstanceManager(imc.logger, im).WithField("pdb", instanceManagerPDB.Name).Info("Creating instance manager PDB")
 	if _, err := imc.ds.CreatePDB(instanceManagerPDB); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			return nil
@@ -2144,7 +2192,10 @@ func (imc *InstanceManagerController) cleanupInstanceManagerPod(imName string) e
 		return err
 	}
 	if pod != nil && pod.DeletionTimestamp == nil {
-		imc.logger.Infof("Deleting instance manager pod %v for instance manager %v", pod.Name, imName)
+		imc.logger.WithFields(logrus.Fields{
+			"instanceManager": imName,
+			"pod":             pod.Name,
+		}).Info("Deleting instance manager pod")
 		if err := imc.ds.DeletePod(pod.Name); err != nil {
 			return err
 		}
@@ -2179,7 +2230,7 @@ func (imc *InstanceManagerController) createInstanceManagerPod(im *longhorn.Inst
 		return err
 	}
 
-	log.Info("Creating instance manager pod")
+	log.WithField("pod", podSpec.Name).Info("Creating instance manager pod")
 	if _, err := imc.ds.CreatePod(podSpec); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			return nil
@@ -2277,7 +2328,10 @@ func (imc *InstanceManagerController) setPodExtraAnnotations(podSpec *corev1.Pod
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		imc.logger.WithError(err).Warnf("Failed to find the %s backup target", types.DefaultBackupTargetName)
+		imc.logger.WithError(err).WithFields(logrus.Fields{
+			"pod":          podSpec.Name,
+			"backupTarget": types.DefaultBackupTargetName,
+		}).Warn("Failed to find default backup target")
 		return nil
 	}
 
@@ -2286,7 +2340,11 @@ func (imc *InstanceManagerController) setPodExtraAnnotations(podSpec *corev1.Pod
 		return err
 	}
 	if awsIAMRoleArn != "" {
-		imc.logger.Infof("Setting AWS IAM Role ARN annotation for instance manager pod %s: %s", podSpec.Name, awsIAMRoleArn)
+		imc.logger.WithFields(logrus.Fields{
+			"pod":          podSpec.Name,
+			"awsIAMRole":   awsIAMRoleArn,
+			"backupTarget": types.DefaultBackupTargetName,
+		}).Info("Setting AWS IAM Role ARN annotation for instance manager pod")
 		podSpec.Annotations[types.AWSIAMRoleAnnotation] = awsIAMRoleArn
 	}
 
@@ -2321,19 +2379,19 @@ func (imc *InstanceManagerController) getLogPath() (string, error) {
 
 	parent := filepath.Dir(logPath)
 	if parent == "." || parent == string(filepath.Separator) {
-		imc.logger.Warnf("Log path %q is not a valid directory, using default log directory", logPath)
+		imc.logger.WithField("logPath", logPath).Warn("Log path is not a valid directory, using default log directory")
 		logPath = types.DefaultLogDirectoryOnHost
 	}
 
 	if st, err := lhns.Stat(parent); err != nil {
-		imc.logger.WithError(err).Warnf("Failed to stat parent of log path %q, using default log directory", logPath)
+		imc.logger.WithError(err).WithField("logPath", logPath).Warn("Failed to stat parent of log path, using default log directory")
 		logPath = types.DefaultLogDirectoryOnHost
 	} else {
 		if !st.IsDir() {
-			imc.logger.Warnf("Parent of log path %q is not a directory, using default log directory", logPath)
+			imc.logger.WithField("logPath", logPath).Warn("Parent of log path is not a directory, using default log directory")
 			logPath = types.DefaultLogDirectoryOnHost
 		}
-		imc.logger.Infof("Using log path %q", logPath)
+		imc.logger.WithField("logPath", logPath).Info("Using log path for instance manager pod")
 	}
 
 	return logPath, nil
@@ -2481,7 +2539,10 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			args = append(args, "--spdk-no-hugepage")
 		}
 
-		imc.logger.Infof("Creating instance manager pod %v with args %+v", podSpec.Name, args)
+		getLoggerForInstanceManager(imc.logger, im).WithFields(logrus.Fields{
+			"pod":  podSpec.Name,
+			"args": args,
+		}).Info("Creating instance manager pod with args")
 
 		podSpec.Spec.Containers[0].Args = args
 
@@ -2744,7 +2805,7 @@ func (imc *InstanceManagerController) deleteOrphans(im *longhorn.InstanceManager
 }
 
 func (imc *InstanceManagerController) deleteOrphan(orphan *longhorn.Orphan) error {
-	imc.logger.Infof("Deleting Orphan %v", orphan.Name)
+	imc.logger.WithField("orphan", orphan.Name).Info("Deleting Orphan")
 	if err := imc.ds.DeleteOrphan(orphan.Name); err != nil {
 		if datastore.ErrorIsNotFound(err) {
 			return nil
@@ -2765,7 +2826,13 @@ func (imc *InstanceManagerController) canDeleteOrphan(orphan *longhorn.Orphan, i
 
 	canDelete := imTerminating || autoDeleteAllowed || !instanceExist || instanceCRScheduledBack
 	if !canDelete {
-		imc.logger.Debugf("Orphan %v is not ready to be deleted, imTerminating: %v, autoDeleteAllowed: %v, instanceExist: %v, instanceCRScheduledBack: %v", orphan.Name, imTerminating, autoDeleteAllowed, instanceExist, instanceCRScheduledBack)
+		imc.logger.WithFields(logrus.Fields{
+			"orphan":                  orphan.Name,
+			"imTerminating":           imTerminating,
+			"autoDeleteAllowed":       autoDeleteAllowed,
+			"instanceExist":           instanceExist,
+			"instanceCRScheduledBack": instanceCRScheduledBack,
+		}).Debug("Orphan is not ready to be deleted")
 	}
 
 	return canDelete
@@ -2886,10 +2953,10 @@ func (imc *InstanceManagerController) stopBackingImageMonitoring(imName string) 
 }
 
 func (imc *InstanceManagerController) startMonitoring(im *longhorn.InstanceManager) {
-	log := imc.logger.WithField("instance manager", im.Name)
+	log := getLoggerForInstanceManager(imc.logger, im)
 
 	if im.Status.IP == "" {
-		log.Errorf("IP is not set before monitoring")
+		log.Error("IP is not set before monitoring")
 		return
 	}
 
@@ -2903,7 +2970,7 @@ func (imc *InstanceManagerController) startMonitoring(im *longhorn.InstanceManag
 	// TODO: #2441 refactor this when we do the resource monitoring refactor
 	client, err := engineapi.NewInstanceManagerClient(im, false)
 	if err != nil {
-		log.WithError(err).Errorf("Failed to initialize im client to %v before monitoring", im.Name)
+		log.WithError(err).Error("Failed to initialize im client before monitoring")
 		return
 	}
 
@@ -2932,7 +2999,7 @@ func (imc *InstanceManagerController) startMonitoring(im *longhorn.InstanceManag
 	go func() {
 		<-monitorVoluntaryStopCh
 		if closeErr := client.Close(); closeErr != nil {
-			imc.logger.WithError(closeErr).Warn("Failed to close instance manager client during stopping instance manager monitor")
+			log.WithError(closeErr).Warn("Failed to close instance manager client during stopping instance manager monitor")
 		}
 		imc.instanceManagerMonitorMutex.Lock()
 		delete(imc.instanceManagerMonitorMap, im.Name)
@@ -2966,7 +3033,7 @@ func (m *InstanceManagerMonitor) Run() {
 	ctx, cancel := context.WithCancel(context.TODO())
 	notifier, err := m.client.InstanceWatch(ctx)
 	if err != nil {
-		m.logger.WithError(err).Errorf("Failed to get the notifier for monitoring")
+		m.logger.WithError(err).Error("Failed to get the notifier for monitoring")
 		cancel()
 		close(m.monitorVoluntaryStopCh)
 		return
@@ -2983,7 +3050,8 @@ func (m *InstanceManagerMonitor) Run() {
 		continuousFailureCount := 0
 		for {
 			if continuousFailureCount >= engineapi.MaxMonitorRetryCount {
-				m.logger.Errorf("Instance manager monitor streaming continuously errors receiving items for %v times, will stop the monitor itself", engineapi.MaxMonitorRetryCount)
+				m.logger.WithField("maxMonitorRetryCount", engineapi.MaxMonitorRetryCount).
+					Error("Instance manager monitor streaming continuously errors receiving items, stopping monitor")
 				m.StopMonitorWithLock()
 			}
 
@@ -2998,8 +3066,9 @@ func (m *InstanceManagerMonitor) Run() {
 				_, err = notifier.(*imapi.InstanceStream).Recv()
 			}
 			if err != nil {
-				m.logger.WithError(err).Error("Failed to receive next item in instance watch")
 				continuousFailureCount++
+				m.logger.WithError(err).WithField("continuousFailureCount", continuousFailureCount).
+					Error("Failed to receive next item in instance watch")
 				time.Sleep(engineapi.MinPollCount * engineapi.PollInterval)
 			} else {
 				m.lock.Lock()
@@ -3059,7 +3128,10 @@ func (m *InstanceManagerMonitor) pollInstanceMap() (im *longhorn.InstanceManager
 	}
 
 	if im.Status.OwnerID != m.controllerID {
-		m.logger.Warnf("Stop monitoring the instance manager on this node (%v) because the instance manager has new ownerID %v", m.controllerID, im.Status.OwnerID)
+		m.logger.WithFields(logrus.Fields{
+			"controllerID": m.controllerID,
+			"ownerID":      im.Status.OwnerID,
+		}).Warn("Stop monitoring instance manager on this node because ownership changed")
 		return nil, nil, true
 	}
 
@@ -3137,7 +3209,7 @@ func (m *InstanceManagerMonitor) syncOrphans(im *longhorn.InstanceManager, insta
 	engineProcesses, _, replicaProcesses, shardProcesses, shardGroupProcesses := m.categorizeProcesses(instanceMap)
 	existOrphansList, err := m.ds.ListInstanceOrphansByInstanceManagerRO(im.Name)
 	if err != nil {
-		m.logger.WithError(err).Errorf("Failed to list orphans on node %s", im.Spec.NodeID)
+		m.logger.WithError(err).WithField("nodeID", im.Spec.NodeID).Error("Failed to list orphans for instance manager")
 		return
 	}
 	existOrphans := make(map[string]bool)
@@ -3178,7 +3250,8 @@ func (imc *InstanceManagerController) syncInstanceManagerUpgrade(im *longhorn.In
 		return err
 	}
 	if !allowed {
-		log.Debugf("Skipping automatic V2 instance manager upgrade because %v is disabled", types.SettingNameAllowInstanceManagerAutomaticUpgrade)
+		log.WithField("setting", types.SettingNameAllowInstanceManagerAutomaticUpgrade).
+			Debug("Skipping automatic V2 instance manager upgrade because setting is disabled")
 		return nil
 	}
 
@@ -3202,7 +3275,10 @@ func (imc *InstanceManagerController) syncInstanceManagerUpgrade(im *longhorn.In
 				StartAt:     startTime,
 			},
 		}
-		log.Infof("Creating InstanceManagerUpgradeControl for target image %v with start time %v", defaultIMImage, startTime)
+		log.WithFields(logrus.Fields{
+			"targetImage": defaultIMImage,
+			"startAt":     startTime,
+		}).Info("Creating InstanceManagerUpgradeControl")
 		if _, err := imc.ds.CreateInstanceManagerUpgradeControl(newIMUC); err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				return nil
@@ -3219,13 +3295,20 @@ func (imc *InstanceManagerController) syncInstanceManagerUpgrade(im *longhorn.In
 
 	needsUpdate := false
 	if imuc.Spec.TargetImage != defaultIMImage {
-		log.Infof("Updating InstanceManagerUpgradeControl target image from %v to %v", imuc.Spec.TargetImage, defaultIMImage)
+		log.WithFields(logrus.Fields{
+			"previousTargetImage": imuc.Spec.TargetImage,
+			"targetImage":         defaultIMImage,
+		}).Info("Updating InstanceManagerUpgradeControl target image")
 		imuc.Spec.TargetImage = defaultIMImage
 		needsUpdate = true
 	}
 
 	if !upgradeStarted && imuc.Spec.StartAt != startTime {
-		log.Infof("Updating InstanceManagerUpgradeControl start time from %v to %v", imuc.Spec.StartAt, startTime)
+		log.WithFields(logrus.Fields{
+			"instanceManagerUpgradeControl": types.InstanceManagerUpgradeControlName,
+			"previousStartAt":               imuc.Spec.StartAt,
+			"startAt":                       startTime,
+		}).Info("Updating InstanceManagerUpgradeControl start time")
 		imuc.Spec.StartAt = startTime
 		needsUpdate = true
 	}
@@ -3337,7 +3420,10 @@ func (m *InstanceManagerMonitor) createOrphanForInstances(existOrphans map[strin
 			continue
 		}
 		if instance.Spec.DataEngine != expectedDataEngine {
-			m.logger.Debugf("Skipping orphan creation, instance %s is not data engine %s", instanceName, expectedDataEngine)
+			m.logger.WithFields(logrus.Fields{
+				"instance":           instanceName,
+				"expectedDataEngine": expectedDataEngine,
+			}).Debug("Skipping orphan creation because instance data engine does not match")
 			continue
 		}
 		if instance.Status.UUID == "" {
@@ -3350,15 +3436,25 @@ func (m *InstanceManagerMonitor) createOrphanForInstances(existOrphans map[strin
 			continue
 		}
 		if isOrphaned, err := orphanFilter(instanceName, im.Name); err != nil {
-			m.logger.WithError(err).Errorf("Failed to check %v orphan for instance %v", orphanType, instanceName)
+			m.logger.WithError(err).WithFields(logrus.Fields{
+				"orphanType": orphanType,
+				"instance":   instanceName,
+			}).Error("Failed to check orphan status for instance")
 		} else if isOrphaned {
 			m.logger.WithFields(logrus.Fields{
+				"orphanType":    orphanType,
+				"orphan":        orphanName,
+				"instance":      instanceName,
 				"instanceState": instance.Status.State,
 				"instanceUUID":  instance.Status.UUID,
-			}).Infof("Creating %s Orphan %v for orphaned instance %v", orphanType, orphanName, instanceName)
+			}).Info("Creating Orphan for orphaned instance")
 			newOrphan, err := m.createOrphan(orphanName, im, instanceName, instance.Status.UUID, orphanType, instance.Spec.DataEngine)
 			if err != nil {
-				m.logger.WithError(err).Errorf("Failed to create %v orphan for instance %v", orphanType, instanceName)
+				m.logger.WithError(err).WithFields(logrus.Fields{
+					"orphanType": orphanType,
+					"orphan":     orphanName,
+					"instance":   instanceName,
+				}).Error("Failed to create orphan for instance")
 			} else if newOrphan != nil {
 				existOrphans[newOrphan.Name] = true
 			}
