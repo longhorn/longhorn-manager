@@ -72,10 +72,12 @@ type Volume struct {
 	BackupTargetName                string                                 `json:"backupTargetName"`
 	DataLayout                      longhorn.VolumeDataLayout              `json:"dataLayout"`
 
-	DiskSelector         []string                      `json:"diskSelector"`
-	NodeSelector         []string                      `json:"nodeSelector"`
-	TopologyRequirement  []longhorn.VolumeTopologyTerm `json:"topologyRequirement"`
-	RecurringJobSelector []longhorn.VolumeRecurringJob `json:"recurringJobSelector"`
+	DiskSelector                []string                              `json:"diskSelector"`
+	NodeSelector                []string                              `json:"nodeSelector"`
+	TopologyRequirement         []longhorn.VolumeTopologyTerm         `json:"topologyRequirement"`
+	VolumeAntiAffinity          longhorn.VolumeAntiAffinity           `json:"volumeAntiAffinity"`
+	InheritedVolumeAntiAffinity *longhorn.InheritedVolumeAntiAffinity `json:"inheritedVolumeAntiAffinity"`
+	RecurringJobSelector        []longhorn.VolumeRecurringJob         `json:"recurringJobSelector"`
 
 	NumberOfReplicas           int                         `json:"numberOfReplicas"`
 	ReplicaAutoBalance         longhorn.ReplicaAutoBalance `json:"replicaAutoBalance"`
@@ -863,6 +865,8 @@ func NewSchema() *client.Schemas {
 	recurringJobSchema(schemas.AddType("recurringJob", RecurringJob{}))
 	schemas.AddType("labelSelectorRequirement", metav1.LabelSelectorRequirement{})
 	labelSelectorSchema(schemas.AddType("labelSelector", metav1.LabelSelector{}))
+	volumeAntiAffinityTermSchema(schemas.AddType("volumeAntiAffinityTerm", longhorn.VolumeAntiAffinityTerm{}))
+	inheritedVolumeAntiAffinitySchema(schemas.AddType("inheritedVolumeAntiAffinity", longhorn.InheritedVolumeAntiAffinity{}))
 	snapshotGroupPreviewInputSchema(schemas.AddType("snapshotGroupPreviewInput", SnapshotGroupPreviewInput{}))
 	schemas.AddType("snapshotGroupPreviewMember", SnapshotGroupPreviewMember{})
 	snapshotGroupPreviewOutputSchema(schemas.AddType("snapshotGroupPreviewOutput", SnapshotGroupPreviewOutput{}))
@@ -1132,6 +1136,24 @@ func labelSelectorSchema(labelSelector *client.Schema) {
 	labelSelector.ResourceFields["matchExpressions"] = matchExpressions
 }
 
+func volumeAntiAffinityTermSchema(term *client.Schema) {
+	// The schema reflector drops pointer fields, so the type must be set here
+	// for the field to appear in the published schema at all.
+	labelSelector := term.ResourceFields["labelSelector"]
+	labelSelector.Type = "labelSelector"
+	labelSelector.Nullable = true
+	labelSelector.Create = true
+	term.ResourceFields["labelSelector"] = labelSelector
+}
+
+func inheritedVolumeAntiAffinitySchema(fromPod *client.Schema) {
+	for _, name := range []string{"requiredTerms", "preferredTerms"} {
+		terms := fromPod.ResourceFields[name]
+		terms.Type = "array[volumeAntiAffinityTerm]"
+		fromPod.ResourceFields[name] = terms
+	}
+}
+
 func kubernetesStatusSchema(status *client.Schema) {
 	workloadsStatus := status.ResourceFields["workloadsStatus"]
 	workloadsStatus.Type = "array[workloadStatus]"
@@ -1224,6 +1246,17 @@ func settingSchema(setting *client.Schema) {
 func volumeSchema(volume *client.Schema) {
 	volume.CollectionMethods = []string{"GET", "POST"}
 	volume.ResourceMethods = []string{"GET", "DELETE"}
+
+	volumeAntiAffinity := volume.ResourceFields["volumeAntiAffinity"]
+	volumeAntiAffinity.Create = true
+	volume.ResourceFields["volumeAntiAffinity"] = volumeAntiAffinity
+
+	inheritedVolumeAntiAffinity := volume.ResourceFields["inheritedVolumeAntiAffinity"]
+	inheritedVolumeAntiAffinity.Type = "inheritedVolumeAntiAffinity"
+	inheritedVolumeAntiAffinity.Nullable = true
+	inheritedVolumeAntiAffinity.Create = true
+	volume.ResourceFields["inheritedVolumeAntiAffinity"] = inheritedVolumeAntiAffinity
+
 	volume.ResourceActions = map[string]client.Action{
 		"attach": {
 			Input:  "attachInput",
@@ -1929,6 +1962,8 @@ func toVolumeResource(v *longhorn.Volume, vefs []*longhorn.EngineFrontend, ves [
 		DiskSelector:                    v.Spec.DiskSelector,
 		NodeSelector:                    v.Spec.NodeSelector,
 		TopologyRequirement:             v.Spec.TopologyRequirement,
+		VolumeAntiAffinity:              v.Spec.VolumeAntiAffinity,
+		InheritedVolumeAntiAffinity:     v.Spec.InheritedVolumeAntiAffinity,
 		RestoreVolumeRecurringJob:       v.Spec.RestoreVolumeRecurringJob,
 		FreezeFilesystemForSnapshot:     v.Spec.FreezeFilesystemForSnapshot,
 		BackupTargetName:                v.Spec.BackupTargetName,
