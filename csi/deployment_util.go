@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -45,7 +46,7 @@ func getCommonDeployment(commonName, namespace, serviceAccount, image, rootDir s
 	envVars := []corev1.EnvVar{
 		{
 			Name:  "ADDRESS",
-			Value: GetInContainerCSISocketFilePath(),
+			Value: GetInContainerCSIControllerSocketFilePath(),
 		},
 		{
 			Name: "POD_NAMESPACE",
@@ -112,10 +113,25 @@ func getCommonDeployment(commonName, namespace, serviceAccount, image, rootDir s
 					Affinity: &corev1.Affinity{
 						PodAntiAffinity: getAffinity(podAntiAffinityPreset, commonName),
 					},
+					SecurityContext: &corev1.PodSecurityContext{
+						RunAsNonRoot: ptr.To(true),
+						RunAsUser:    ptr.To[int64](CSISidecarUserID),
+						RunAsGroup:   ptr.To[int64](CSISidecarGroupID),
+						SeccompProfile: &corev1.SeccompProfile{
+							Type: corev1.SeccompProfileTypeRuntimeDefault,
+						},
+					},
 					Containers: []corev1.Container{
 						{
-							Name:            commonName,
-							Image:           image,
+							Name:  commonName,
+							Image: image,
+							SecurityContext: &corev1.SecurityContext{
+								AllowPrivilegeEscalation: ptr.To(false),
+								ReadOnlyRootFilesystem:   ptr.To(true),
+								Capabilities: &corev1.Capabilities{
+									Drop: []corev1.Capability{"ALL"},
+								},
+							},
 							Args:            args,
 							ImagePullPolicy: imagePullPolicy,
 							Ports:           ports,
@@ -547,6 +563,10 @@ func GetInContainerCSISocketFilePath() string {
 	return filepath.Join(GetInContainerCSISocketDir(), DefaultCSISocketFileName)
 }
 
+func GetInContainerCSIControllerSocketFilePath() string {
+	return filepath.Join(GetInContainerCSISocketDir(), DefaultCSIControllerSocketFileName)
+}
+
 func GetInContainerCSIRegistrationDir() string {
 	return DefaultInContainerCSIRegistrationDir
 }
@@ -577,6 +597,10 @@ func GetCSIPluginsDir(kubeletRootDir string) string {
 
 func GetCSIEndpoint() string {
 	return "unix://" + GetInContainerCSISocketFilePath()
+}
+
+func GetCSIControllerEndpoint() string {
+	return "unix://" + GetInContainerCSIControllerSocketFilePath()
 }
 
 func getAffinity(podAntiAffinityPreset string, commonName string) *corev1.PodAntiAffinity {
