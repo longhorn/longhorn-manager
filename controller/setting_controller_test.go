@@ -685,3 +685,86 @@ func TestHasInstanceManagerCPURequestChanged(t *testing.T) {
 		t.Errorf("expected pod status changes to be ignored")
 	}
 }
+
+// The endpoint network setting only waits for the RWX volumes on it. Applying it must
+// not delete the pods that wait for a storage network change, which needs all volumes
+// detached.
+func TestEndpointNetworkSettingKeepsPodsWithOutdatedStorageNetwork(t *testing.T) {
+	originalSkipListerCheck := datastore.SkipListerCheck
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = originalSkipListerCheck
+	}()
+
+	kubeClient := fake.NewSimpleClientset()                   // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                   // nolint: staticcheck
+	extensionClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+	daemonSetIndexer := informerFactories.KubeNamespaceFilteredInformerFactory.Apps().V1().DaemonSets().Informer().GetIndexer()
+	podIndexer := informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionClient, informerFactories)
+	sc := &SettingController{
+		baseController: newBaseController("longhorn-setting", logrus.StandardLogger()),
+		ds:             ds,
+	}
+
+	// Both settings were changed. The storage network waits for the attached volume.
+	endpointNetwork := newSetting(string(types.SettingNameEndpointNetworkForRWXVolume), "kube-system/rwx-net")
+	for _, setting := range []*longhorn.Setting{
+		newSetting(string(types.SettingNameStorageNetwork), "kube-system/storage-net"),
+		endpointNetwork,
+	} {
+		if err := lhInformers.Settings().Informer().GetIndexer().Add(setting); err != nil {
+			t.Fatalf("failed to index setting %s: %v", setting.Name, err)
+		}
+	}
+
+	// An attached RWO volume does not hold back the endpoint network setting.
+	volume := newVolume(TestVolumeName, 1)
+	volume.Namespace = TestNamespace
+	volume.Spec.AccessMode = longhorn.AccessModeReadWriteOnce
+	volume.Status.State = longhorn.VolumeStateAttached
+	if err := lhInformers.Volumes().Informer().GetIndexer().Add(volume); err != nil {
+		t.Fatalf("failed to index volume: %v", err)
+	}
+
+	csiPlugin := newEngineImageDaemonSet()
+	csiPlugin.Name = types.CSIPluginName
+	csiPlugin, err := kubeClient.AppsV1().DaemonSets(TestNamespace).Create(context.TODO(), csiPlugin, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("failed to create daemonset: %v", err)
+	}
+	if err := daemonSetIndexer.Add(csiPlugin); err != nil {
+		t.Fatalf("failed to index daemonset: %v", err)
+	}
+
+	instanceManagerPod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning}, "instance-manager-test", TestNamespace, TestNode1)
+	instanceManagerPod.Labels = types.GetInstanceManagerComponentLabel()
+	instanceManagerPod, err = kubeClient.CoreV1().Pods(TestNamespace).Create(context.TODO(), instanceManagerPod, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("failed to create pod: %v", err)
+	}
+	if err := podIndexer.Add(instanceManagerPod); err != nil {
+		t.Fatalf("failed to index pod: %v", err)
+	}
+
+	if err := sc.syncDangerZoneSettingsForManagedComponents(types.SettingNameEndpointNetworkForRWXVolume); err != nil {
+		t.Fatalf("failed to sync the endpoint network setting: %v", err)
+	}
+
+	csiPlugin, err = kubeClient.AppsV1().DaemonSets(TestNamespace).Get(context.TODO(), types.CSIPluginName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get daemonset: %v", err)
+	}
+	expectedAnnotation := types.CreateCniAnnotationFromSetting(endpointNetwork, types.EndpointNetworkInterface)
+	if annotation := csiPlugin.Spec.Template.Annotations[string(types.CNIAnnotationNetworks)]; annotation != expectedAnnotation {
+		t.Fatalf("unexpected CSI plugin networks annotation: got %q, want %q", annotation, expectedAnnotation)
+	}
+
+	if _, err := kubeClient.CoreV1().Pods(TestNamespace).Get(context.TODO(), instanceManagerPod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("the instance manager pod must be kept until all volumes are detached: %v", err)
+	}
+}
