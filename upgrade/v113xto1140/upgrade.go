@@ -29,6 +29,9 @@ func UpgradeResources(namespace string, lhClient *lhclientset.Clientset, kubeCli
 	if err := upgradeBackingImageManager(namespace, lhClient, kubeClient, resourceMaps); err != nil {
 		return err
 	}
+	if err := upgradeDefaultDataPathSetting(namespace, lhClient, resourceMaps); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -98,6 +101,33 @@ func upgradeBackingImageManager(namespace string, lhClient *lhclientset.Clientse
 		}
 	}
 
+	return nil
+}
+
+func upgradeDefaultDataPathSetting(namespace string, lhclient *lhclientset.Clientset, resourceMaps map[string]any) (err error) {
+	defer func() {
+		err = errors.Wrapf(err, upgradeLogPrefix+"upgrade default data path setting failed")
+	}()
+
+	settingMap, err := upgradeutil.ListAndUpdateSettingsInProvidedCache(namespace, lhclient, resourceMaps)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return errors.Wrap(err, "failed to list Longhorn settings")
+	}
+
+	setting, ok := settingMap[string(types.SettingNameDefaultDataPath)]
+	if !ok {
+		return nil
+	}
+
+	value, err := types.ConvertDefaultDataPathSingleValue(setting.Value)
+	if err != nil {
+		return err
+	}
+
+	setting.Value = value
 	return nil
 }
 

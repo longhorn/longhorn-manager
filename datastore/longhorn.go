@@ -410,7 +410,11 @@ func (s *DataStore) applyCustomizedDefaultSettingsToDefinitions(customizedDefaul
 		}
 
 		if raw, ok := customizedDefaultSettings[string(sName)]; ok {
-			value, err := GetSettingValidValue(definition, raw)
+			preparedValue, err := types.PrepareSettingValue(sName, raw)
+			if err != nil {
+				return err
+			}
+			value, err := GetSettingValidValue(definition, preparedValue)
 			if err != nil {
 				return err
 			}
@@ -3580,9 +3584,9 @@ func (s *DataStore) CreateNode(node *longhorn.Node) (*longhorn.Node, error) {
 	return ret.DeepCopy(), nil
 }
 
-// CreateDefaultNode will create the default Disk at the value of the
+// CreateDefaultNode will create the default disks from the per-data-engine
 // DefaultDataPath Setting only if Create Default Disk on Labeled Nodes has
-// been disabled.
+// been disabled. See CreateDefaultDisks.
 func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 	requireLabel, err := s.GetSettingAsBool(types.SettingNameCreateDefaultDiskLabeledNodes)
 	if err != nil {
@@ -3607,20 +3611,11 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 		// this will be done only once.
 		// If user remove all the disks on the node, the default disk
 		// will not be recreated automatically
-		dataPath, err := s.GetSettingValueExisted(types.SettingNameDefaultDataPath)
+		disks, err := s.CreateDefaultDisks(name)
 		if err != nil {
 			return nil, err
 		}
-		storageReservedPercentageForDefaultDisk, err := s.GetSettingAsInt(types.SettingNameStorageReservedPercentageForDefaultDisk)
-		if err != nil {
-			return nil, err
-		}
-
-		if s.needDefaultDiskCreation(dataPath) {
-			disks, err := types.CreateDefaultDisk(dataPath, storageReservedPercentageForDefaultDisk)
-			if err != nil {
-				return nil, err
-			}
+		if len(disks) > 0 {
 			node.Spec.Disks = disks
 		}
 	}
@@ -3628,19 +3623,69 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 	return s.CreateNode(node)
 }
 
-func (s *DataStore) needDefaultDiskCreation(dataPath string) bool {
-	v2DataEngineEnabled, err := s.GetSettingAsBool(types.SettingNameV2DataEngine)
+// CreateDefaultDisks builds the default disk specs for a node from default-data-path:
+// a filesystem-type disk when the V1 Data Engine is enabled, and a block-type disk
+// when the V2 Data Engine is enabled, a V2 path is set and V2 is not disabled on the node.
+func (s *DataStore) CreateDefaultDisks(nodeName string) (map[string]longhorn.DiskSpec, error) {
+	disks := make(map[string]longhorn.DiskSpec)
+
+	v1Path, err := s.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV1)
 	if err != nil {
-		logrus.WithError(err).Errorf("Failed to get setting %v", types.SettingNameV2DataEngine)
-		return false
+		return nil, errors.Wrapf(err, "failed to get default-data-path for %v", longhorn.DataEngineTypeV1)
 	}
 
-	if v2DataEngineEnabled {
-		return true
+	if v1Path != "" {
+		reservedPercentage, err := s.GetSettingAsInt(types.SettingNameStorageReservedPercentageForDefaultDisk)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get %v for %v", types.SettingNameStorageReservedPercentageForDefaultDisk, longhorn.DataEngineTypeV1)
+		}
+		name, disk, err := types.CreateDefaultFilesystemDisk(v1Path, reservedPercentage)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to create default %v disk for path %v", longhorn.DataEngineTypeV1, v1Path)
+		}
+		disks[name] = disk
 	}
 
-	// Do not create default block-type disk if v2 data engine is disabled
-	return !types.IsPotentialBlockDisk(dataPath)
+	v2Path, err := s.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV2)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to get default-data-path for %v", longhorn.DataEngineTypeV2)
+	}
+
+	if v2Path != "" {
+		v2DisabledForNode, err := s.IsV2DataEngineDisabledForNode(nodeName)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to check whether the V2 Data Engine is disabled on node %v", nodeName)
+		}
+		if !v2DisabledForNode {
+			name, disk := types.CreateDefaultBlockDisk(v2Path)
+			disks[name] = disk
+		}
+	}
+
+	return disks, nil
+}
+
+// getDefaultDataPathIfEnabled returns the default-data-path of dataEngine, or "" if that data engine is disabled.
+// An empty V1 path means DefaultDiskDataPathV1; an empty V2 path means no block-type disk.
+func (s *DataStore) getDefaultDataPathIfEnabled(dataEngine longhorn.DataEngineType) (string, error) {
+	enabled, err := s.IsDataEngineEnabled(dataEngine)
+	if err != nil {
+		return "", err
+	}
+	if !enabled {
+		return "", nil
+	}
+
+	path, err := s.GetSettingValueExistedByDataEngine(types.SettingNameDefaultDataPath, dataEngine)
+	if err != nil {
+		return "", err
+	}
+	path = strings.TrimSpace(path)
+	if dataEngine == longhorn.DataEngineTypeV1 && path == "" {
+		return types.DefaultDiskDataPathV1, nil
+	}
+
+	return path, nil
 }
 
 func (s *DataStore) GetNodeRO(name string) (*longhorn.Node, error) {

@@ -1150,6 +1150,21 @@ func ValidateDataLocalityAndReplicaCount(mode longhorn.DataLocality, count int) 
 	return nil
 }
 
+func ValidateDefaultDataPath(dataEngine longhorn.DataEngineType, path string) error {
+	switch dataEngine {
+	case longhorn.DataEngineTypeV1:
+		if IsBlockDevicePathFormat(path) {
+			return fmt.Errorf("path %q for data engine %v must be a directory, not a block device", path, dataEngine)
+		}
+
+	case longhorn.DataEngineTypeV2:
+		if path != "" && !IsBlockDevicePathFormat(path) {
+			return fmt.Errorf("path %q for data engine %v must be empty or a block device (/dev/... or PCI BDF)", path, dataEngine)
+		}
+	}
+	return nil
+}
+
 func ValidateDataLocalityAndAccessMode(locality longhorn.DataLocality, migratable bool, mode longhorn.AccessMode) error {
 	if mode == longhorn.AccessModeReadWriteMany && !migratable && locality == longhorn.DataLocalityStrictLocal {
 		return fmt.Errorf("access mode %v (migratable: %v) is incompatible with data locality %v mode", mode, migratable, longhorn.DataLocalityStrictLocal)
@@ -1514,6 +1529,10 @@ func IsBDF(addr string) bool {
 	return bdfPattern.MatchString(addr)
 }
 
+func IsBlockDevicePathFormat(path string) bool {
+	return IsBDF(path) || strings.HasPrefix(filepath.Clean(path), "/dev/")
+}
+
 func IsPotentialBlockDisk(path string) bool {
 	if IsBDF(path) {
 		return true
@@ -1532,42 +1551,42 @@ func IsPotentialBlockDisk(path string) bool {
 	return false
 }
 
-func CreateDefaultDisk(dataPath string, storageReservedPercentage int64) (map[string]longhorn.DiskSpec, error) {
-	if IsPotentialBlockDisk(dataPath) {
-		return map[string]longhorn.DiskSpec{
-			DefaultDiskPrefix + util.RandomID(): {
-				Type:              longhorn.DiskTypeBlock,
-				Path:              dataPath,
-				DiskDriver:        longhorn.DiskDriverAuto,
-				AllowScheduling:   true,
-				EvictionRequested: false,
-				StorageReserved:   0,
-				Tags:              []string{},
-			},
-		}, nil
-	}
-
-	// Currently, we create a filesystem-type disk for any disk path except for that in /dev/
+// CreateDefaultFilesystemDisk prepares a filesystem-type disk at dataPath and returns its name and diskSpec.
+func CreateDefaultFilesystemDisk(dataPath string, storageReservedPercentage int64) (string, longhorn.DiskSpec, error) {
 	if _, err := lhns.CreateDirectory(filepath.Join(dataPath, util.ReplicaDirectory), time.Now()); err != nil {
-		return nil, errors.Wrapf(err, "failed to create filesystem-type disk %v", dataPath)
+		return "", longhorn.DiskSpec{}, errors.Wrapf(err, "failed to create filesystem-type disk %v", dataPath)
 	}
 
 	diskStat, err := lhns.GetDiskStat(dataPath)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to get disk stat for creating default disk %v", dataPath)
+		return "", longhorn.DiskSpec{}, errors.Wrapf(err, "failed to get disk stat for creating default disk %v", dataPath)
 	}
 
-	return map[string]longhorn.DiskSpec{
-		DefaultDiskPrefix + diskStat.DiskID: {
-			Type:              longhorn.DiskTypeFilesystem,
-			Path:              diskStat.Path,
-			DiskDriver:        longhorn.DiskDriverNone,
-			AllowScheduling:   true,
-			EvictionRequested: false,
-			StorageReserved:   diskStat.StorageMaximum * storageReservedPercentage / 100,
-			Tags:              []string{},
-		},
+	diskName := DefaultDiskPrefix + diskStat.DiskID
+	return diskName, longhorn.DiskSpec{
+		Type:              longhorn.DiskTypeFilesystem,
+		Path:              diskStat.Path,
+		DiskDriver:        longhorn.DiskDriverNone,
+		AllowScheduling:   true,
+		EvictionRequested: false,
+		StorageReserved:   diskStat.StorageMaximum * storageReservedPercentage / 100,
+		Tags:              []string{},
 	}, nil
+}
+
+// CreateDefaultBlockDisk returns the name and spec of a block-type disk at
+// dataPath, which is expected to be a block device path (e.g. under /dev/).
+func CreateDefaultBlockDisk(dataPath string) (string, longhorn.DiskSpec) {
+	diskName := DefaultDiskPrefix + util.RandomID()
+	return diskName, longhorn.DiskSpec{
+		Type:              longhorn.DiskTypeBlock,
+		Path:              dataPath,
+		DiskDriver:        longhorn.DiskDriverAuto,
+		AllowScheduling:   true,
+		EvictionRequested: false,
+		StorageReserved:   0,
+		Tags:              []string{},
+	}
 }
 
 type CniNetwork struct {
@@ -1607,6 +1626,47 @@ func CreateCniAnnotationFromSetting(setting *longhorn.Setting, interfaceName str
 		Interface: interfaceName,
 	}
 	return CreateCniAnnotation(endpointNetworks)
+}
+
+// PrepareSettingValue converts legacy single values that cannot be broadcast
+// to every data engine. Call it before GetSettingValidValue.
+func PrepareSettingValue(name SettingName, value string) (string, error) {
+	if name == SettingNameDefaultDataPath {
+		return ConvertDefaultDataPathSingleValue(value)
+	}
+	return value, nil
+}
+
+// ConvertDefaultDataPathSingleValue converts a pre-data-engine-specific
+// default-data-path value into its JSON form. A block device path becomes the
+// V2 path; any other non-empty path becomes the V1 path. Empty paths are kept
+// empty: an empty V1 path means DefaultDiskDataPathV1 when default disks are
+// created, and an empty V2 path means no block-type disk. JSON values are
+// returned as is.
+func ConvertDefaultDataPathSingleValue(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if IsJSONFormat(value) {
+		return value, nil
+	}
+
+	v1Path, v2Path := "", ""
+	switch {
+	case value == "":
+	case IsBlockDevicePathFormat(value):
+		v2Path = value
+	default:
+		v1Path = value
+	}
+
+	jsonBytes, err := json.Marshal(map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1: v1Path,
+		longhorn.DataEngineTypeV2: v2Path,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return string(jsonBytes), nil
 }
 
 func BackupStoreRequireCredential(backupType string) bool {
