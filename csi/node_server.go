@@ -455,7 +455,38 @@ func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath 
 	return nil
 }
 
-func (ns *NodeServer) nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType string, mountFlags []string, mounter *mount.SafeFormatAndMount) error {
+func probeDeviceForInitialization(
+	devicePath, volumeID string,
+	mayInitialize bool,
+	probe func(string) (string, error),
+	checkReadable func(string) error,
+) (string, error) {
+	diskFormat, err := probe(devicePath)
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "failed to evaluate device filesystem %v format: %v", devicePath, err)
+	}
+	if diskFormat != "" || !mayInitialize {
+		return diskFormat, nil
+	}
+	if err := checkReadable(devicePath); err != nil {
+		return "", status.Errorf(
+			codes.Aborted,
+			"device %v is not readable, refusing to initialize volume %v: %v",
+			devicePath,
+			volumeID,
+			err,
+		)
+	}
+
+	return diskFormat, nil
+}
+
+func (ns *NodeServer) nodeStageMountVolume(
+	volumeID, devicePath, stagingTargetPath, fsType, observedFormat string,
+	mountFlags []string,
+	checkReadable func(string) error,
+	mounter *mount.SafeFormatAndMount,
+) error {
 	log := ns.log.WithFields(logrus.Fields{"function": "nodeStageMountVolume"})
 
 	isMnt, err := ensureMountPoint(stagingTargetPath, mounter)
@@ -470,11 +501,24 @@ func (ns *NodeServer) nodeStageMountVolume(volumeID, devicePath, stagingTargetPa
 		return status.Error(codes.Internal, errors.Wrapf(err, "failed to check if device %v exists", devicePath).Error())
 	}
 
-	log.Infof("Formatting device %v with fsType %v and mounting at %v with mount flags %v", devicePath, fsType, stagingTargetPath, mountFlags)
-	if err := mounter.FormatAndMount(devicePath, stagingTargetPath, fsType, mountFlags); err != nil {
+	guard := &formatGuardExec{
+		Interface:      mounter.Exec,
+		devicePath:     devicePath,
+		observedFormat: observedFormat,
+		checkReadable:  checkReadable,
+	}
+	guardedMounter := *mounter
+	guardedMounter.Exec = guard
+
+	log.Infof("Staging device %v with fsType %v at %v with mount flags %v", devicePath, fsType, stagingTargetPath, mountFlags)
+	if err := guardedMounter.FormatAndMount(devicePath, stagingTargetPath, fsType, mountFlags); err != nil {
+		if guard.rejectionErr != nil {
+			log.WithError(guard.rejectionErr).Warnf("Refusing to format device %v for volume %v", devicePath, volumeID)
+			return status.Errorf(codes.Aborted, "refusing to format device %v for volume %v: %v", devicePath, volumeID, guard.rejectionErr)
+		}
 		return status.Error(codes.Internal, err.Error())
 	}
-	return ns.checkStagedMount(volumeID, stagingTargetPath, mountFlags, mounter, syncMountPointDirectory)
+	return ns.checkStagedMount(volumeID, stagingTargetPath, mountFlags, &guardedMounter, syncMountPointDirectory)
 }
 
 func (ns *NodeServer) checkStagedMount(volumeID, stagingTargetPath string, mountFlags []string, mounter mount.Interface, probe func(string) error) error {
@@ -662,9 +706,21 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		devicePath = v2DevicePath
 	}
 
-	diskFormat, err := getDiskFormat(devicePath)
+	// Only paths that can initialize the device need the readability guard.
+	// Unencrypted raw block volumes are bind-mounted without encryption or mkfs.
+	mayInitialize := volume.Encrypted || volumeCapability.GetBlock() == nil
+	diskFormat, err := probeDeviceForInitialization(
+		devicePath,
+		volumeID,
+		mayInitialize,
+		getDiskFormat,
+		checkDeviceReadable,
+	)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to evaluate device filesystem %v format: %v", devicePath, err)
+		if status.Code(err) == codes.Aborted {
+			log.WithError(err).Warnf("Refusing to initialize unreadable device %v for volume %v", devicePath, volumeID)
+		}
+		return nil, err
 	}
 
 	dataEngine := volume.DataEngine
@@ -718,6 +774,25 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 
 		// update the device path to point to the new crypto device
 		devicePath = cryptoDevice
+
+		// Filesystem volumes are formatted and mounted through the mapper. Probe
+		// it independently so the format guard protects the device on which mkfs
+		// would actually run.
+		if volumeCapability.GetBlock() == nil {
+			diskFormat, err = probeDeviceForInitialization(
+				devicePath,
+				volumeID,
+				true,
+				getDiskFormat,
+				checkDeviceReadable,
+			)
+			if err != nil {
+				if status.Code(err) == codes.Aborted {
+					log.WithError(err).Warnf("Refusing to initialize unreadable crypto device %v for volume %v", devicePath, volumeID)
+				}
+				return nil, err
+			}
+		}
 	}
 
 	if volumeCapability.GetBlock() != nil {
@@ -746,7 +821,16 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, status.Errorf(codes.Internal, "volume %v cannot get format mounter that support filesystem %v creation", volumeID, fsType)
 	}
 
-	if err := ns.nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType, options, formatMounter); err != nil {
+	if err := ns.nodeStageMountVolume(
+		volumeID,
+		devicePath,
+		stagingTargetPath,
+		fsType,
+		diskFormat,
+		options,
+		checkDeviceReadable,
+		formatMounter,
+	); err != nil {
 		return nil, err
 	}
 
