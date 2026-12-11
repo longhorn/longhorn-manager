@@ -83,7 +83,7 @@ type CollectedDiskInfo struct {
 type GetDiskStatHandler func(longhorn.DiskType, string, string, longhorn.DiskDriver, *DiskServiceClient) (*lhtypes.DiskStat, error)
 type GetDiskHealthHandler func(longhorn.DiskType, string, string, longhorn.DiskDriver, time.Time, *DiskServiceClient, logrus.FieldLogger) (map[string]longhorn.HealthData, time.Time, error)
 type GetDiskConfigHandler func(longhorn.DiskType, string, string, longhorn.DiskDriver, *DiskServiceClient) (*util.DiskConfig, error)
-type GenerateDiskConfigHandler func(longhorn.DiskType, string, string, string, string, *DiskServiceClient, *datastore.DataStore) (*util.DiskConfig, error)
+type GenerateDiskConfigHandler func(longhorn.DiskType, string, string, string, string, longhorn.ProvisioningMode, *DiskServiceClient, *datastore.DataStore) (*util.DiskConfig, error)
 type GetReplicaDataStoresHandler func(longhorn.DiskType, *longhorn.Node, string, string, string, string, *DiskServiceClient) (map[string]string, error)
 
 func NewDiskMonitor(logger logrus.FieldLogger, ds *datastore.DataStore, nodeName string, syncCallback func(key string)) (*DiskMonitor, error) {
@@ -181,7 +181,7 @@ func (m *DiskMonitor) getRunningInstanceManagerRO(dataEngine longhorn.DataEngine
 	switch dataEngine {
 	case longhorn.DataEngineTypeV1:
 		return m.ds.GetDefaultInstanceManagerByNodeRO(m.nodeName, dataEngine)
-	case longhorn.DataEngineTypeV2:
+	case longhorn.DataEngineTypeV2, longhorn.DataEngineTypeLocal:
 		im, err := m.ds.GetDefaultInstanceManagerByNodeRO(m.nodeName, dataEngine)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to get default instance manager for node %v", m.nodeName)
@@ -281,7 +281,7 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 		errReason := ""
 
 		if diskServiceClient == nil {
-			if types.IsDataEngineV2(dataEngine) {
+			if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
 				errs.Append("errors", fmt.Errorf("data engine is disabled"))
 				errReason = string(longhorn.DiskConditionReasonDiskServiceUnreachable)
 			} else {
@@ -329,7 +329,7 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 			//   The handling of all disks containing the same fsid will be done in NodeController.
 			// Block-type disk
 			//   Create a bdev lvstore
-			diskConfig, err = m.generateDiskConfigHandler(disk.Type, diskName, recordedDiskUUID, disk.Path, string(requestedDiskDriver), diskServiceClient, m.ds)
+			diskConfig, err = m.generateDiskConfigHandler(disk.Type, diskName, recordedDiskUUID, disk.Path, string(requestedDiskDriver), disk.ProvisioningMode, diskServiceClient, m.ds)
 			if err != nil {
 				errs.Append("errors", errors.Wrap(err, "failed to generate disk config"))
 
@@ -347,7 +347,7 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 
 			previousMessage := diskConfig.Message
 
-			retriedDiskConfig, retryErr := m.generateDiskConfigHandler(disk.Type, diskName, recordedDiskUUID, disk.Path, string(requestedDiskDriver), diskServiceClient, m.ds)
+			retriedDiskConfig, retryErr := m.generateDiskConfigHandler(disk.Type, diskName, recordedDiskUUID, disk.Path, string(requestedDiskDriver), disk.ProvisioningMode, diskServiceClient, m.ds)
 			if retryErr != nil {
 				errs.Append("errors", errors.Wrap(retryErr, "failed to retry disk creation"))
 			} else {
@@ -474,6 +474,10 @@ func getReplicaDataStores(diskType longhorn.DiskType, node *longhorn.Node, diskN
 		return getReplicaDirectoryNames(node, diskName, diskUUID, diskPath)
 	case longhorn.DiskTypeBlock:
 		return getSpdkReplicaInstanceNames(client, string(diskType), diskName, diskDriver)
+	case longhorn.DiskTypeLVM:
+		// TODO: Discover replica LVs so abandoned local replica data can be
+		// detected and managed as Longhorn orphan data.
+		return map[string]string{}, nil
 	default:
 		return nil, fmt.Errorf("unknown disk type %v", diskType)
 	}
@@ -534,6 +538,10 @@ func (m *DiskMonitor) getOrphanedReplicaDataStores(diskType longhorn.DiskType, d
 		return m.getOrphanedReplicaDirectoryNames(diskUUID, diskPath, replicaDataStores)
 	case longhorn.DiskTypeBlock:
 		return m.getOrphanedReplicaLvolNames(replicaDataStores)
+	case longhorn.DiskTypeLVM:
+		// TODO: Identify local replica LVs without matching Replica CRs after
+		// local replica data-store discovery is implemented.
+		return map[string]string{}, nil
 	default:
 		return nil, fmt.Errorf("unknown disk type %v", diskType)
 	}

@@ -1,6 +1,7 @@
 package types
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -27,6 +28,68 @@ type TestSuite struct {
 }
 
 var _ = Suite(&TestSuite{})
+
+func TestDataEnginePredicates(t *testing.T) {
+	tests := []struct {
+		name    string
+		engine  longhorn.DataEngineType
+		isV1    bool
+		isV2    bool
+		isLocal bool
+	}{
+		{name: "v1", engine: longhorn.DataEngineTypeV1, isV1: true},
+		{name: "v2", engine: longhorn.DataEngineTypeV2, isV2: true},
+		{name: "local", engine: longhorn.DataEngineTypeLocal, isLocal: true},
+		// An unset data engine is treated as v1 for objects created before the field existed.
+		{name: "empty", engine: "", isV1: true},
+		{name: "unknown", engine: "unknown"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := IsDataEngineV1(test.engine); got != test.isV1 {
+				t.Fatalf("IsDataEngineV1(%q) = %v, want %v", test.engine, got, test.isV1)
+			}
+			if got := IsDataEngineV2(test.engine); got != test.isV2 {
+				t.Fatalf("IsDataEngineV2(%q) = %v, want %v", test.engine, got, test.isV2)
+			}
+			if got := IsDataEngineLocal(test.engine); got != test.isLocal {
+				t.Fatalf("IsDataEngineLocal(%q) = %v, want %v", test.engine, got, test.isLocal)
+			}
+		})
+	}
+}
+
+func TestLocalDataEngineSettings(t *testing.T) {
+	definition, ok := GetSettingDefinition(SettingNameLocalDataEngine)
+	if !ok {
+		t.Fatal("local data engine setting definition is missing")
+	}
+	if definition.Type != SettingTypeBool || definition.Default != "false" {
+		t.Fatalf("unexpected local data engine setting definition: %#v", definition)
+	}
+
+	tests := []struct {
+		name     SettingName
+		expected string
+	}{
+		{name: SettingNameDefaultReplicaCount, expected: "1"},
+		{name: SettingNameGuaranteedInstanceManagerCPU, expected: "1"},
+	}
+	for _, test := range tests {
+		definition, ok := GetSettingDefinition(test.name)
+		if !ok {
+			t.Fatalf("setting definition %v is missing", test.name)
+		}
+		defaults := map[string]string{}
+		if err := json.Unmarshal([]byte(definition.Default), &defaults); err != nil {
+			t.Fatalf("failed to parse %v defaults: %v", test.name, err)
+		}
+		if got := defaults[string(longhorn.DataEngineTypeLocal)]; got != test.expected {
+			t.Fatalf("%v local default = %q, want %q", test.name, got, test.expected)
+		}
+	}
+}
 
 func (s *TestSuite) SetUpTest(c *C) {
 	logrus.SetLevel(logrus.DebugLevel)
@@ -673,6 +736,14 @@ func (s *TestSuite) TestCreateDisksFromAnnotationWithBlockDiskPath(c *C) {
 	}
 }
 
+func (s *TestSuite) TestCreateDisksFromAnnotationRejectsLVMDisk(c *C) {
+	annotation := `[{"path":"/dev/sdb;/dev/sdc","diskType":"lvm","allowScheduling":true}]`
+
+	_, err := CreateDisksFromAnnotation(annotation, 30)
+	c.Assert(err, NotNil)
+	c.Assert(strings.Contains(err.Error(), "lvm disk"), Equals, true)
+}
+
 func (s *TestSuite) TestIsVolumeAffectedByInstanceManagerUpgrade(c *C) {
 	newVolume := func() *longhorn.Volume {
 		return &longhorn.Volume{
@@ -845,4 +916,18 @@ func (s *TestSuite) TestIobufPoolSizeSettingDefinitions(c *C) {
 
 	// The default must stay above the SPDK built-in default so that new pods always carry the flag.
 	c.Assert(DefaultIobufLargePoolSize > BuiltinIobufLargePoolSize, Equals, true)
+}
+
+func TestSplitLVMDiskPath(t *testing.T) {
+	for path, want := range map[string][]string{
+		"/dev/sdb":                {"/dev/sdb"},
+		"/dev/sdb;/dev/sdc":       {"/dev/sdb", "/dev/sdc"},
+		" /dev/sdb ; ;/dev//sdc/": {"/dev/sdb", "/dev/sdc"},
+		"data-vg":                 {"data-vg"},
+		"":                        nil,
+	} {
+		if got := SplitLVMDiskPath(path); !reflect.DeepEqual(got, want) {
+			t.Errorf("SplitLVMDiskPath(%q) = %v, want %v", path, got, want)
+		}
+	}
 }

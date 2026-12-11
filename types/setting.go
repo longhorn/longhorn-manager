@@ -170,6 +170,7 @@ const (
 	SettingNameDisableSnapshotPurge                                     = SettingName("disable-snapshot-purge")
 	SettingNameV1DataEngine                                             = SettingName("v1-data-engine")
 	SettingNameV2DataEngine                                             = SettingName("v2-data-engine")
+	SettingNameLocalDataEngine                                          = SettingName("local-data-engine")
 	SettingNameDataEngineHugepageEnabled                                = SettingName("data-engine-hugepage-enabled")
 	SettingNameDataEngineMemorySize                                     = SettingName("data-engine-memory-size")
 	SettingNameDataEngineIobufLargePoolSize                             = SettingName("data-engine-iobuf-large-pool-size")
@@ -304,6 +305,7 @@ var (
 		SettingNameLogLevel,
 		SettingNameV1DataEngine,
 		SettingNameV2DataEngine,
+		SettingNameLocalDataEngine,
 		SettingNameDataEngineHugepageEnabled,
 		SettingNameDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize,
@@ -388,8 +390,8 @@ type SettingDefinition struct {
 	ValueIntRange   map[string]int     `json:"range,omitempty"`      // +optional
 	ValueFloatRange map[string]float64 `json:"floatRange,omitempty"` // +optional
 
-	// If DataEngineSpecific is false, the setting is applicable to both V1 and V2 Data Engine, and Default is a non-JSON string.
-	// If DataEngineSpecific is true, the setting is only applicable to V1 or V2 Data Engine, and Default is a JSON string.
+	// If DataEngineSpecific is false, the setting is applicable to every data engine, and Default is a non-JSON string.
+	// If DataEngineSpecific is true, the setting is applicable only to the data engines listed in its JSON-formatted Default.
 	DataEngineSpecific bool `json:"dataEngineSpecific,omitempty"` // +optional
 }
 
@@ -479,6 +481,7 @@ var (
 		SettingNameLogLevel:                                                 SettingDefinitionLogLevel,
 		SettingNameV1DataEngine:                                             SettingDefinitionV1DataEngine,
 		SettingNameV2DataEngine:                                             SettingDefinitionV2DataEngine,
+		SettingNameLocalDataEngine:                                          SettingDefinitionLocalDataEngine,
 		SettingNameDataEngineHugepageEnabled:                                SettingDefinitionDataEngineHugepageEnabled,
 		SettingNameDataEngineMemorySize:                                     SettingDefinitionDataEngineMemorySize,
 		SettingNameDataEngineIobufLargePoolSize:                             SettingDefinitionDataEngineIobufLargePoolSize,
@@ -857,7 +860,8 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
-		Default:            fmt.Sprintf("{%q:\"3\",%q:\"3\"}", longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2),
+		Default: fmt.Sprintf("{%q:\"3\",%q:\"3\",%q:\"1\"}",
+			longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2, longhorn.DataEngineTypeLocal),
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: 1,
 			ValueIntRangeMaximum: 20,
@@ -1354,7 +1358,9 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
-		Default:            fmt.Sprintf("{%q:\"12\",%q:\"12\"}", longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2),
+		// The local data engine instance manager is control-plane only, so it needs less guaranteed CPU.
+		Default: fmt.Sprintf("{%q:\"12\",%q:\"12\",%q:\"1\"}",
+			longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2, longhorn.DataEngineTypeLocal),
 		ValueFloatRange: map[string]float64{
 			ValueFloatRangeMinimum: 0,
 			ValueFloatRangeMaximum: 50,
@@ -1540,7 +1546,9 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
-		Default:            fmt.Sprintf("{%q:\"8\",%q:\"8\"}", longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2),
+		// The local data engine has no engine-replica connection; the value is unused.
+		Default: fmt.Sprintf("{%q:\"8\",%q:\"8\",%q:\"8\"}",
+			longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2, longhorn.DataEngineTypeLocal),
 		ValueIntRange: map[string]int{
 			ValueIntRangeMinimum: 8,
 			ValueIntRangeMaximum: 30,
@@ -1559,8 +1567,9 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
-		Default: fmt.Sprintf("{%q:%q,%q:%q}", longhorn.DataEngineTypeV1, string(longhorn.SnapshotDataIntegrityFastCheck),
-			longhorn.DataEngineTypeV2, string(longhorn.SnapshotDataIntegrityFastCheck)),
+		Default: fmt.Sprintf("{%q:%q,%q:%q,%q:%q}", longhorn.DataEngineTypeV1, string(longhorn.SnapshotDataIntegrityFastCheck),
+			longhorn.DataEngineTypeV2, string(longhorn.SnapshotDataIntegrityFastCheck),
+			longhorn.DataEngineTypeLocal, string(longhorn.SnapshotDataIntegrityDisabled)),
 		Choices: []any{
 			string(longhorn.SnapshotDataIntegrityDisabled),
 			string(longhorn.SnapshotDataIntegrityEnabled),
@@ -1880,6 +1889,18 @@ var (
 		Description: "This setting allows users to activate V2 Data Engine which is based on SPDK.\n\n" +
 			"  - DO NOT CHANGE THIS SETTING WITH ATTACHED VOLUMES. Longhorn will block this setting update when there are attached V2 volumes. \n\n" +
 			"  - When the V2 Data Engine is enabled, each instance-manager pod utilizes 1 CPU core. This high CPU usage is attributed to the Storage Performance Development Kit (SPDK) target daemon running within each instance-manager pod. The the SPDK target daemon is responsible for handling input/output (IO) operations and requires intensive polling. As a result, it consumes 100% of a dedicated CPU core to efficiently manage and process the IO requests, ensuring optimal performance and responsiveness for storage operations. \n\n",
+		Category:           SettingCategoryDangerZone,
+		Type:               SettingTypeBool,
+		Required:           true,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		Default:            "false",
+	}
+
+	SettingDefinitionLocalDataEngine = SettingDefinition{
+		DisplayName: "Local Data Engine",
+		Description: "This setting allows users to activate the local data engine backed by LVM.\n\n" +
+			"  - DO NOT CHANGE THIS SETTING WITH ATTACHED VOLUMES. Longhorn blocks this setting update when local data engine volumes are attached. \n\n",
 		Category:           SettingCategoryDangerZone,
 		Type:               SettingTypeBool,
 		Required:           true,
@@ -2686,6 +2707,10 @@ func validateSettingBool(definition SettingDefinition, value string) (err error)
 	return err
 }
 
+// ParseDataEngineSpecificSetting parses the value exactly as given: a data
+// engine key the value does not carry stays absent, so validation can reject
+// a partial value. Reading a stored value belongs to
+// ParseDataEngineSpecificSettingWithDefaults.
 func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) (map[longhorn.DataEngineType]any, error) {
 	if !definition.DataEngineSpecific {
 		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value is not supported for non-data-engine-specific setting")
@@ -2695,7 +2720,47 @@ func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) 
 	if err := json.Unmarshal([]byte(value), &jsonValues); err != nil {
 		return map[longhorn.DataEngineType]any{}, errors.Wrapf(err, "failed to parse JSON-formatted value %v", value)
 	}
+	if jsonValues == nil {
+		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value %v is empty", value)
+	}
 
+	return parseDataEngineSpecificValues(definition, jsonValues)
+}
+
+// ParseDataEngineSpecificSettingWithDefaults parses a stored value, filling
+// data engine keys it does not carry with the definition defaults: a value
+// persisted before a data engine was added to the definition (e.g. across an
+// upgrade) lacks the new key, and an absent key means "not customized", not
+// "not applicable".
+func ParseDataEngineSpecificSettingWithDefaults(definition SettingDefinition, value string) (map[longhorn.DataEngineType]any, error) {
+	if !definition.DataEngineSpecific {
+		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value is not supported for non-data-engine-specific setting")
+	}
+
+	var jsonValues map[longhorn.DataEngineType]string
+	if err := json.Unmarshal([]byte(value), &jsonValues); err != nil {
+		return map[longhorn.DataEngineType]any{}, errors.Wrapf(err, "failed to parse JSON-formatted value %v", value)
+	}
+	// "null" unmarshals into a nil map, which must not reach the default fill
+	// below as an assignable map.
+	if jsonValues == nil {
+		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value %v is empty", value)
+	}
+
+	var defaultValues map[longhorn.DataEngineType]string
+	if err := json.Unmarshal([]byte(definition.Default), &defaultValues); err != nil {
+		return map[longhorn.DataEngineType]any{}, errors.Wrapf(err, "failed to parse JSON-formatted default value %v", definition.Default)
+	}
+	for dataEngine, defaultValue := range defaultValues {
+		if _, ok := jsonValues[dataEngine]; !ok {
+			jsonValues[dataEngine] = defaultValue
+		}
+	}
+
+	return parseDataEngineSpecificValues(definition, jsonValues)
+}
+
+func parseDataEngineSpecificValues(definition SettingDefinition, jsonValues map[longhorn.DataEngineType]string) (map[longhorn.DataEngineType]any, error) {
 	switch definition.Type {
 	case SettingTypeBool:
 		return parseDataEngineSpecificSettingBools(jsonValues)

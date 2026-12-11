@@ -311,6 +311,15 @@ func getVolumeOptions(volumeID string, volOptions map[string]string) (*longhornc
 	if driver, ok := volOptions["dataEngine"]; ok {
 		vol.DataEngine = driver
 	}
+	// Only the local engine consumes the provisioning mode; forwarding it for
+	// the other engines would fail their volume creation on the thick check.
+	if vol.DataEngine == string(longhorn.DataEngineTypeLocal) {
+		if mode, ok := volOptions["provisioningMode"]; ok {
+			vol.ProvisioningMode = mode
+		} else {
+			vol.ProvisioningMode = string(types.DefaultLocalDataEngineProvisioningMode)
+		}
+	}
 
 	layoutType, hasLayoutType := volOptions[longhorn.DataLayoutParameterType]
 	layoutMode, hasLayoutMode := volOptions[longhorn.DataLayoutParameterMode]

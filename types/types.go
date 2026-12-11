@@ -150,6 +150,8 @@ const (
 	EngineBinaryDirectoryOnHost      = "/var/lib/longhorn/engine-binaries/"
 	MetadataDirectoryInContainer     = "/metadata/"
 	MetadataDirectoryOnHost          = "/var/lib/longhorn/metadata/"
+	LVMDevicesDirectoryInContainer   = "/etc/lvm/devices/"
+	LVMDevicesDirectoryOnHost        = "/var/lib/longhorn/lvm/devices/"
 	ReplicaHostPrefix                = "/host"
 	EngineBinaryName                 = "longhorn"
 
@@ -1408,6 +1410,13 @@ func CreateDisksFromAnnotation(annotation string, storageReservedPercentage int6
 			return nil, fmt.Errorf("invalid disk %+v", disk)
 		}
 
+		// The filesystem branch below would stat an lvm disk's device list as
+		// a mount point, so lvm disks must be added through the node spec
+		// instead.
+		if disk.Type == longhorn.DiskTypeLVM {
+			return nil, fmt.Errorf("disk %v is an lvm disk, which the default disks annotation does not support; add it to the node spec instead", disk.Path)
+		}
+
 		for _, vDisk := range validDisks {
 			if vDisk.Path == disk.Path {
 				return nil, fmt.Errorf("duplicate disk path %v", disk.Path)
@@ -1702,13 +1711,38 @@ func GetIMNameFromPDBName(pdbName string) string {
 
 // IsDataEngineV1 returns true if the given dataEngine is v1
 func IsDataEngineV1(dataEngine longhorn.DataEngineType) bool {
-	return dataEngine != longhorn.DataEngineTypeV2
+	// An unset data engine is v1 for objects created before the field existed.
+	return dataEngine == longhorn.DataEngineTypeV1 || dataEngine == ""
 }
 
 // IsDataEngineV2 returns true if the given dataEngine is v2
 func IsDataEngineV2(dataEngine longhorn.DataEngineType) bool {
 	return dataEngine == longhorn.DataEngineTypeV2
 }
+
+// IsDataEngineLocal returns true if the given dataEngine is local.
+func IsDataEngineLocal(dataEngine longhorn.DataEngineType) bool {
+	return dataEngine == longhorn.DataEngineTypeLocal
+}
+
+// IsDiskManagedByDiskService reports whether disks of the given type are
+// managed through the instance manager disk service (v2 block disks and local
+// LVM disks) instead of being read directly from the node filesystem.
+func IsDiskManagedByDiskService(diskType longhorn.DiskType) bool {
+	return diskType == longhorn.DiskTypeBlock || diskType == longhorn.DiskTypeLVM
+}
+
+// DefaultLocalDataEngineProvisioningMode is the provisioning mode the
+// mutating webhooks stamp on local volumes and LVM disks when the field is
+// empty; thick is what gives the local data engine its near direct disk
+// performance.
+const DefaultLocalDataEngineProvisioningMode = longhorn.ProvisioningModeThick
+
+// FrontendLocal is the instance frontend name of the local data engine,
+// aligned with the frontend names of the other engines. The replica LV is
+// exposed directly as a kernel block device, so no frontend process runs
+// behind it and the endpoint is the device path the instance manager reports.
+const FrontendLocal = "local-blockdev"
 
 func MergeStringMaps(baseMap, overwriteMap map[string]string) map[string]string {
 	result := map[string]string{}
@@ -1797,4 +1831,20 @@ func IsInstanceManagerUpgradeAuthorizedByControl(imu *longhorn.InstanceManagerUp
 	nodeInfo, ok := control.Status.Nodes[imu.Spec.NodeID]
 	return ok && control.Status.CurrentNode == imu.Spec.NodeID &&
 		nodeInfo.State == longhorn.NodeUpgradeStateInProgress && nodeInfo.IMUName == imu.Name
+}
+
+// lvmDiskPathSeparator separates the block devices of a local data engine
+// disk path: `dev[;dev...]`.
+const lvmDiskPathSeparator = ";"
+
+// SplitLVMDiskPath returns the cleaned, non-empty elements of a local data
+// engine disk path: its block devices.
+func SplitLVMDiskPath(diskPath string) []string {
+	var elements []string
+	for _, element := range strings.Split(diskPath, lvmDiskPathSeparator) {
+		if element = strings.TrimSpace(element); element != "" {
+			elements = append(elements, filepath.Clean(element))
+		}
+	}
+	return elements
 }

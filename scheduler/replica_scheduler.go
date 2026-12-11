@@ -1403,9 +1403,21 @@ func (rcs *ReplicaScheduler) IsDiskEligibleForVolume(diskSpec longhorn.DiskSpec,
 	// Validate disk type compatibility with the volume's data engine.
 	isV1EngineFilesystemDisk := types.IsDataEngineV1(volume.Spec.DataEngine) && diskSpec.Type == longhorn.DiskTypeFilesystem
 	isV2EngineBlockDisk := types.IsDataEngineV2(volume.Spec.DataEngine) && diskSpec.Type == longhorn.DiskTypeBlock
-	if !isV1EngineFilesystemDisk && !isV2EngineBlockDisk {
+	isLocalEngineLVMDisk := types.IsDataEngineLocal(volume.Spec.DataEngine) && diskSpec.Type == longhorn.DiskTypeLVM
+	if !isV1EngineFilesystemDisk && !isV2EngineBlockDisk && !isLocalEngineLVMDisk {
 		return false, longhorn.ErrorReplicaScheduleDiskUnavailable,
 			fmt.Sprintf("disk type %v is not compatible with data engine %v", diskSpec.Type, volume.Spec.DataEngine)
+	}
+
+	// A local volume allocates thick or thin LVs, and a disk's volume group
+	// holds LVs of its own immutable mode only.
+	if isLocalEngineLVMDisk {
+		volumeMode := volume.Spec.ProvisioningMode
+		diskMode := diskSpec.ProvisioningMode
+		if volumeMode != diskMode {
+			return false, longhorn.ErrorReplicaScheduleDiskUnavailable,
+				fmt.Sprintf("a %v provisioned volume cannot use the %v provisioned disk", volumeMode, diskMode)
+		}
 	}
 
 	if !datastore.IsSupportedVolumeSize(volume.Spec.DataEngine, diskStatus.FSType, volume.Spec.Size) {
@@ -1683,6 +1695,12 @@ func (rcs *ReplicaScheduler) GetDiskSchedulingInfo(disk longhorn.DiskSpec, diskS
 	minimalAvailablePercentage, err := rcs.ds.GetSettingAsInt(types.SettingNameStorageMinimalAvailablePercentage)
 	if err != nil {
 		return nil, err
+	}
+	// A thick LVM disk fully allocates every LV, so over-provisioning beyond
+	// its real capacity can never be satisfied.
+	if disk.Type == longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick && overProvisioningPercentage > 100 {
+		logrus.Debugf("Capping the over-provisioning percentage from %v to 100 for thick LVM disk %v", overProvisioningPercentage, diskStatus.DiskUUID)
+		overProvisioningPercentage = 100
 	}
 	info := &DiskSchedulingInfo{
 		DiskUUID:                   diskStatus.DiskUUID,

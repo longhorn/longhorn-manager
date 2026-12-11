@@ -61,6 +61,7 @@ type Volume struct {
 	ReplicaZoneSoftAntiAffinity     longhorn.ReplicaZoneSoftAntiAffinity   `json:"replicaZoneSoftAntiAffinity"`
 	ReplicaDiskSoftAntiAffinity     longhorn.ReplicaDiskSoftAntiAffinity   `json:"replicaDiskSoftAntiAffinity"`
 	DataEngine                      longhorn.DataEngineType                `json:"dataEngine"`
+	ProvisioningMode                longhorn.ProvisioningMode              `json:"provisioningMode"`
 	SnapshotMaxCount                int                                    `json:"snapshotMaxCount"`
 	SnapshotMaxSize                 string                                 `json:"snapshotMaxSize"`
 	ReplicaRebuildingBandwidthLimit int64                                  `json:"replicaRebuildingBandwidthLimit"`
@@ -1564,6 +1565,9 @@ func volumeSchema(volume *client.Schema) {
 	dataLayout := volume.ResourceFields["dataLayout"]
 	dataLayout.Create = true
 	volume.ResourceFields["dataLayout"] = dataLayout
+	provisioningMode := volume.ResourceFields["provisioningMode"]
+	provisioningMode.Create = true
+	volume.ResourceFields["provisioningMode"] = provisioningMode
 
 	conditions := volume.ResourceFields["conditions"]
 	conditions.Type = "map[volumeCondition]"
@@ -1978,6 +1982,7 @@ func toVolumeResource(v *longhorn.Volume, vefs []*longhorn.EngineFrontend, ves [
 		ReplicaZoneSoftAntiAffinity: v.Spec.ReplicaZoneSoftAntiAffinity,
 		ReplicaDiskSoftAntiAffinity: v.Spec.ReplicaDiskSoftAntiAffinity,
 		DataEngine:                  v.Spec.DataEngine,
+		ProvisioningMode:            v.Spec.ProvisioningMode,
 		Ready:                       ready,
 		NotReadyMessage:             notReadyMessage,
 

@@ -13,6 +13,7 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/longhorn/longhorn-manager/datastore"
+	"github.com/longhorn/longhorn-manager/types"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 	lhfake "github.com/longhorn/longhorn-manager/k8s/pkg/client/clientset/versioned/fake"
@@ -71,6 +72,69 @@ func TestValidateNodeDiskPaths(t *testing.T) {
 	}
 }
 
+func TestValidateLVMDiskDevices(t *testing.T) {
+	testCases := []struct {
+		name          string
+		disks         map[string]longhorn.DiskSpec
+		errorMessages []string
+	}{
+		{
+			name: "distinct devices across disk types",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop4"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/loop7;/dev/loop6"},
+			},
+		},
+		{
+			name: "device listed by two lvm disks",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-lvm-1": {Type: longhorn.DiskTypeLVM, Path: "/dev/loop5"},
+				"disk-lvm-2": {Type: longhorn.DiskTypeLVM, Path: "/dev/loop7;/dev/loop5"},
+			},
+			errorMessages: []string{"belongs to one volume group", "/dev/loop5", "disk-lvm-1", "disk-lvm-2"},
+		},
+		{
+			name: "device that is a block disk's path",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop5"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/loop7;/dev/loop5"},
+			},
+			errorMessages: []string{"already the path of block disk disk-block", "/dev/loop5", "disk-lvm"},
+		},
+		{
+			name: "device that is a filesystem disk's path",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-fs":  {Type: longhorn.DiskTypeFilesystem, Path: "/var/lib/longhorn"},
+				"disk-lvm": {Type: longhorn.DiskTypeLVM, Path: "/var/lib/longhorn"},
+			},
+			errorMessages: []string{"already the path of filesystem disk disk-fs"},
+		},
+		{
+			name: "normalized device matching a block disk's path",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop5"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/../dev/loop5"},
+			},
+			errorMessages: []string{"already the path of block disk disk-block"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLVMDiskDevices(tc.disks)
+			if len(tc.errorMessages) == 0 {
+				require.NoError(t, err)
+				return
+			}
+
+			require.Error(t, err)
+			for _, message := range tc.errorMessages {
+				assert.Contains(t, err.Error(), message)
+			}
+		})
+	}
+}
+
 func TestFilepathCleanWithBDF(t *testing.T) {
 	input := "00:1f.3"
 	cleaned := filepath.Clean(input)
@@ -82,6 +146,7 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 		name             string
 		kubeNodeExists   bool
 		disksSynced      bool
+		localDataEngine  bool
 		mutate           func(*longhorn.Node, *longhorn.Node)
 		expectedErrorMsg string
 	}{
@@ -186,6 +251,110 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 				newNode.Annotations["example.com/test-annotation"] = "updated-value"
 			},
 		},
+		{
+			name:           "adding LVM disk when local data engine is disabled is rejected",
+			kubeNodeExists: true,
+			disksSynced:    true,
+			mutate: func(_, newNode *longhorn.Node) {
+				newNode.Spec.Disks["disk-2"] = longhorn.DiskSpec{
+					Path:            "/dev/sdb",
+					Type:            longhorn.DiskTypeLVM,
+					AllowScheduling: true,
+				}
+			},
+			expectedErrorMsg: "is an LVM disk, but the local data engine is not enabled",
+		},
+		{
+			name:           "modifying LVM disk when local data engine is disabled is rejected",
+			kubeNodeExists: true,
+			disksSynced:    true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				lvmDisk := oldNode.Spec.Disks["disk-1"]
+				lvmDisk.Type = longhorn.DiskTypeLVM
+				oldNode.Spec.Disks["disk-1"] = lvmDisk
+
+				lvmDisk.Tags = []string{"changed"}
+				newNode.Spec.Disks["disk-1"] = lvmDisk
+			},
+			expectedErrorMsg: "is an LVM disk, but the local data engine is not enabled",
+		},
+		{
+			name:           "disabling scheduling on node with LVM disk remaining unchanged (local disabled) is allowed",
+			kubeNodeExists: true,
+			disksSynced:    true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				lvmDisk := oldNode.Spec.Disks["disk-1"]
+				lvmDisk.Type = longhorn.DiskTypeLVM
+
+				oldNode.Spec.Disks["disk-1"] = lvmDisk
+				newNode.Spec.Disks["disk-1"] = lvmDisk
+				newNode.Spec.AllowScheduling = false
+			},
+		},
+		{
+			name:            "changing a disk's provisioning mode is rejected",
+			kubeNodeExists:  true,
+			disksSynced:     true,
+			localDataEngine: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				oldDisk := oldNode.Spec.Disks["disk-1"]
+				oldDisk.Type = longhorn.DiskTypeLVM
+				oldDisk.ProvisioningMode = longhorn.ProvisioningModeThin
+				oldNode.Spec.Disks["disk-1"] = oldDisk
+
+				newDisk := oldDisk
+				// Clearing a stamped mode is a change.
+				newDisk.ProvisioningMode = ""
+				newNode.Spec.Disks["disk-1"] = newDisk
+			},
+			expectedErrorMsg: "provisioning mode of disk disk-1 cannot change",
+		},
+		{
+			name:            "requesting eviction of an lvm disk is rejected",
+			kubeNodeExists:  true,
+			disksSynced:     true,
+			localDataEngine: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				lvmDisk := oldNode.Spec.Disks["disk-1"]
+				lvmDisk.Type = longhorn.DiskTypeLVM
+				oldNode.Spec.Disks["disk-1"] = lvmDisk
+
+				lvmDisk.AllowScheduling = false
+				lvmDisk.EvictionRequested = true
+				newNode.Spec.Disks["disk-1"] = lvmDisk
+			},
+			expectedErrorMsg: "cannot be evicted",
+		},
+		{
+			name:            "an lvm disk whose stored spec already requests eviction can still be updated",
+			kubeNodeExists:  true,
+			disksSynced:     true,
+			localDataEngine: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				lvmDisk := oldNode.Spec.Disks["disk-1"]
+				lvmDisk.Type = longhorn.DiskTypeLVM
+				lvmDisk.AllowScheduling = false
+				lvmDisk.EvictionRequested = true
+				oldNode.Spec.Disks["disk-1"] = lvmDisk
+
+				newNode.Spec.Disks["disk-1"] = lvmDisk
+				if newNode.Annotations == nil {
+					newNode.Annotations = make(map[string]string)
+				}
+				newNode.Annotations["example.com/test-annotation"] = "updated-value"
+			},
+		},
+		{
+			name:           "thick provisioning mode on a non-lvm disk is rejected",
+			kubeNodeExists: true,
+			disksSynced:    true,
+			mutate: func(_, newNode *longhorn.Node) {
+				disk := newNode.Spec.Disks["disk-1"]
+				disk.ProvisioningMode = longhorn.ProvisioningModeThick
+				newNode.Spec.Disks["disk-1"] = disk
+			},
+			expectedErrorMsg: "cannot be thick provisioned",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -195,6 +364,13 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 			if tc.kubeNodeExists {
 				err := validator.ds.KubeNodeInformer.GetStore().Add(&corev1.Node{
 					ObjectMeta: metav1.ObjectMeta{Name: nodeValidatorTestName},
+				})
+				require.NoError(t, err)
+			}
+			if tc.localDataEngine {
+				err := validator.ds.SettingInformer.GetStore().Add(&longhorn.Setting{
+					ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameLocalDataEngine), Namespace: nodeValidatorTestNamespace},
+					Value:      "true",
 				})
 				require.NoError(t, err)
 			}

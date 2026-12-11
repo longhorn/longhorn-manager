@@ -4,12 +4,14 @@ import (
 	"context"
 
 	"github.com/cockroachdb/errors"
+	"github.com/sirupsen/logrus"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 
+	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
@@ -30,7 +32,50 @@ func UpgradeResources(namespace string, lhClient *lhclientset.Clientset, kubeCli
 		return err
 	}
 
+	if err := upgradeSettings(namespace, lhClient, resourceMaps); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// upgradeSettings re-serializes customized data-engine-specific setting values
+// so a value persisted as {v1: .., v2: ..} before the local data engine existed
+// carries the local key with its default from the setting definition.
+func upgradeSettings(namespace string, lhClient *lhclientset.Clientset, resourceMaps map[string]any) (err error) {
+	defer func() {
+		err = errors.Wrapf(err, upgradeLogPrefix+"upgrade settings failed")
+	}()
+
+	settingMap, err := upgradeutil.ListAndUpdateSettingsInProvidedCache(namespace, lhClient, resourceMaps)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return errors.Wrap(err, "failed to list all existing Longhorn settings during the setting upgrade")
+	}
+
+	var errs []error
+	for _, s := range settingMap {
+		definition, ok := types.GetSettingDefinition(types.SettingName(s.Name))
+		if !ok {
+			logrus.Warnf("Unknown setting %v found during upgrade, skipping", s.Name)
+			continue
+		}
+		// An empty value means the default is in use and needs no migration.
+		if !definition.DataEngineSpecific || s.Value == "" {
+			continue
+		}
+
+		value, err := datastore.GetSettingValidValue(definition, s.Value)
+		if err != nil {
+			errs = append(errs, errors.Wrapf(err, "failed to get valid value for setting %s", s.Name))
+			continue
+		}
+		s.Value = value
+	}
+
+	return errors.Join(errs...)
 }
 
 // upgradeBackingImageManager annotates existing running BIM pods with their disk's current

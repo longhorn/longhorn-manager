@@ -55,6 +55,8 @@ const (
 	restoreGetLockFailedPatternMsg  = "error initiating (full|incremental) backup restore: failed lock"
 	restoreAlreadyInProgressMsg     = "already in progress"
 	restoreAlreadyRestoredBackupMsg = "already restored backup"
+
+	localEngineExpansionRetryInterval = 5 * time.Second
 )
 
 var (
@@ -411,8 +413,15 @@ func (ec *EngineController) syncEngine(key string) (err error) {
 	}
 
 	if engine.Status.CurrentState == longhorn.InstanceStateRunning {
-		// we allow across monitoring temporarily due to migration case
-		if !ec.isMonitoring(engine) {
+		// A local data engine has no process to monitor; its endpoint is the
+		// replica LV device path reported by the instance manager.
+		if types.IsDataEngineLocal(engine.Spec.DataEngine) {
+			if err := ec.syncLocalEngineEndpoint(engine); err != nil {
+				return err
+			}
+			ec.syncLocalEngineExpansion(engine)
+		} else if !ec.isMonitoring(engine) {
+			// we allow across monitoring temporarily due to migration case
 			ec.startMonitoring(engine)
 		} else if engine.Status.ReplicaModeMap != nil && engine.Spec.DesireState != longhorn.InstanceStateStopped {
 			// If engine.Spec.DesireState == longhorn.InstanceStateStopped, we have likely already issued a command to
@@ -423,6 +432,10 @@ func (ec *EngineController) syncEngine(key string) (err error) {
 			}
 		}
 	} else {
+		// A local data engine has no monitor to reset its status on stop.
+		if types.IsDataEngineLocal(engine.Spec.DataEngine) && engine.Status.Endpoint != "" {
+			engine.Status.Endpoint = ""
+		}
 		if ec.isMonitoring(engine) {
 			// engine is not running
 			ec.resetAndStopMonitoring(engine)
@@ -561,6 +574,106 @@ func (ec *EngineController) resizeEncryptDevFor16MiBHeader(v *longhorn.Volume) e
 		return err
 	}
 
+	return nil
+}
+
+// syncLocalEngineEndpoint publishes the endpoint of a running local data
+// engine instance (the replica LV device path) from the instance manager
+// status.
+func (ec *EngineController) syncLocalEngineEndpoint(engine *longhorn.Engine) error {
+	if engine.Status.InstanceManagerName == "" {
+		return nil
+	}
+	im, err := ec.ds.GetInstanceManagerRO(engine.Status.InstanceManagerName)
+	if err != nil {
+		return err
+	}
+	instance, exists := im.Status.InstanceEngines[engine.Name]
+	if !exists {
+		return nil
+	}
+	if instance.Status.Endpoint != "" && engine.Status.Endpoint != instance.Status.Endpoint {
+		engine.Status.Endpoint = instance.Status.Endpoint
+	}
+	return nil
+}
+
+// syncLocalEngineExpansion settles the local engine's size: when the spec
+// size grew, the replica LV is expanded. It never fails the sync, so the
+// endpoint and instance state this sync computed are persisted even while
+// an expansion keeps failing; the failure is recorded in LastExpansionError
+// for the user, as for the other engines, and retried from the queue.
+func (ec *EngineController) syncLocalEngineExpansion(engine *longhorn.Engine) {
+	if engine.Status.CurrentSize == engine.Spec.VolumeSize {
+		engine.Status.LastExpansionError = ""
+		engine.Status.LastExpansionFailedAt = ""
+		return
+	}
+	if err := ec.expandLocalEngine(engine); err != nil {
+		// The expansion retries every few seconds; repeat the event only when
+		// the failure changes, not on every attempt.
+		if engine.Status.LastExpansionError != err.Error() {
+			ec.eventRecorder.Eventf(engine, corev1.EventTypeWarning, constant.EventReasonFailedExpansion,
+				"Failed to expand the local engine to %v bytes: %v", engine.Spec.VolumeSize, err)
+		}
+		engine.Status.LastExpansionError = err.Error()
+		engine.Status.LastExpansionFailedAt = util.Now()
+		ec.enqueueEngineAfter(engine, localEngineExpansionRetryInterval)
+		return
+	}
+	engine.Status.LastExpansionError = ""
+	engine.Status.LastExpansionFailedAt = ""
+}
+
+// expandLocalEngine expands the local engine's one replica LV to the spec
+// size through the instance manager.
+func (ec *EngineController) expandLocalEngine(engine *longhorn.Engine) error {
+	if engine.Status.CurrentSize > engine.Spec.VolumeSize {
+		return fmt.Errorf("cannot shrink local engine %v from %v to %v bytes", engine.Name, engine.Status.CurrentSize, engine.Spec.VolumeSize)
+	}
+	if len(engine.Spec.ReplicaAddressMap) != 1 {
+		return fmt.Errorf("local engine %v requires exactly one replica for expansion, found %v", engine.Name, len(engine.Spec.ReplicaAddressMap))
+	}
+	if engine.Status.InstanceManagerName == "" {
+		return fmt.Errorf("local engine %v has no instance manager to expand through", engine.Name)
+	}
+	im, err := ec.ds.GetInstanceManagerRO(engine.Status.InstanceManagerName)
+	if err != nil {
+		return err
+	}
+	var replicaName string
+	for name := range engine.Spec.ReplicaAddressMap {
+		replicaName = name
+	}
+	replica, err := ec.ds.GetReplicaRO(replicaName)
+	if err != nil {
+		return errors.Wrapf(err, "failed to get local replica %v for expansion", replicaName)
+	}
+	diskName, err := ec.ds.GetReadyDisk(replica.Spec.NodeID, replica.Spec.DiskID)
+	if err != nil {
+		return errors.Wrapf(err, "failed to find LVM disk for local replica %v", replicaName)
+	}
+	c, err := engineapi.NewInstanceManagerClient(im, false)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := c.Close(); closeErr != nil {
+			ec.logger.WithError(closeErr).Warn("Failed to close instance manager client")
+		}
+	}()
+	// The target comes from the engine spec, the object whose status is
+	// written below; the cached replica may not have caught up with the
+	// volume controller's size update yet.
+	if err := c.LocalReplicaInstanceExpand(replica, diskName, engine.Spec.VolumeSize); err != nil {
+		return errors.Wrapf(err, "failed to expand local replica %v to %v bytes", replicaName, engine.Spec.VolumeSize)
+	}
+	oldSize := engine.Status.CurrentSize
+	engine.Status.CurrentSize = engine.Spec.VolumeSize
+	if oldSize != 0 {
+		ec.eventRecorder.Eventf(engine, corev1.EventTypeNormal, constant.EventReasonSucceededExpansion,
+			"Engine successfully expanded size from %v to %v", oldSize, engine.Status.CurrentSize)
+	}
 	return nil
 }
 
@@ -2388,7 +2501,7 @@ func GetBinaryClientForEngine(e *longhorn.Engine, engines engineapi.EngineClient
 		err = errors.Wrapf(err, "cannot get client for engine %v", e.Name)
 	}()
 
-	if types.IsDataEngineV2(e.Spec.DataEngine) {
+	if types.IsDataEngineV2(e.Spec.DataEngine) || types.IsDataEngineLocal(e.Spec.DataEngine) {
 		return nil, nil
 	}
 
