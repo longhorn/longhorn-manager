@@ -357,7 +357,7 @@ func (sc *SettingController) syncDangerZoneSettingsForManagedComponents(settingN
 				return nil
 			}
 
-			if err := sc.updateCNI(funcPreupdate); err != nil {
+			if err := sc.updateEndpointNetworkCNI(funcPreupdate); err != nil {
 				return err
 			}
 		}
@@ -829,6 +829,37 @@ func (sc *SettingController) updateCNI(funcPreupdate func() error) error {
 		}).Infof("Deleting pod for %v setting update", types.SettingNameStorageNetwork)
 
 		if err := sc.ds.DeletePod(pod.Name); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// updateEndpointNetworkCNI applies the endpoint network setting to the CSI plugin.
+// Unlike updateCNI, it leaves instance manager and backing image manager pods
+// running. Restarting them requires all volumes to be detached.
+func (sc *SettingController) updateEndpointNetworkCNI(funcPreupdate func() error) error {
+	endpointNetworkForRWXVolume, err := sc.ds.GetSettingWithAutoFillingRO(types.SettingNameEndpointNetworkForRWXVolume)
+	if err != nil {
+		return err
+	}
+
+	incorrectCNIDaemonSets, err := sc.getDaemonSetsWithIncorrectCNI(endpointNetworkForRWXVolume)
+	if err != nil {
+		return err
+	}
+	if len(incorrectCNIDaemonSets) == 0 {
+		return nil
+	}
+
+	if err := funcPreupdate(); err != nil {
+		return err
+	}
+
+	for _, daemonSet := range incorrectCNIDaemonSets {
+		types.UpdateDaemonSetTemplateBasedOnCNISettings(daemonSet, endpointNetworkForRWXVolume)
+		if _, err := sc.ds.UpdateDaemonSet(daemonSet); err != nil {
 			return err
 		}
 	}
