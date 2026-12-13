@@ -2739,6 +2739,10 @@ func (s *DataStore) ListVolumePDBProtectedHealthyReplicasRO(volumeName string) (
 
 		unschedulable, err := s.IsKubeNodeUnschedulable(replica.Spec.NodeID)
 		if err != nil {
+			// A replica on a deleted Kubernetes node is not protected by any PDB.
+			if apierrors.IsNotFound(err) {
+				continue
+			}
 			return map[string]*longhorn.Replica{}, err
 		}
 		if unschedulable {
