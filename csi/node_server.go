@@ -6,10 +6,12 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -793,6 +795,31 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 
 	mounter := mount.New("")
 
+	// optionally try to retrieve the volume and check if it's an RWX volume
+	volume, _ := ns.apiClient.Volume.ById(volumeID)
+
+	// NodeStageVolume mounts a regular RWX volume in the host mount namespace (see getMounter), so the host's mount
+	// adds an entry to the host's /run/mount/utab. Unmount it in the host mount namespace first to remove that entry.
+	// The unmount below is the fallback.
+	if requireHostNamespaceMounter, _ := ns.requireHostNamespaceMounter(volume, nil, nil); requireHostNamespaceMounter {
+		// Like UnmountWithForce in the fallback, retry with -f only when the umount times out.
+		for _, umountArgs := range [][]string{{"umount", stagingTargetPath}, {"umount", "-f", stagingTargetPath}} {
+			unmountCtx, cancel := context.WithTimeout(ctx, defaultForceUmountTimeout)
+			cmd := exec.CommandContext(unmountCtx, nsmounterPath, umountArgs...)
+			// Do not wait for a umount helper that outlives the timeout and still holds the output pipes.
+			cmd.WaitDelay = time.Second
+			output, err := cmd.CombinedOutput()
+			timedOut := unmountCtx.Err() == context.DeadlineExceeded
+			cancel()
+			if err != nil && !strings.Contains(string(output), "not mounted") {
+				log.WithError(err).Warnf("Failed to run %v in the host mount namespace, output: %s", umountArgs, output)
+			}
+			if !timedOut {
+				break
+			}
+		}
+	}
+
 	// CO owns the staging_path so we only unmount but not remove the path
 	if err := unmount(stagingTargetPath, mounter); err != nil {
 		return nil, status.Error(codes.Internal, errors.Wrapf(err, "failed to unmount volume %s mount point %v", volumeID, stagingTargetPath).Error())
@@ -808,9 +835,7 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		return nil, status.Error(codes.Internal, errors.Wrapf(err, "failed to clean up volume %s device mount point %v", volumeID, deviceFilePath).Error())
 	}
 
-	// optionally try to retrieve the volume and check if it's an RWX volume
-	// if it is we let the share-manager clean up the crypto device
-	volume, _ := ns.apiClient.Volume.ById(volumeID)
+	// if it is an RWX volume, we let the share-manager clean up the crypto device
 	dataEngine := string(longhorn.DataEngineTypeV1)
 	if volume != nil {
 		dataEngine = volume.DataEngine
@@ -1206,7 +1231,7 @@ func (ns *NodeServer) getMounter(volume *longhornclient.Volume, volumeCapability
 		return nil, err
 	}
 	if requireHostNamespaceMounter {
-		return mount.New("/usr/local/sbin/nsmounter"), nil
+		return mount.New(nsmounterPath), nil
 	}
 
 	// mounter that can format and use hard coded filesystem params
