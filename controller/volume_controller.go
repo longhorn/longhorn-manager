@@ -722,7 +722,7 @@ func (c *VolumeController) EvictReplicas(v *longhorn.Volume,
 	// strict-local volumes must keep exactly one local replica. Trying to
 	// replenish a second replica during eviction creates an invalid
 	// intermediate state that later blocks VolumeAttachment updates.
-	if types.IsDataEngineV2(v.Spec.DataEngine) && v.Spec.DataLocality == longhorn.DataLocalityStrictLocal {
+	if types.IsDataEngineV2(v.Spec.DataEngine) && isDataLocalityStrictLocal(v) {
 		return nil
 	}
 
@@ -1388,6 +1388,13 @@ func (c *VolumeController) cleanupFailedToScheduleReplicas(v *longhorn.Volume, r
 
 	for _, r := range rs {
 		if r.Spec.HealthyAt == "" && r.Spec.NodeID == "" {
+			// It is pinned to the current node, so the generic rule below would keep it forever.
+			if isDataLocalityStrictLocal(v) {
+				if healthyCount >= v.Spec.NumberOfReplicas {
+					replicasToCleanUp = append(replicasToCleanUp, r)
+				}
+				continue
+			}
 			// If this unscheduled replica has HardNodeAffinity when DataLocality is disabled, we can delete it
 			// immediately. It is better to replenish a new replica without HardNodeAffinity so we can avoid corner
 			// cases like https://github.com/longhorn/longhorn/issues/8522.
@@ -2737,6 +2744,17 @@ func (c *VolumeController) reconcileVolumeCondition(v *longhorn.Volume, e *longh
 		if r.Spec.NodeID != "" {
 			continue
 		}
+		if types.IsVolumeAntiAffinityPending(v) {
+			// The terms are inherited from the pod once the PV is bound.
+			// Placing the replica before that would ignore them.
+			aggregatedScheduledErrs.Append(longhorn.ErrorReplicaScheduleVolumeAntiAffinityPending,
+				fmt.Errorf("volume %v waits for its volume anti-affinity terms", v.Name))
+			v.Status.Conditions = types.SetCondition(v.Status.Conditions,
+				longhorn.VolumeConditionTypeScheduled, longhorn.ConditionStatusFalse,
+				longhorn.VolumeConditionReasonWaitingForVolumeAntiAffinityFromPod, "")
+			scheduled = false
+			continue
+		}
 		switch v.Spec.DataLocality {
 		case longhorn.DataLocalityStrictLocal:
 			if v.Spec.NodeID == "" {
@@ -3780,6 +3798,10 @@ func isDataLocalityDisabled(v *longhorn.Volume) bool {
 	return string(v.Spec.DataLocality) == "" || v.Spec.DataLocality == longhorn.DataLocalityDisabled
 }
 
+func isDataLocalityStrictLocal(v *longhorn.Volume) bool {
+	return v.Spec.DataLocality == longhorn.DataLocalityStrictLocal
+}
+
 // hasLocalReplicaOnSameNodeAsEngine returns true if one of the following condition is satisfied:
 // 1. there exist a replica on the same node as engine
 // 2. there exist a replica with HardNodeAffinity set to engine's NodeID
@@ -4685,6 +4707,17 @@ func (c *VolumeController) getReplenishReplicasCount(v *longhorn.Volume, rs map[
 			return 0, ""
 		}
 
+		// A strict-local replica can only be replaced on its own node, e.g. by moving it off a disk under
+		// pressure. Other targets, such as for a replica on a cordoned node that auto-balance does not
+		// count, would add a second replica that can never be scheduled.
+		if isDataLocalityStrictLocal(v) {
+			adjustCount, _, nCandidates := c.getReplicaCountForAutoBalanceBestEffort(v, e, rs, c.getReplicaCountForAutoBalanceNode)
+			if adjustCount == 0 || len(nCandidates) == 0 || nCandidates[0] != v.Spec.NodeID {
+				return 0, ""
+			}
+			return adjustCount, nCandidates[0]
+		}
+
 		if adjustCount := c.getReplicaCountForAutoBalanceLeastEffort(v, e, rs, c.getReplicaCountForAutoBalanceZone); adjustCount != 0 {
 			return adjustCount, ""
 		}
@@ -5472,6 +5505,33 @@ func (c *VolumeController) updateRequestedDataSourceForVolumeCloning(v *longhorn
 	return nil
 }
 
+// getCloneRetryDelay reports whether the failed clone of v will be retried, and how long until
+// that retry is allowed. A zero delay means the retry is due now.
+func getCloneRetryDelay(v *longhorn.Volume, now time.Time) (retryPending bool, delay time.Duration, err error) {
+	if !types.IsDataFromVolume(v.Spec.DataSource) ||
+		v.Status.CloneStatus.State != longhorn.VolumeCloneStateFailed ||
+		v.Status.CloneStatus.AttemptCount >= maxCloneRetry {
+		return false, 0, nil
+	}
+	if v.Status.CloneStatus.NextAllowedAttemptAt == "" {
+		return true, 0, nil
+	}
+	nextAttemptAt, err := util.ParseTime(v.Status.CloneStatus.NextAllowedAttemptAt)
+	if err != nil {
+		return false, 0, errors.Wrapf(err, "failed to parse the next clone attempt time of volume %v", v.Name)
+	}
+	if now.Before(nextAttemptAt) {
+		return true, nextAttemptAt.Sub(now), nil
+	}
+	return true, 0, nil
+}
+
+// isCloneRetryDue returns true if the failed clone of v can be retried now.
+func isCloneRetryDue(v *longhorn.Volume) bool {
+	retryPending, delay, err := getCloneRetryDelay(v, time.Now())
+	return err == nil && retryPending && delay == 0
+}
+
 func shouldInitVolumeClone(v *longhorn.Volume, log *logrus.Entry) bool {
 	if !types.IsDataFromVolume(v.Spec.DataSource) {
 		return false
@@ -5479,19 +5539,12 @@ func shouldInitVolumeClone(v *longhorn.Volume, log *logrus.Entry) bool {
 	if v.Status.CloneStatus.State == longhorn.VolumeCloneStateEmpty {
 		return true
 	}
-	if v.Status.CloneStatus.State == longhorn.VolumeCloneStateFailed &&
-		v.Status.CloneStatus.AttemptCount < maxCloneRetry {
-		if v.Status.CloneStatus.NextAllowedAttemptAt == "" {
-			return true
-		}
-		t, err := util.ParseTime(v.Status.CloneStatus.NextAllowedAttemptAt)
-		if err != nil {
-			log.Warnf("Failed to check shouldInitVolumeClone %v", err)
-			return false
-		}
-		return time.Now().After(t)
+	retryPending, delay, err := getCloneRetryDelay(v, time.Now())
+	if err != nil {
+		log.Warnf("Failed to check shouldInitVolumeClone %v", err)
+		return false
 	}
-	return false
+	return retryPending && delay == 0
 }
 
 func (c *VolumeController) syncLinkedCloneReplicaSourceFields(v *longhorn.Volume, rs map[string]*longhorn.Replica) error {
@@ -6051,13 +6104,13 @@ func (c *VolumeController) enqueueVolumeChange(old, cur interface{}) {
 	}
 
 	// When a source volume becomes attached, enqueue its clone target volumes
-	// so they can immediately start the clone operation without waiting for
-	// their own periodic reconcile.
+	// so they can immediately start the clone operation, or a due clone retry,
+	// without waiting for their own periodic reconcile.
 	if oldV.Status.State != longhorn.VolumeStateAttached && curV.Status.State == longhorn.VolumeStateAttached {
 		cloneVolumes, err := c.ds.ListCloneVolumesBySourceVolumeRO(curV.Name)
 		if err == nil {
 			for _, v := range cloneVolumes {
-				if isCloneTargetCopyInProgress(v) {
+				if isCloneTargetCopyInProgress(v) || isCloneRetryDue(v) {
 					c.enqueueVolume(v)
 				}
 			}

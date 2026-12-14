@@ -10,9 +10,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -462,4 +465,136 @@ func TestIsSameImageReference(t *testing.T) {
 	for name, tt := range tests {
 		assert.Equal(t, tt.expect, isSameImageReference(tt.running, tt.target), name)
 	}
+}
+
+// TestEngineFrontendReadsUseInformerCache covers longhorn/longhorn#14679: EngineFrontend reads must come from the
+// informer cache like every other Longhorn resource. Each running EngineFrontend's monitor reads its object every
+// sync, so reading from the API server put a GET per EngineFrontend every few seconds on the control plane.
+func TestEngineFrontendReadsUseInformerCache(t *testing.T) {
+	const (
+		namespace  = "longhorn-system"
+		volumeName = "volume"
+	)
+	cached := &longhorn.EngineFrontend{
+		ObjectMeta: metav1.ObjectMeta{Name: "volume-ef", Namespace: namespace, Labels: types.GetVolumeLabels(volumeName)},
+	}
+
+	// The API server has no EngineFrontend, so only a read from the cache finds it.
+	lhClient := lhfake.NewSimpleClientset() // nolint: staticcheck
+	factory := lhinformerfactory.NewSharedInformerFactory(lhClient, 0)
+	engineFrontendInformer := factory.Longhorn().V1beta2().EngineFrontends()
+	require.NoError(t, engineFrontendInformer.Informer().GetIndexer().Add(cached))
+	ds := &DataStore{namespace: namespace, lhClient: lhClient, engineFrontendLister: engineFrontendInformer.Lister()}
+
+	t.Run("get", func(t *testing.T) {
+		ef, err := ds.GetEngineFrontendRO(cached.Name)
+		require.NoError(t, err)
+		assert.Same(t, cached, ef)
+
+		ef, err = ds.GetEngineFrontend(cached.Name)
+		require.NoError(t, err)
+		assert.NotSame(t, cached, ef, "GetEngineFrontend must return a copy of the cached object")
+	})
+
+	t.Run("list by volume", func(t *testing.T) {
+		efs, err := ds.ListEngineFrontendsByVolumeRO(volumeName)
+		require.NoError(t, err)
+		require.Len(t, efs, 1)
+		assert.Same(t, cached, efs[0])
+	})
+
+	t.Run("list", func(t *testing.T) {
+		efs, err := ds.ListEngineFrontends()
+		require.NoError(t, err)
+		require.Contains(t, efs, cached.Name)
+		assert.NotSame(t, cached, efs[cached.Name], "ListEngineFrontends must return copies of the cached objects")
+	})
+}
+
+func TestGetVolumeCurrentEngineFrontendDoesNotPromoteCachedEngineFrontend(t *testing.T) {
+	const namespace = "longhorn-system"
+	volume := &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: "volume", Namespace: namespace},
+		Spec:       longhorn.VolumeSpec{DataEngine: longhorn.DataEngineTypeV2, NodeID: "target-node"},
+		Status:     longhorn.VolumeStatus{CurrentNodeID: "target-node"},
+	}
+	// No EngineFrontend is active, so selection falls back to node matching,
+	// which promotes the picked EngineFrontend.
+	cachedEF := &longhorn.EngineFrontend{
+		ObjectMeta: metav1.ObjectMeta{Name: "target-ef", Namespace: namespace, Labels: types.GetVolumeLabels(volume.Name)},
+		Spec:       longhorn.EngineFrontendSpec{InstanceSpec: longhorn.InstanceSpec{NodeID: "target-node"}},
+	}
+	factory := lhinformerfactory.NewSharedInformerFactory(lhfake.NewSimpleClientset(), 0) // nolint: staticcheck
+	engineFrontendInformer := factory.Longhorn().V1beta2().EngineFrontends()
+	volumeInformer := factory.Longhorn().V1beta2().Volumes()
+	require.NoError(t, engineFrontendInformer.Informer().GetIndexer().Add(cachedEF))
+	require.NoError(t, volumeInformer.Informer().GetIndexer().Add(volume))
+	ds := &DataStore{namespace: namespace, engineFrontendLister: engineFrontendInformer.Lister(), volumeLister: volumeInformer.Lister()}
+
+	ef, err := ds.GetVolumeCurrentEngineFrontend(volume.Name)
+	require.NoError(t, err)
+	assert.Equal(t, cachedEF.Name, ef.Name)
+	assert.NotSame(t, cachedEF, ef)
+	assert.True(t, ef.Spec.Active)
+	assert.False(t, cachedEF.Spec.Active, "selection must not promote the informer object")
+
+	efs, err := ds.ListEngineFrontends()
+	require.NoError(t, err)
+	assert.False(t, efs[cachedEF.Name].Spec.Active, "readers of the cache must not see the in-memory promotion")
+}
+
+// TestListVolumePDBProtectedHealthyReplicasROSkipsReplicaOnDeletedNode covers longhorn/longhorn#10833:
+// a replica left on a deleted Kubernetes node must not hide the PDB protected replica on another node.
+func TestListVolumePDBProtectedHealthyReplicasROSkipsReplicaOnDeletedNode(t *testing.T) {
+	const (
+		namespace  = "longhorn-system"
+		volumeName = "volume"
+		nodeName   = "node"
+		imName     = "instance-manager"
+	)
+	newReplica := func(name, nodeID string) *longhorn.Replica {
+		return &longhorn.Replica{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: types.GetVolumeLabels(volumeName)},
+			Spec: longhorn.ReplicaSpec{
+				InstanceSpec: longhorn.InstanceSpec{VolumeName: volumeName, NodeID: nodeID},
+				HealthyAt:    "2026-01-01T00:00:00Z",
+			},
+			Status: longhorn.ReplicaStatus{InstanceStatus: longhorn.InstanceStatus{InstanceManagerName: imName}},
+		}
+	}
+
+	lhClient := lhfake.NewSimpleClientset() // nolint: staticcheck
+	kubeClient := fake.NewSimpleClientset() // nolint: staticcheck
+	lhFactory := lhinformerfactory.NewSharedInformerFactory(lhClient, 0)
+	kubeFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+	replicaInformer := lhFactory.Longhorn().V1beta2().Replicas()
+	instanceManagerInformer := lhFactory.Longhorn().V1beta2().InstanceManagers()
+	kubeNodeInformer := kubeFactory.Core().V1().Nodes()
+	pdbInformer := kubeFactory.Policy().V1().PodDisruptionBudgets()
+
+	require.NoError(t, replicaInformer.Informer().GetIndexer().Add(newReplica("replica", nodeName)))
+	require.NoError(t, replicaInformer.Informer().GetIndexer().Add(newReplica("replica-on-deleted-node", "deleted-node")))
+	require.NoError(t, instanceManagerInformer.Informer().GetIndexer().Add(&longhorn.InstanceManager{
+		ObjectMeta: metav1.ObjectMeta{Name: imName, Namespace: namespace},
+		Status:     longhorn.InstanceManagerStatus{CurrentState: longhorn.InstanceManagerStateRunning},
+	}))
+	require.NoError(t, kubeNodeInformer.Informer().GetIndexer().Add(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+	}))
+	require.NoError(t, pdbInformer.Informer().GetIndexer().Add(&policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: imName, Namespace: namespace},
+	}))
+
+	ds := &DataStore{
+		namespace:                 namespace,
+		replicaLister:             replicaInformer.Lister(),
+		instanceManagerLister:     instanceManagerInformer.Lister(),
+		kubeNodeLister:            kubeNodeInformer.Lister(),
+		podDisruptionBudgetLister: pdbInformer.Lister(),
+	}
+
+	replicas, err := ds.ListVolumePDBProtectedHealthyReplicasRO(volumeName)
+	require.NoError(t, err)
+	require.Len(t, replicas, 1)
+	assert.Contains(t, replicas, "replica")
 }

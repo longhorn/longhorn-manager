@@ -569,14 +569,18 @@ func (c *SystemBackupController) cleanupAssociatedBackupAndSnapshotCRs(systemBac
 	}
 
 	selector := labels.SelectorFromSet(types.GetSystemBackupLabels())
-	return c.releaseAssociatedBackups(systemBackup.Name, selector)
+	return c.releaseAssociatedBackups(systemBackup, selector)
 }
 
 // releaseAssociatedBackups deletes a Backup once this SystemBackup is its last
 // owner. The system-backup Snapshot of the same name is deleted with it.
 // A probe snapshot created for this SystemBackup and left without a Backup is
 // deleted afterwards.
-func (c *SystemBackupController) releaseAssociatedBackups(systemBackupName string, selector labels.Selector) error {
+func (c *SystemBackupController) releaseAssociatedBackups(systemBackup *longhorn.SystemBackup, selector labels.Selector) error {
+	if err := c.deletePendingSnapshots(systemBackup); err != nil {
+		return err
+	}
+	systemBackupName := systemBackup.Name
 	backups, err := c.ds.ListBackupsWithSelectorRO(selector)
 	if err != nil {
 		return err
@@ -587,7 +591,7 @@ func (c *SystemBackupController) releaseAssociatedBackups(systemBackupName strin
 			continue
 		}
 		if backup.DeletionTimestamp != nil {
-			if err := c.deleteSystemBackupSnapshot(backup.Name); err != nil {
+			if err := c.deleteReleasedSnapshot(systemBackup, backup.Name); err != nil {
 				return err
 			}
 			continue
@@ -598,7 +602,7 @@ func (c *SystemBackupController) releaseAssociatedBackups(systemBackupName strin
 			if err := c.ds.DeleteBackupWithResourceVersionPrecondition(backup.Name, backup.ResourceVersion); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
-			if err := c.deleteSystemBackupSnapshot(backup.Name); err != nil {
+			if err := c.deleteReleasedSnapshot(systemBackup, backup.Name); err != nil {
 				return err
 			}
 			continue
@@ -610,6 +614,19 @@ func (c *SystemBackupController) releaseAssociatedBackups(systemBackupName strin
 		}
 	}
 	return c.deleteProbeSnapshots(systemBackupName, selector)
+}
+
+// deleteReleasedSnapshot deletes the system-backup Snapshot of a Backup that
+// was released. A failed deletion is recorded on the SystemBackup so a later
+// pass can finish it after the Backup CR is already gone.
+func (c *SystemBackupController) deleteReleasedSnapshot(systemBackup *longhorn.SystemBackup, snapshotName string) error {
+	if err := c.deleteSystemBackupSnapshot(snapshotName); err != nil {
+		if rememberErr := c.rememberPendingSnapshot(systemBackup, snapshotName); rememberErr != nil {
+			return rememberErr
+		}
+		return err
+	}
+	return nil
 }
 
 // deleteSystemBackupSnapshot deletes the system-backup Snapshot of the same
@@ -630,6 +647,65 @@ func (c *SystemBackupController) deleteSystemBackupSnapshot(name string) error {
 		return err
 	}
 	return nil
+}
+
+func pendingSnapshotNames(annotations map[string]string) []string {
+	if annotations == nil || annotations[types.SystemBackupAnnotationPendingSnapshots] == "" {
+		return nil
+	}
+	return strings.Split(annotations[types.SystemBackupAnnotationPendingSnapshots], ",")
+}
+
+func setPendingSnapshotNames(systemBackup *longhorn.SystemBackup, names []string) {
+	if systemBackup.Annotations == nil {
+		systemBackup.Annotations = map[string]string{}
+	}
+	if len(names) == 0 {
+		delete(systemBackup.Annotations, types.SystemBackupAnnotationPendingSnapshots)
+		return
+	}
+	systemBackup.Annotations[types.SystemBackupAnnotationPendingSnapshots] = strings.Join(names, ",")
+}
+
+// deletePendingSnapshots finishes snapshot deletions recorded on an earlier
+// pass. Names that are deleted are cleared on the object so the finalizer
+// update does not write them back.
+func (c *SystemBackupController) deletePendingSnapshots(systemBackup *longhorn.SystemBackup) error {
+	names := pendingSnapshotNames(systemBackup.Annotations)
+	if len(names) == 0 {
+		return nil
+	}
+	var remaining []string
+	var firstErr error
+	for _, name := range names {
+		if err := c.deleteSystemBackupSnapshot(name); err != nil {
+			remaining = append(remaining, name)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+	}
+	setPendingSnapshotNames(systemBackup, remaining)
+	if firstErr != nil {
+		if _, err := c.ds.UpdateSystemBackup(systemBackup); err != nil {
+			return err
+		}
+		return firstErr
+	}
+	return nil
+}
+
+// rememberPendingSnapshot records a snapshot whose Backup is already released
+// and whose deletion failed.
+func (c *SystemBackupController) rememberPendingSnapshot(systemBackup *longhorn.SystemBackup, snapshotName string) error {
+	names := pendingSnapshotNames(systemBackup.Annotations)
+	if slices.Contains(names, snapshotName) {
+		return nil
+	}
+	setPendingSnapshotNames(systemBackup, append(names, snapshotName))
+	_, err := c.ds.UpdateSystemBackup(systemBackup)
+	return err
 }
 
 // deleteProbeSnapshots deletes snapshots this SystemBackup created when the
@@ -798,20 +874,33 @@ func (c *SystemBackupController) UploadSystemBackup(systemBackup *longhorn.Syste
 			recordErr = errors.Wrap(err, SystemBackupErrTimeoutUpload)
 			return
 		case <-ticker.C:
-			// Do not publish the archive once deletion begins, and remove an
-			// archive published by an upload that raced with deletion.
+			// Do not publish the archive once deletion begins. A missing CR is
+			// not a request to delete remote data. A custom-resource-only
+			// deletion keeps the archive.
 			current, getErr := c.ds.GetSystemBackupRO(systemBackup.Name)
-			if apierrors.IsNotFound(getErr) || (getErr == nil && current.DeletionTimestamp != nil) {
-				if _, delErr := backupTargetClient.DeleteSystemBackup(systemBackup); delErr != nil && !types.ErrorIsNotFound(delErr) {
-					log.WithError(delErr).Warn("Failed to delete the system backup published while it was being deleted")
-				}
-				log.Info("Stopping system backup upload since the system backup is being deleted")
+			if apierrors.IsNotFound(getErr) {
+				log.Info("Stopping system backup upload since the system backup no longer exists")
 				deleting = true
 				return
 			}
 			if getErr != nil {
 				log.WithError(getErr).Warn("Failed to confirm the system backup is not being deleted")
 				continue
+			}
+			if current.DeletionTimestamp != nil {
+				deleteCROnly, labelErr := datastore.IsLabelLonghornDeleteCustomResourceOnlyExisting(current)
+				if labelErr != nil {
+					log.WithError(labelErr).Warn("Failed to check custom-resource-only deletion during upload")
+					continue
+				}
+				if !deleteCROnly {
+					if _, delErr := backupTargetClient.DeleteSystemBackup(systemBackup); delErr != nil && !types.ErrorIsNotFound(delErr) {
+						log.WithError(delErr).Warn("Failed to delete the system backup published while it was being deleted")
+					}
+				}
+				log.Info("Stopping system backup upload since the system backup is being deleted")
+				deleting = true
+				return
 			}
 
 			systemBackupCfg, err = backupTargetClient.GetSystemBackupConfig(systemBackup.Name, systemBackup.Status.Version)
@@ -839,10 +928,6 @@ func (c *SystemBackupController) UploadSystemBackup(systemBackup *longhorn.Syste
 // confirms it is gone. An error is returned so the deletion is retried before
 // the volume backups it references are released.
 func cleanupRemoteSystemBackupFiles(systemBackup *longhorn.SystemBackup, backupTargetClient engineapi.SystemBackupOperationInterface, backupTarget *longhorn.BackupTarget, log logrus.FieldLogger) error {
-	if systemBackup.Status.Version == "" {
-		// The backup store sync might not have finished
-		return nil
-	}
 	needsCleanupRemoteData, err := checkIfRemoteDataCleanupIsNeeded(systemBackup, backupTarget)
 	if err != nil {
 		return errors.Wrap(err, "failed to check if it needs to delete remote system backup data")
@@ -859,16 +944,31 @@ func cleanupRemoteSystemBackupFiles(systemBackup *longhorn.SystemBackup, backupT
 		return errors.Wrap(err, "failed to list system backups in backup target")
 	}
 
-	if _, exist := systemBackupsFromBackupTarget[systembackupstore.Name(systemBackup.Name)]; !exist {
+	uri, exist := systemBackupsFromBackupTarget[systembackupstore.Name(systemBackup.Name)]
+	if !exist {
 		return nil
 	}
 
-	_, err = backupTargetClient.DeleteSystemBackup(systemBackup)
+	// A SystemBackup recreated from the backup target has an empty version
+	// until synchronization finishes. The archive URI still has the version,
+	// and the archive has to be confirmed gone before its backups are released.
+	version := systemBackup.Status.Version
+	toDelete := systemBackup
+	if version == "" {
+		version, _, err = parseSystemBackupURI(string(uri))
+		if err != nil {
+			return errors.Wrapf(err, "failed to parse system backup URI: %v", uri)
+		}
+		toDelete = systemBackup.DeepCopy()
+		toDelete.Status.Version = version
+	}
+
+	_, err = backupTargetClient.DeleteSystemBackup(toDelete)
 	if err != nil && !types.ErrorIsNotFound(err) {
 		return errors.Wrapf(err, "failed to delete system backup %v in backup target", systemBackup.Name)
 	}
 
-	systemBackupCfg, err := backupTargetClient.GetSystemBackupConfig(systemBackup.Name, systemBackup.Status.Version)
+	systemBackupCfg, err := backupTargetClient.GetSystemBackupConfig(systemBackup.Name, version)
 	if err != nil && !types.ErrorIsNotFound(err) {
 		return errors.Wrap(err, SystemBackupErrGetConfig)
 	}
@@ -1021,6 +1121,28 @@ func (c *SystemBackupController) backupVolumesAlways(systemBackup *longhorn.Syst
 	return volumeBackups, nil
 }
 
+// deleteProbeSnapshot deletes a snapshot that was only created to detect new
+// data. It is called on every path that does not hand the snapshot over to a
+// Backup CR, so idle or failing volumes do not accumulate one system-backup
+// snapshot per backup cycle.
+// Ref: https://github.com/longhorn/longhorn/issues/12915
+func (c *SystemBackupController) deleteProbeSnapshot(snapshot *longhorn.Snapshot, volume *longhorn.Volume) {
+	c.logger.Infof("Deleting the probe snapshot %v of volume %v", snapshot.Name, volume.Name)
+	if err := c.ds.DeleteSnapshot(snapshot.Name); err != nil {
+		c.logger.WithError(err).Warnf("Failed to delete the probe snapshot %v of volume %v", snapshot.Name, volume.Name)
+	}
+}
+
+// deleteProbeSnapshotIfBackupAbsent deletes the probe snapshot only if the
+// backup CR does not exist: CreateBackup may create it and still return an
+// informer verification error.
+func (c *SystemBackupController) deleteProbeSnapshotIfBackupAbsent(volumeBackupName string, snapshot *longhorn.Snapshot, volume *longhorn.Volume) {
+	if _, err := c.ds.GetBackup(volumeBackupName); err == nil || !apierrors.IsNotFound(err) {
+		return
+	}
+	c.deleteProbeSnapshot(snapshot, volume)
+}
+
 func (c *SystemBackupController) backupVolumesIfNotPresent(systemBackup *longhorn.SystemBackup) (map[string]*longhorn.Backup, error) {
 	volumes, err := c.ds.ListVolumesRO()
 	if err != nil {
@@ -1053,26 +1175,24 @@ func (c *SystemBackupController) backupVolumesIfNotPresent(systemBackup *longhor
 
 		isUpToDate, err := c.isVolumeBackupUpToDate(volume, systemBackup)
 		if err != nil {
+			c.deleteProbeSnapshot(snapshot, volume)
 			return nil, err
 		}
 
 		if isUpToDate {
 			if err := c.addOwnerToVolumeLastBackup(volume, systemBackup.Name); err != nil {
+				c.deleteProbeSnapshot(snapshot, volume)
 				return nil, errors.Wrapf(err, "failed to add system backup %v to the owners of the last backup %v of volume %v", systemBackup.Name, volume.Status.LastBackup, volume.Name)
 			}
-
-			// When the setting is disabled, the snapshot is kept until this
-			// SystemBackup is deleted.
-			if c.isAutoCleanupSnapshotEnabled() {
-				if err := c.ds.DeleteSnapshot(snapshot.Name); err != nil && !apierrors.IsNotFound(err) {
-					c.logger.WithError(err).Warnf("Failed to clean up intermediate snapshot %v for volume %v", snapshot.Name, volume.Name)
-				}
-			}
+			// The probe snapshot only detects new data. The reused backup's own
+			// snapshot stays, and older snapshots still follow the auto-cleanup setting.
+			c.deleteProbeSnapshot(snapshot, volume)
 			continue
 		}
 
 		backup, err := c.createVolumeBackupFromSnapshot(volume, snapshot, systemBackup.Name)
 		if err != nil {
+			c.deleteProbeSnapshotIfBackupAbsent(volumeBackupName, snapshot, volume)
 			return nil, err
 		}
 

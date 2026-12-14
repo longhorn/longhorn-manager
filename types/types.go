@@ -346,6 +346,10 @@ const (
 	// that reference a Backup. It is the only owner record.
 	SystemBackupAnnotationOwners = "longhorn.io/system-backup-owners"
 
+	// SystemBackupAnnotationPendingSnapshots lists system-backup snapshots whose
+	// Backup was already released and whose deletion still has to succeed.
+	SystemBackupAnnotationPendingSnapshots = "longhorn.io/system-backup-pending-snapshots"
+
 	// SnapshotGroupMaxMemberCount caps the members of one SnapshotGroup, which
 	// also keeps the auto-attach of detached member volumes bounded.
 	SnapshotGroupMaxMemberCount = 64

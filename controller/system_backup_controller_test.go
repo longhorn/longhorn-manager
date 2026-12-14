@@ -863,6 +863,186 @@ func (s *TestSuite) TestReconcileSystemBackup(c *C) {
 	}
 }
 
+func (s *TestSuite) TestBackupVolumesIfNotPresentDeletesProbeSnapshot(c *C) {
+	datastore.SkipListerCheck = true
+	datastore.SystemBackupTimeout = 10 * time.Second
+	datastore.VolumeBackupTimeout = 10 * time.Second
+
+	testCases := map[string]struct {
+		lastBackup                string
+		injectBackupCreateFailure bool
+		expectError               bool
+		expectNewBackupCount      int
+		expectProbeSnapshots      int
+	}{
+		"up-to-date volume keeps no probe snapshot": {
+			lastBackup:           "exists",
+			expectNewBackupCount: 0,
+			expectProbeSnapshots: 0,
+		},
+		"volume without backup keeps the snapshot for its new backup": {
+			lastBackup:           "",
+			expectNewBackupCount: 1,
+			expectProbeSnapshots: 1,
+		},
+		"backup creation failure deletes the probe snapshot": {
+			lastBackup:                "",
+			injectBackupCreateFailure: true,
+			expectError:               true,
+			expectNewBackupCount:      0,
+			expectProbeSnapshots:      0,
+		},
+	}
+
+	for name, tc := range testCases {
+		fmt.Printf("testing %v\n", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		fakeSystemRolloutNamespace(c, informerFactories.KubeInformerFactory, kubeClient)
+		fakeSystemRolloutSettingDefaultEngineImage(c, informerFactories.LhInformerFactory, lhClient)
+		fakeSystemRolloutBackupTargetDefault(c, informerFactories.LhInformerFactory, lhClient)
+		fakeSystemRolloutStorageClassesDefault(c, informerFactories.KubeInformerFactory, kubeClient)
+
+		volumes := map[SystemRolloutCRName]*longhorn.Volume{
+			SystemRolloutCRName(TestVolumeName): {
+				Status: longhorn.VolumeStatus{
+					LastBackup: tc.lastBackup,
+				},
+			},
+		}
+		fakeSystemRolloutVolumes(volumes, c, informerFactories.LhInformerFactory, lhClient)
+
+		if tc.lastBackup != "" {
+			existBackups := map[string]*longhorn.Backup{
+				"exists": {
+					Status: longhorn.BackupStatus{
+						State:        longhorn.BackupStateCompleted,
+						SnapshotName: "exists",
+						VolumeName:   TestVolumeName,
+					},
+				},
+			}
+			existSnapshots := map[string]*longhorn.Snapshot{
+				"exists": {
+					ObjectMeta: metav1.ObjectMeta{Name: "exists"},
+					Spec:       longhorn.SnapshotSpec{Volume: TestVolumeName},
+					Status: longhorn.SnapshotStatus{
+						ReadyToUse:   true,
+						CreationTime: metav1.Now().Format(time.RFC3339),
+					},
+				},
+			}
+			fakeSystemRolloutBackups(existBackups, c, informerFactories.LhInformerFactory, lhClient)
+			fakeSystemRolloutSnapshot(existSnapshots["exists"], c, informerFactories.LhInformerFactory, lhClient)
+		}
+
+		systemBackupController, err := newFakeSystemBackupController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+
+		if tc.injectBackupCreateFailure {
+			lhClient.PrependReactor("create", "backups", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, fmt.Errorf("injected backup creation failure")
+			})
+		}
+
+		systemBackup := fakeSystemBackup(TestSystemBackupName, TestNode1, "", false,
+			longhorn.SystemBackupCreateVolumeBackupPolicyIfNotPresent, longhorn.SystemBackupStateVolumeBackup,
+			c, informerFactories.LhInformerFactory, lhClient)
+
+		backups, err := systemBackupController.BackupVolumes(systemBackup)
+		if tc.expectError {
+			c.Assert(err, NotNil, Commentf("test case %v", name))
+		} else {
+			c.Assert(err, IsNil, Commentf("test case %v", name))
+		}
+		c.Assert(len(backups), Equals, tc.expectNewBackupCount, Commentf("test case %v", name))
+
+		snapshots, err := lhClient.LonghornV1beta2().Snapshots(TestNamespace).List(context.TODO(), metav1.ListOptions{})
+		c.Assert(err, IsNil)
+		probeSnapshotCount := 0
+		for _, snapshot := range snapshots.Items {
+			if strings.HasPrefix(snapshot.Name, "system-backup-") {
+				probeSnapshotCount++
+			}
+		}
+		c.Assert(probeSnapshotCount, Equals, tc.expectProbeSnapshots, Commentf("test case %v", name))
+	}
+}
+
+func (s *TestSuite) TestDeleteProbeSnapshotIfBackupAbsent(c *C) {
+	datastore.SkipListerCheck = true
+
+	testCases := map[string]struct {
+		backupExists      bool
+		expectSnapDeleted bool
+	}{
+		"existing backup CR keeps the snapshot": {
+			backupExists:      true,
+			expectSnapDeleted: false,
+		},
+		"absent backup CR deletes the snapshot": {
+			backupExists:      false,
+			expectSnapDeleted: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		fmt.Printf("testing %v\n", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		fakeSystemRolloutNamespace(c, informerFactories.KubeInformerFactory, kubeClient)
+		fakeSystemRolloutSettingDefaultEngineImage(c, informerFactories.LhInformerFactory, lhClient)
+		fakeSystemRolloutBackupTargetDefault(c, informerFactories.LhInformerFactory, lhClient)
+
+		volumes := map[SystemRolloutCRName]*longhorn.Volume{
+			SystemRolloutCRName(TestVolumeName): {},
+		}
+		fakeSystemRolloutVolumes(volumes, c, informerFactories.LhInformerFactory, lhClient)
+
+		snapshot := &longhorn.Snapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "probe-snapshot", Namespace: TestNamespace},
+			Spec:       longhorn.SnapshotSpec{Volume: TestVolumeName},
+			Status:     longhorn.SnapshotStatus{ReadyToUse: true},
+		}
+		fakeSystemRolloutSnapshot(snapshot, c, informerFactories.LhInformerFactory, lhClient)
+
+		if tc.backupExists {
+			backups := map[string]*longhorn.Backup{
+				"probe-backup": {
+					ObjectMeta: metav1.ObjectMeta{Name: "probe-backup", Namespace: TestNamespace},
+					Status: longhorn.BackupStatus{
+						VolumeName:   TestVolumeName,
+						SnapshotName: "probe-snapshot",
+					},
+				},
+			}
+			fakeSystemRolloutBackups(backups, c, informerFactories.LhInformerFactory, lhClient)
+		}
+
+		systemBackupController, err := newFakeSystemBackupController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+
+		systemBackupController.deleteProbeSnapshotIfBackupAbsent("probe-backup", snapshot, volumes[SystemRolloutCRName(TestVolumeName)])
+
+		_, err = lhClient.LonghornV1beta2().Snapshots(TestNamespace).Get(context.TODO(), "probe-snapshot", metav1.GetOptions{})
+		if tc.expectSnapDeleted {
+			c.Assert(apierrors.IsNotFound(err), Equals, true, Commentf("test case %v", name))
+		} else {
+			c.Assert(err, IsNil, Commentf("test case %v", name))
+		}
+	}
+}
+
 func newFakeSystemBackupController(lhClient *lhfake.Clientset, kubeClient *fake.Clientset, extensionsClient *apiextensionsfake.Clientset,
 	informerFactories *util.InformerFactories, controllerID string) (*SystemBackupController, error) {
 	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
@@ -1148,7 +1328,7 @@ func (s *TestSuite) TestSystemBackupIfNotPresentReusesBackup(c *C) {
 		},
 		"auto cleanup disabled": {
 			autoCleanupSnapshot:  "false",
-			expectProbeSnapshots: 2,
+			expectProbeSnapshots: 0,
 		},
 	}
 
@@ -1634,6 +1814,108 @@ func (s *TestSuite) TestSystemBackupUploadStopsWhenSystemBackupIsDeleting(c *C) 
 	c.Assert(backupTargetClient.uploads, Equals, 0)
 	_, running := env.controller.uploadingSystemBackups.Load(systemBackup.Name)
 	c.Assert(running, Equals, false)
+}
+
+func (s *TestSuite) TestSystemBackupUploadKeepsArchiveForCustomResourceOnlyDeletion(c *C) {
+	env := newSystemBackupChildrenTestEnv(c, "true")
+	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
+	if systemBackup.Labels == nil {
+		systemBackup.Labels = map[string]string{}
+	}
+	systemBackup.Labels[types.GetLonghornLabelKey(types.DeleteCustomResourceOnly)] = "true"
+	now := metav1.Now()
+	systemBackup.DeletionTimestamp = &now
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().SystemBackups().Informer().GetIndexer().Update(systemBackup), IsNil)
+
+	backupTargetClient := &countingUploadSystemBackupTargetClient{
+		FakeSystemBackupTargetClient: FakeSystemBackupTargetClient{name: systemBackup.Name},
+	}
+	env.controller.UploadSystemBackup(systemBackup, "", "", backupTargetClient)
+
+	c.Assert(backupTargetClient.uploads, Equals, 0)
+	c.Assert(backupTargetClient.deleted[systemBackup.Name], Equals, false)
+}
+
+func (s *TestSuite) TestSystemBackupUploadDoesNotDeleteArchiveWhenSystemBackupIsGone(c *C) {
+	env := newSystemBackupChildrenTestEnv(c, "true")
+	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateUploading)
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().SystemBackups().Informer().GetIndexer().Delete(systemBackup), IsNil)
+
+	backupTargetClient := &countingUploadSystemBackupTargetClient{
+		FakeSystemBackupTargetClient: FakeSystemBackupTargetClient{name: systemBackup.Name},
+	}
+	env.controller.uploadingSystemBackups.Store(systemBackup.Name, struct{}{})
+	env.controller.UploadSystemBackup(systemBackup, "", "", backupTargetClient)
+
+	c.Assert(backupTargetClient.uploads, Equals, 0)
+	c.Assert(backupTargetClient.deleted[systemBackup.Name], Equals, false)
+}
+
+func (s *TestSuite) TestSystemBackupDeletingStateKeepsBackupsWhenArchiveVersionIsUnresolved(c *C) {
+	env := newSystemBackupChildrenTestEnv(c, "true")
+	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
+	systemBackup.Status.Version = ""
+	systemBackup, err := env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).UpdateStatus(context.TODO(), systemBackup, metav1.UpdateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().SystemBackups().Informer().GetIndexer().Update(systemBackup), IsNil)
+	env.addBackup(c, "system-backup-child", systemBackup.Name)
+
+	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	err = env.controller.reconcile(systemBackup.Name, &failingDeleteSystemBackupTargetClient{
+		FakeSystemBackupTargetClient: FakeSystemBackupTargetClient{name: systemBackup.Name, version: TestSystemBackupLonghornVersion},
+	}, defaultBackupTarget)
+	c.Assert(err, NotNil)
+
+	_, err = env.getBackup("system-backup-child")
+	c.Assert(err, IsNil, Commentf("the backup stays until the archive is confirmed deleted"))
+	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, true)
+}
+
+func (s *TestSuite) TestSystemBackupDeletingStateRetriesSharedSnapshotAfterBackupIsGone(c *C) {
+	env := newSystemBackupChildrenTestEnv(c, "true")
+	systemBackup := env.addSystemBackup(c, TestSystemBackupName, longhorn.SystemBackupCreateVolumeBackupPolicyAlways, longhorn.SystemBackupStateDeleting)
+	// The snapshot was created by another SystemBackup. This one is the last owner of the backup.
+	env.addSnapshot(c, "system-backup-child", testBackupSnapshotTime, "creator-system-backup")
+	env.addBackup(c, "system-backup-child", systemBackup.Name)
+
+	deletes := 0
+	env.lhClient.PrependReactor("delete", "snapshots", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deletes++
+		if deletes == 1 {
+			return true, nil, fmt.Errorf("snapshot delete failed")
+		}
+		return false, nil, nil
+	})
+
+	defaultBackupTarget, err := env.lhClient.LonghornV1beta2().BackupTargets(TestNamespace).Get(context.TODO(), types.DefaultBackupTargetName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	backupTargetClient := &FakeSystemBackupTargetClient{name: systemBackup.Name}
+	err = env.controller.reconcile(systemBackup.Name, backupTargetClient, defaultBackupTarget)
+	c.Assert(err, NotNil)
+
+	_, err = env.getBackup("system-backup-child")
+	c.Assert(apierrors.IsNotFound(err), Equals, true)
+	_, err = env.getSnapshot("system-backup-child")
+	c.Assert(err, IsNil)
+	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, true)
+	c.Assert(pendingSnapshotNames(systemBackup.Annotations), DeepEquals, []string{"system-backup-child"})
+
+	// The next reconcile reads the recorded snapshot from the cache.
+	c.Assert(env.informerFactories.LhInformerFactory.Longhorn().V1beta2().SystemBackups().Informer().GetIndexer().Update(systemBackup), IsNil)
+	err = env.controller.reconcile(systemBackup.Name, backupTargetClient, defaultBackupTarget)
+	c.Assert(err, IsNil)
+
+	_, err = env.getSnapshot("system-backup-child")
+	c.Assert(apierrors.IsNotFound(err), Equals, true)
+	systemBackup, err = env.lhClient.LonghornV1beta2().SystemBackups(TestNamespace).Get(context.TODO(), systemBackup.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(util.FinalizerExists(longhornFinalizerKey, systemBackup), Equals, false)
+	c.Assert(systemBackup.Annotations[types.SystemBackupAnnotationPendingSnapshots], Equals, "")
 }
 
 func (s *TestSuite) TestSystemBackupDeletingStateRetriesUnconfirmedArchiveDeletion(c *C) {

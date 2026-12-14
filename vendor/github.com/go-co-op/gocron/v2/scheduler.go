@@ -374,6 +374,15 @@ func (s *scheduler) selectRunJobRequest(run runJobRequest) {
 		}
 		return
 	}
+	if !s.started.Load() {
+		// the executor is not running, so nothing would receive from
+		// jobsIn and this goroutine would block until shutdown.
+		select {
+		case run.outChan <- ErrJobRunNowFailed:
+		case <-s.shutdownCtx.Done():
+		}
+		return
+	}
 	select {
 	case <-s.shutdownCtx.Done():
 		select {
@@ -570,7 +579,11 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 	}
 
 	if !j.stopTime.IsZero() && !next.Before(j.stopTime) {
-		s.selectRemoveJob(id)
+		// The run that asked for this reschedule may still be waiting in a
+		// singleton or limit mode queue, or be executing right now. Removing
+		// the job here would cancel it, so remove it once the stop time is
+		// reached instead.
+		s.removeJobAtStopTime(j)
 		return
 	}
 
@@ -595,6 +608,28 @@ func (s *scheduler) selectExecJobsOutForRescheduling(id uuid.UUID) {
 		}
 	})
 	// update the job with its new next and last run times and timer.
+	s.jobs[id] = j
+}
+
+// removeJobAtStopTime removes the job when its stop time is reached, or
+// right away if the stop time has already passed.
+func (s *scheduler) removeJobAtStopTime(j internalJob) {
+	delay := j.stopTime.Sub(s.now())
+	if delay <= 0 {
+		s.selectRemoveJob(j.id)
+		return
+	}
+
+	if j.timer != nil {
+		j.timer.Stop()
+	}
+	id := j.id
+	j.timer = s.exec.clock.AfterFunc(delay, func() {
+		select {
+		case <-s.shutdownCtx.Done():
+		case s.removeJobCh <- id:
+		}
+	})
 	s.jobs[id] = j
 }
 
@@ -639,7 +674,11 @@ func (s *scheduler) selectExecJobsOutCompleted(completed jobOutCompleted) {
 	if j.limitRunsTo != nil {
 		j.limitRunsTo.runCount = j.limitRunsTo.runCount + 1
 		if j.limitRunsTo.runCount >= j.limitRunsTo.limit {
-			s.jobs[completed.id] = j
+			if j.intervalFromCompletion {
+				s.selectRemoveJob(completed.id)
+			} else {
+				s.jobs[completed.id] = j
+			}
 			return
 		}
 	}
@@ -686,6 +725,14 @@ func (s *scheduler) selectJobTimingUpdate(update jobTimingUpdate) {
 // requestJob timeout (surfaced as ErrSchedulerBusy).
 func (s *scheduler) selectJobOutRequest(out *jobOutRequest) {
 	if j, ok := s.jobs[out.id]; ok {
+		// j is a copy, but limitRunsTo is a pointer that the scheduler
+		// keeps updating as the job runs. Hand the caller its own copy
+		// so accessors like NextRuns read a snapshot, not the live counter.
+		if j.limitRunsTo != nil {
+			limit := new(limitRunsTo)
+			*limit = *j.limitRunsTo
+			j.limitRunsTo = limit
+		}
 		select {
 		case out.outChan <- j:
 		case <-s.shutdownCtx.Done():
@@ -909,36 +956,14 @@ func (s *scheduler) NewJob(jobDefinition JobDefinition, task Task, options ...Jo
 	return s.addOrUpdateJob(uuid.Nil, jobDefinition, task, options)
 }
 
-func (s *scheduler) verifyInterfaceVariadic(taskFunc reflect.Value, tsk task, variadicStart int) error {
-	ifaceType := taskFunc.Type().In(variadicStart).Elem()
-	for i := variadicStart; i < len(tsk.parameters); i++ {
-		if !reflect.TypeOf(tsk.parameters[i]).Implements(ifaceType) {
-			return ErrNewJobWrongTypeOfParameters
-		}
-	}
-	return nil
-}
-
 func (s *scheduler) verifyVariadic(taskFunc reflect.Value, tsk task, variadicStart int) error {
 	if err := s.verifyNonVariadic(taskFunc, tsk, variadicStart); err != nil {
 		return err
 	}
-	parameterType := taskFunc.Type().In(variadicStart)
-	parameterTypeKind := parameterType.Elem().Kind()
-	if parameterTypeKind == reflect.Interface {
-		return s.verifyInterfaceVariadic(taskFunc, tsk, variadicStart)
-	}
-	if parameterTypeKind == reflect.Pointer {
-		parameterTypeKind = reflect.Indirect(reflect.ValueOf(parameterType)).Kind()
-	}
-
+	elemType := taskFunc.Type().In(variadicStart).Elem()
 	for i := variadicStart; i < len(tsk.parameters); i++ {
 		argumentType := reflect.TypeOf(tsk.parameters[i])
-		argumentTypeKind := argumentType.Kind()
-		if argumentTypeKind == reflect.Interface || argumentTypeKind == reflect.Pointer {
-			argumentTypeKind = argumentType.Elem().Kind()
-		}
-		if argumentTypeKind != parameterTypeKind {
+		if argumentType == nil || !argumentType.AssignableTo(elemType) {
 			return ErrNewJobWrongTypeOfParameters
 		}
 	}
@@ -948,16 +973,8 @@ func (s *scheduler) verifyVariadic(taskFunc reflect.Value, tsk task, variadicSta
 func (s *scheduler) verifyNonVariadic(taskFunc reflect.Value, tsk task, length int) error {
 	for i := range length {
 		argumentType := reflect.TypeOf(tsk.parameters[i])
-		t1 := argumentType.Kind()
-		if t1 == reflect.Interface || t1 == reflect.Pointer {
-			t1 = argumentType.Elem().Kind()
-		}
 		parameterType := taskFunc.Type().In(i)
-		t2 := reflect.New(parameterType).Elem().Kind()
-		if t2 == reflect.Interface || t2 == reflect.Pointer {
-			t2 = reflect.Indirect(reflect.ValueOf(parameterType)).Kind()
-		}
-		if t1 != t2 {
+		if argumentType == nil || !argumentType.AssignableTo(parameterType) {
 			return ErrNewJobWrongTypeOfParameters
 		}
 	}
@@ -1001,12 +1018,12 @@ func (s *scheduler) addOrUpdateJob(id uuid.UUID, definition JobDefinition, taskW
 		taskFunc = taskFunc.Elem()
 	}
 
-	if taskFunc.Kind() != reflect.Func {
+	if taskFunc.Kind() != reflect.Func || taskFunc.IsNil() {
 		return nil, ErrNewJobTaskNotFunc
 	}
 
 	j.name = runtime.FuncForPC(taskFunc.Pointer()).Name()
-	j.function = tsk.function
+	j.function = taskFunc.Interface()
 	// Defensive copy: stopScheduler rewrites j.parameters[0] to swap
 	// in a refreshed context whenever j.parameters[0] happens to be
 	// the old j.ctx. Today, all code paths that produce that state
@@ -1040,7 +1057,7 @@ func (s *scheduler) addOrUpdateJob(id uuid.UUID, definition JobDefinition, taskW
 	}
 	j.ctx, j.cancel = context.WithCancel(j.parentCtx)
 
-	if !taskFunc.IsZero() && taskFunc.Type().NumIn() > 0 {
+	if taskFunc.Type().NumIn() > 0 {
 		// if the first parameter is a context.Context and params have no context.Context, add current ctx to the params
 		if taskFunc.Type().In(0) == contextType {
 			if len(tsk.parameters) == 0 {
