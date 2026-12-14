@@ -142,8 +142,9 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	// Extract AccessibleTopology from AccessibilityRequirements
 	// This will be used to set PV nodeAffinity via external-provisioner
 
-	var accessibleTopology []*csi.Topology
+	var accessibleTopology, requestTopology []*csi.Topology
 	topologyConsidered := false
+	strictTopology := false
 
 	if volumeParameters["dataLocality"] == string(longhorn.DataLocalityStrictLocal) {
 		log.Infof(
@@ -151,16 +152,22 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 			volumeID,
 		)
 	} else {
-		strictTopology := volumeParameters["strictTopology"] == "true"
+		strictTopology = volumeParameters["strictTopology"] == "true"
 		accessibleTopology = cs.getAccessibleTopologyFromRequirements(ctx, req.GetAccessibilityRequirements(), strictTopology)
+		requestTopology = accessibleTopology
+		if strictTopology {
+			// Retries look up the stored domain in the whole request, which
+			// strictTopology cuts to the first entry.
+			requestTopology = cs.getAccessibleTopologyFromRequirements(ctx, req.GetAccessibilityRequirements(), false)
+		}
 		topologyConsidered = true
 	}
 
 	// The volumeTopology parameter pins the volume to a single failure domain
 	// resolved at provisioning time. The resolved terms are stored on the
-	// volume and returned as the accessible topology instead of the full
-	// requirement echo, so the PV node affinity and the replica scheduler
-	// constrain pods and replicas to the same failure domain.
+	// volume, and the accessible topology is pinned to that domain, so the
+	// PV node affinity and the replica scheduler constrain pods and replicas
+	// to the same failure domain.
 	if err := checkVolumeTopologyParameters(volumeParameters); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -169,7 +176,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if len(topologyTerms) > 0 {
-		accessibleTopology = termsToCSITopology(topologyTerms)
+		accessibleTopology = pinToDomain(accessibleTopology, topologyTerms)
 	} else if vt := volumeParameters["volumeTopology"]; vt == types.VolumeTopologyZonal || vt == types.VolumeTopologyRegional {
 		// The failure domain could not be resolved. Two causes need different
 		// answers: the nodes do not carry the label at all, or they do and the
@@ -297,7 +304,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		// domain on retries (the preferred order is not stable under
 		// immediate binding) and diverge from the stored terms.
 		if len(existVol.TopologyRequirement) > 0 {
-			accessibleTopology = termsToCSITopology(existVol.TopologyRequirement)
+			accessibleTopology = pinExistingToDomain(requestTopology, existVol.TopologyRequirement, strictTopology)
 		}
 
 		exVolSize, err := util.ConvertSize(existVol.Size)
@@ -1821,6 +1828,52 @@ func requirementsHaveTopologyKey(accessibilityReqs *csi.TopologyRequirement, key
 		}
 	}
 	return false
+}
+
+// pinToDomain keeps the accessible topology entries inside the failure domain
+// of a volumeTopology term. Well-known keys narrower than the domain are
+// dropped, since they would pin pods tighter than the replicas.
+func pinToDomain(accessibleTopology []*csi.Topology, terms []longhornclient.VolumeTopologyTerm) []*csi.Topology {
+	if len(terms) != 1 {
+		return termsToCSITopology(terms)
+	}
+	term := terms[0]
+	var pinned []*csi.Topology
+	seen := map[string]bool{}
+	for _, topology := range accessibleTopology {
+		segments := topology.GetSegments()
+		if (term.Zone != "" && segments[types.KubernetesTopologyZoneLabelKey] != term.Zone) ||
+			(term.Region != "" && segments[types.KubernetesTopologyRegionLabelKey] != term.Region) {
+			continue
+		}
+		kept := map[string]string{}
+		for key, value := range segments {
+			if key == corev1.LabelHostname || (term.Zone == "" && key == types.KubernetesTopologyZoneLabelKey) {
+				continue
+			}
+			kept[key] = value
+		}
+		keptKey, _ := json.Marshal(kept)
+		if seen[string(keptKey)] {
+			continue
+		}
+		seen[string(keptKey)] = true
+		pinned = append(pinned, &csi.Topology{Segments: kept})
+	}
+	if len(pinned) > 0 {
+		return pinned
+	}
+	return termsToCSITopology(terms)
+}
+
+// pinExistingToDomain pins a retry to the stored domain. Under strictTopology
+// the first call kept only the selected node's entry, so the retry keeps one.
+func pinExistingToDomain(requestTopology []*csi.Topology, terms []longhornclient.VolumeTopologyTerm, strictTopology bool) []*csi.Topology {
+	pinned := pinToDomain(requestTopology, terms)
+	if strictTopology && len(terms) == 1 && len(pinned) > 1 {
+		return pinned[:1]
+	}
+	return pinned
 }
 
 // termsToCSITopology renders stored volume topology terms back into CSI
