@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -27,6 +28,71 @@ import (
 
 	longhornclient "github.com/longhorn/longhorn-manager/client"
 )
+
+type blockingVolumeClient struct {
+	longhornclient.VolumeOperations
+	called  atomic.Bool
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingVolumeClient) ById(string) (*longhornclient.Volume, error) {
+	if !c.called.Swap(true) {
+		close(c.started)
+		<-c.release
+		return nil, errors.New("volume lookup failed")
+	}
+	return nil, nil
+}
+
+func TestNodePublishAndUnpublishRejectAnInFlightTarget(t *testing.T) {
+	volumes := &blockingVolumeClient{started: make(chan struct{}), release: make(chan struct{})}
+	ns := &NodeServer{
+		apiClient: &longhornclient.RancherClient{Volume: volumes},
+		log:       logrus.NewEntry(logrus.New()),
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "mount")
+	publish := func(path string) error {
+		_, err := ns.NodePublishVolume(t.Context(), &csipb.NodePublishVolumeRequest{
+			VolumeId:          "volume",
+			TargetPath:        path,
+			StagingTargetPath: filepath.Join(dir, "stage"),
+			VolumeCapability:  &csipb.VolumeCapability{},
+		})
+		return err
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- publish(target) }()
+	select {
+	case <-volumes.started:
+	case err := <-done:
+		t.Fatalf("publish exited before volume lookup: %v", err)
+	}
+
+	if err := publish(target + "/."); status.Code(err) != codes.Aborted {
+		t.Errorf("overlapping publish returned %v, want Aborted", err)
+	}
+	_, err := ns.NodeUnpublishVolume(t.Context(), &csipb.NodeUnpublishVolumeRequest{
+		VolumeId:   "volume",
+		TargetPath: target,
+	})
+	if status.Code(err) != codes.Aborted {
+		t.Errorf("overlapping unpublish returned %v, want Aborted", err)
+	}
+	if err := publish(filepath.Join(dir, "other")); status.Code(err) != codes.NotFound {
+		t.Errorf("publish to another target returned %v, want NotFound", err)
+	}
+
+	close(volumes.release)
+	if err := <-done; status.Code(err) != codes.Internal {
+		t.Fatalf("first publish returned %v, want Internal", err)
+	}
+	if err := publish(target); status.Code(err) != codes.NotFound {
+		t.Errorf("publish after failed lookup returned %v, want NotFound", err)
+	}
+}
 
 func TestNodeRequestLogsStripSecrets(t *testing.T) {
 	const secret = "sentinel-csi-secret-value"
