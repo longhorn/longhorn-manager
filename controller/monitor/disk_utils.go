@@ -9,6 +9,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -504,6 +505,102 @@ func getSpdkReplicaInstanceNames(client *DiskServiceClient, diskType, diskName, 
 	}
 
 	return instanceNames, nil
+}
+
+// HostDeviceNumbersResolver resolves each given path to the device numbers of
+// the block device it names on the host, following symlinks. A path that does
+// not name a block device is left out of the result.
+type HostDeviceNumbersResolver func(paths []string) (map[string]uint64, error)
+
+func resolveHostDeviceNumbers(paths []string) (map[string]uint64, error) {
+	rawResult, err := lhns.RunFunc(func() (interface{}, error) {
+		resolved := map[string]uint64{}
+		for _, path := range paths {
+			var stat unix.Stat_t
+			if err := unix.Stat(path, &stat); err != nil {
+				// A path that does not resolve claims no device; creating the
+				// disk surfaces the problem itself.
+				continue
+			}
+			if stat.Mode&unix.S_IFMT != unix.S_IFBLK {
+				continue
+			}
+			resolved[path] = uint64(stat.Rdev)
+		}
+		return resolved, nil
+	}, 0)
+	if err != nil {
+		return nil, err
+	}
+	resolved, ok := rawResult.(map[string]uint64)
+	if !ok {
+		return nil, fmt.Errorf("unexpected host device resolution result %T", rawResult)
+	}
+	return resolved, nil
+}
+
+// diskClaimedDevicePaths returns the block device paths a disk claims: the
+// path itself for a block disk, each path element for an lvm disk. A
+// filesystem disk's path is a directory, not a device.
+func diskClaimedDevicePaths(disk longhorn.DiskSpec) []string {
+	switch disk.Type {
+	case longhorn.DiskTypeBlock:
+		return []string{disk.Path}
+	case longhorn.DiskTypeLVM:
+		return types.SplitLVMDiskPath(disk.Path)
+	default:
+		return nil
+	}
+}
+
+// verifyDiskDeviceOwnership refuses to create a disk whose block devices
+// another disk of the node already claims under any path spelling. The
+// admission webhook compares path strings only, since it cannot see the
+// node's /dev, so an alias such as a /dev/disk/by-id link passes it; creating
+// the disk would then overwrite the other disk's data in place, e.g. the SPDK
+// blobstore of a v2 block disk.
+func verifyDiskDeviceOwnership(disks map[string]longhorn.DiskSpec, diskName string, resolve HostDeviceNumbersResolver) error {
+	candidates := diskClaimedDevicePaths(disks[diskName])
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var paths []string
+	owners := map[string]string{}
+	for name, disk := range disks {
+		for _, path := range diskClaimedDevicePaths(disk) {
+			paths = append(paths, path)
+			if name != diskName {
+				owners[path] = name
+			}
+		}
+	}
+	resolved, err := resolve(paths)
+	if err != nil {
+		return errors.Wrap(err, "failed to resolve the node's disk devices")
+	}
+
+	claimedBy := map[uint64]string{}
+	for path, owner := range owners {
+		if device, ok := resolved[path]; ok {
+			claimedBy[device] = fmt.Sprintf("%v (%v)", owner, path)
+		}
+	}
+	seen := map[uint64]string{}
+	for _, path := range candidates {
+		device, ok := resolved[path]
+		if !ok {
+			continue
+		}
+		if owner, taken := claimedBy[device]; taken {
+			return fmt.Errorf("device %v of disk %v is already used by disk %v", path, diskName, owner)
+		}
+		if previous, listed := seen[device]; listed && previous != path {
+			return fmt.Errorf("disk %v lists the same device twice, as %v and %v", diskName, previous, path)
+		}
+		seen[device] = path
+	}
+	return nil
 }
 
 func generateUniqueFirstFourCharUUID(allDiskUUIDFirstFourCharSet map[string]bool) (string, error) {

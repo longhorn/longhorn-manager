@@ -17,6 +17,7 @@ import (
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/util"
 
+	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 	lhfake "github.com/longhorn/longhorn-manager/k8s/pkg/client/clientset/versioned/fake"
 )
 
@@ -75,4 +76,85 @@ func TestGenerateFilesystemTypeDiskConfigKeepsReplicas(t *testing.T) {
 
 	require.NoFileExists(t, filepath.Join(diskPath, util.DiskConfigFile))
 	require.FileExists(t, replicaData, "existing replica data must survive the rollback")
+}
+
+// TestVerifyDiskDeviceOwnership covers the review finding on PR 5290: the
+// webhook compares path strings only, so a device reachable through an alias
+// such as a /dev/disk/by-id link could be handed to two disks and the volume
+// group creation would overwrite the other disk's data in place.
+func TestVerifyDiskDeviceOwnership(t *testing.T) {
+	// Two spellings per device, as the host would resolve them.
+	devices := map[string]uint64{
+		"/dev/loop5":                      5,
+		"/dev/disk/by-id/scsi-loop5":      5,
+		"/dev/loop7":                      7,
+		"/dev/disk/by-path/pci-loop7":     7,
+		"/dev/loop9":                      9,
+		"/var/lib/longhorn":               0, // a directory resolves to nothing
+		"/dev/disk/by-id/nvme-eui.vanish": 0,
+	}
+	resolve := func(paths []string) (map[string]uint64, error) {
+		resolved := map[string]uint64{}
+		for _, path := range paths {
+			if device, ok := devices[path]; ok && device != 0 {
+				resolved[path] = device
+			}
+		}
+		return resolved, nil
+	}
+
+	testCases := []struct {
+		name             string
+		disks            map[string]longhorn.DiskSpec
+		diskName         string
+		expectedErrorMsg string
+	}{
+		{
+			name: "lvm member aliasing a block disk's device",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop5"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/loop7;/dev/disk/by-id/scsi-loop5"},
+			},
+			diskName:         "disk-lvm",
+			expectedErrorMsg: "already used by disk disk-block",
+		},
+		{
+			name: "block disk aliasing an lvm member",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/loop5;/dev/loop7"},
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/disk/by-path/pci-loop7"},
+			},
+			diskName:         "disk-block",
+			expectedErrorMsg: "already used by disk disk-lvm",
+		},
+		{
+			name: "one device listed twice in one lvm disk through an alias",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-lvm": {Type: longhorn.DiskTypeLVM, Path: "/dev/loop5;/dev/disk/by-id/scsi-loop5"},
+			},
+			diskName:         "disk-lvm",
+			expectedErrorMsg: "lists the same device twice",
+		},
+		{
+			name: "distinct devices and unresolvable paths",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-fs":    {Type: longhorn.DiskTypeFilesystem, Path: "/var/lib/longhorn"},
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop9"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/loop5;/dev/loop7;/dev/disk/by-id/nvme-eui.vanish"},
+			},
+			diskName: "disk-lvm",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyDiskDeviceOwnership(tc.disks, tc.diskName, resolve)
+			if tc.expectedErrorMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.expectedErrorMsg)
+		})
+	}
 }

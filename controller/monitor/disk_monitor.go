@@ -61,6 +61,7 @@ type DiskMonitor struct {
 	getDiskConfigHandler        GetDiskConfigHandler
 	generateDiskConfigHandler   GenerateDiskConfigHandler
 	getReplicaDataStoresHandler GetReplicaDataStoresHandler
+	resolveHostDeviceNumbers    HostDeviceNumbersResolver
 }
 
 type CollectedDiskInfo struct {
@@ -105,6 +106,7 @@ func NewDiskMonitor(logger logrus.FieldLogger, ds *datastore.DataStore, nodeName
 		getDiskConfigHandler:        getDiskConfig,
 		generateDiskConfigHandler:   generateDiskConfig,
 		getReplicaDataStoresHandler: getReplicaDataStores,
+		resolveHostDeviceNumbers:    resolveHostDeviceNumbers,
 	}
 
 	go m.Start()
@@ -324,6 +326,17 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 				continue
 			}
 
+			// The webhook's duplicate device check compares path strings only;
+			// resolve the real devices on the host before creating anything on
+			// them, so an aliased path cannot hand one device to two disks.
+			if ownershipErr := verifyDiskDeviceOwnership(node.Spec.Disks, diskName, m.resolveHostDeviceNumbers); ownershipErr != nil {
+				errs.Append("errors", ownershipErr)
+				diskInfoMap[diskName] = NewDiskInfo(diskName, recordedDiskUUID, disk.Path, requestedDiskDriver, nodeOrDiskEvicted, nil,
+					orphanedReplicaDataStores, instanceManagerName, string(longhorn.DiskConditionReasonNoDiskInfo),
+					fmt.Sprintf("Disk %v(%v) on node %v is not ready: %v", diskName, disk.Path, node.Name, errs.Error()))
+				continue
+			}
+
 			// Filesystem-type disk
 			//   Blindly check or generate disk config.
 			//   The handling of all disks containing the same fsid will be done in NodeController.
@@ -347,7 +360,11 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 
 			previousMessage := diskConfig.Message
 
-			retriedDiskConfig, retryErr := m.generateDiskConfigHandler(disk.Type, diskName, recordedDiskUUID, disk.Path, string(requestedDiskDriver), disk.ProvisioningMode, diskServiceClient, m.ds)
+			var retriedDiskConfig *util.DiskConfig
+			retryErr := verifyDiskDeviceOwnership(node.Spec.Disks, diskName, m.resolveHostDeviceNumbers)
+			if retryErr == nil {
+				retriedDiskConfig, retryErr = m.generateDiskConfigHandler(disk.Type, diskName, recordedDiskUUID, disk.Path, string(requestedDiskDriver), disk.ProvisioningMode, diskServiceClient, m.ds)
+			}
 			if retryErr != nil {
 				errs.Append("errors", errors.Wrap(retryErr, "failed to retry disk creation"))
 			} else {

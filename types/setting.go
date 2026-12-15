@@ -2749,9 +2749,12 @@ func validateSettingBool(definition SettingDefinition, value string) (err error)
 	return err
 }
 
-// ParseDataEngineSpecificSetting parses the value exactly as given: a data
-// engine key the value does not carry stays absent, so validation can reject
-// a partial value. Reading a stored value belongs to
+// ParseDataEngineSpecificSetting parses the value as given except for the
+// local data engine key: a v1 or v2 key the value does not carry stays
+// absent, so validation can reject a partial value, while a missing local key
+// is filled from the definition default, because values stored or templated
+// before the local data engine existed carry only the v1 and v2 keys and must
+// stay valid. Reading a stored value belongs to
 // ParseDataEngineSpecificSettingWithDefaults.
 func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) (map[longhorn.DataEngineType]any, error) {
 	if !definition.DataEngineSpecific {
@@ -2766,7 +2769,28 @@ func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) 
 		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value %v is empty", value)
 	}
 
+	if err := fillMissingLocalDataEngineValue(definition, jsonValues); err != nil {
+		return map[longhorn.DataEngineType]any{}, err
+	}
+
 	return parseDataEngineSpecificValues(definition, jsonValues)
+}
+
+// fillMissingLocalDataEngineValue fills an absent local data engine key from
+// the definition default, when the definition has one.
+func fillMissingLocalDataEngineValue(definition SettingDefinition, jsonValues map[longhorn.DataEngineType]string) error {
+	if _, ok := jsonValues[longhorn.DataEngineTypeLocal]; ok {
+		return nil
+	}
+
+	var defaultValues map[longhorn.DataEngineType]string
+	if err := json.Unmarshal([]byte(definition.Default), &defaultValues); err != nil {
+		return errors.Wrapf(err, "failed to parse JSON-formatted default value %v", definition.Default)
+	}
+	if defaultValue, ok := defaultValues[longhorn.DataEngineTypeLocal]; ok {
+		jsonValues[longhorn.DataEngineTypeLocal] = defaultValue
+	}
+	return nil
 }
 
 // ParseDataEngineSpecificSettingWithDefaults parses a stored value, filling
