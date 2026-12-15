@@ -31,6 +31,7 @@ import (
 
 	lhns "github.com/longhorn/go-common-libs/ns"
 
+	"github.com/longhorn/longhorn-manager/constant"
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/engineapi"
 	"github.com/longhorn/longhorn-manager/types"
@@ -595,6 +596,16 @@ func (rc *ReplicaController) DeleteInstance(obj interface{}) (err error) {
 	}
 	log := getLoggerForReplica(rc.logger, r)
 
+	// For a local replica being deleted, this call is the only thing that
+	// removes its LV from the volume group, so skipping it would leak the
+	// LV with nothing finding it later. The deletion then has to wait for
+	// a running local instance manager to confirm it, unless the node
+	// itself is gone and took the LV with it.
+	mustConfirmCleanup, err := rc.mustConfirmLocalReplicaCleanup(r)
+	if err != nil {
+		return err
+	}
+
 	var im *longhorn.InstanceManager
 	// Not assigned or not updated, try best to delete
 	if r.Status.InstanceManagerName == "" {
@@ -604,6 +615,10 @@ func (rc *ReplicaController) DeleteInstance(obj interface{}) (err error) {
 		}
 		im, err = rc.ds.GetInstanceManagerByInstance(obj)
 		if err != nil {
+			if mustConfirmCleanup {
+				rc.recordLocalReplicaCleanupWait(r)
+				return errors.Wrapf(err, "cannot find an instance manager to remove the LV of local replica %v", r.Name)
+			}
 			log.WithError(err).Warnf("Failed to detect instance manager for replica %v, will skip the actual instance deletion", r.Name)
 			return nil
 		}
@@ -614,13 +629,28 @@ func (rc *ReplicaController) DeleteInstance(obj interface{}) (err error) {
 			if !apierrors.IsNotFound(err) {
 				return err
 			}
-			// The related node may be directly deleted.
-			log.Warnf("The replica instance manager %v is gone during the replica instance %v deletion. Will do nothing for the deletion", r.Status.InstanceManagerName, r.Name)
-			return nil
+			if mustConfirmCleanup {
+				// The recorded instance manager is gone, for example
+				// replaced by an upgrade; the node's current one takes over
+				// the cleanup.
+				im, err = rc.ds.GetInstanceManagerByInstance(obj)
+				if err != nil {
+					rc.recordLocalReplicaCleanupWait(r)
+					return errors.Wrapf(err, "the recorded instance manager %v is gone and no other instance manager can remove the LV of local replica %v", r.Status.InstanceManagerName, r.Name)
+				}
+			} else {
+				// The related node may be directly deleted.
+				log.Warnf("The replica instance manager %v is gone during the replica instance %v deletion. Will do nothing for the deletion", r.Status.InstanceManagerName, r.Name)
+				return nil
+			}
 		}
 	}
 
 	if shouldSkip, skipReason := shouldSkipReplicaDeletion(im.Status.CurrentState); shouldSkip {
+		if mustConfirmCleanup {
+			rc.recordLocalReplicaCleanupWait(r)
+			return fmt.Errorf("waiting for instance manager %v, currently in %v state, to remove the LV of local replica %v", im.Name, im.Status.CurrentState, r.Name)
+		}
 		log.Infof("Skipping deleting replica %v since %s", r.Name, skipReason)
 		return nil
 	}
@@ -634,7 +664,7 @@ func (rc *ReplicaController) DeleteInstance(obj interface{}) (err error) {
 		if err != nil {
 			log.WithError(err).Warnf("Failed to delete replica process %v", r.Name)
 			if canIgnore, ignoreReason := canIgnoreReplicaDeletionFailure(im.Status.CurrentState,
-				isDelinquent); canIgnore {
+				isDelinquent); canIgnore && !mustConfirmCleanup {
 				log.Warnf("Ignored the failure to delete replica process %v because %s", r.Name, ignoreReason)
 				err = nil
 			}
@@ -677,6 +707,37 @@ func (rc *ReplicaController) DeleteInstance(obj interface{}) (err error) {
 	}
 
 	return nil
+}
+
+// mustConfirmLocalReplicaCleanup reports whether the replica's instance
+// deletion may only be skipped once its LV is known to be gone. That is the
+// case for a local replica with a deletion timestamp on an existing node:
+// its LV outlives the instance, nothing but this deletion removes it, and a
+// thick LV keeps its full size allocated and blocks removing the disk. A
+// replica that never scheduled has no LV, and a deleted node took the LV
+// away with its volume group.
+func (rc *ReplicaController) mustConfirmLocalReplicaCleanup(r *longhorn.Replica) (bool, error) {
+	if !types.IsDataEngineLocal(r.Spec.DataEngine) || r.DeletionTimestamp == nil {
+		return false, nil
+	}
+	if r.Spec.NodeID == "" {
+		return false, nil
+	}
+	if _, err := rc.ds.GetNodeRO(r.Spec.NodeID); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// recordLocalReplicaCleanupWait surfaces why a local replica deletion is not
+// progressing: its LV removal needs a running local instance manager on the
+// replica's node. The recorder deduplicates the repeats across reconciles.
+func (rc *ReplicaController) recordLocalReplicaCleanupWait(r *longhorn.Replica) {
+	rc.eventRecorder.Eventf(r, corev1.EventTypeWarning, constant.EventReasonFailedDeleting,
+		"Waiting for a running local instance manager on node %v to remove the LV of replica %v; if the node is permanently gone, delete its Longhorn node resource to release the replica", r.Spec.NodeID, r.Name)
 }
 
 func canDeleteInstance(r *longhorn.Replica) bool {

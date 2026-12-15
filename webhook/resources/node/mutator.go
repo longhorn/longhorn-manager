@@ -100,9 +100,15 @@ func mutate(newObj runtime.Object) (admission.PatchOps, error) {
 				}
 			}
 
-			if disk.ProvisioningMode == "" {
-				// The mode is immutable, so it is settled here once.
-				patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/disks/%s/provisioningMode", "value": "%s"}`, name, types.GetEffectiveDiskProvisioningMode(disk)))
+			// Only lvm disks get a provisioning mode: stamping the disk types
+			// the other engines allocate from would make node writes conflict
+			// with managers from before the field existed during a rolling
+			// upgrade.
+			// "add", not "replace": the field is omitempty, so an unset mode
+			// has no key in the stored object and a replace would be rejected
+			// when the patch is applied.
+			if disk.ProvisioningMode == "" && disk.Type == longhorn.DiskTypeLVM {
+				patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/disks/%s/provisioningMode", "value": "%s"}`, name, types.DefaultLocalDataEngineProvisioningMode))
 			}
 		}
 	}
