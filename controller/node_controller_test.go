@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"testing"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 
 	. "gopkg.in/check.v1"
 
@@ -23,7 +25,11 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	fake "k8s.io/client-go/kubernetes/fake"
 
+	lhtypes "github.com/longhorn/go-common-libs/types"
+
+	"github.com/longhorn/longhorn-manager/constant"
 	"github.com/longhorn/longhorn-manager/datastore"
+	"github.com/longhorn/longhorn-manager/scheduler"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -78,6 +84,7 @@ type NodeControllerSuite struct {
 	informerFactories *util.InformerFactories
 
 	lhNodeIndexer                          cache.Indexer
+	lhVolumeIndexer                        cache.Indexer
 	lhReplicaIndexer                       cache.Indexer
 	lhSettingsIndexer                      cache.Indexer
 	lhInstanceManagerIndexer               cache.Indexer
@@ -97,6 +104,7 @@ type NodeControllerSuite struct {
 // nodes and pods
 type NodeControllerFixture struct {
 	lhNodes                          map[string]*longhorn.Node
+	lhVolumes                        []*longhorn.Volume
 	lhReplicas                       []*longhorn.Replica
 	lhSettings                       map[string]*longhorn.Setting
 	lhInstanceManagers               map[string]*longhorn.InstanceManager
@@ -131,6 +139,7 @@ func (s *NodeControllerSuite) SetUpTest(c *C) {
 	s.informerFactories = util.NewInformerFactories(TestNamespace, s.kubeClient, s.lhClient, controller.NoResyncPeriodFunc())
 
 	s.lhNodeIndexer = s.informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+	s.lhVolumeIndexer = s.informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer()
 	s.lhReplicaIndexer = s.informerFactories.LhInformerFactory.Longhorn().V1beta2().Replicas().Informer().GetIndexer()
 	s.lhSettingsIndexer = s.informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
 	s.lhInstanceManagerIndexer = s.informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
@@ -2038,6 +2047,122 @@ func (s *NodeControllerSuite) TestNodeControllerIsResponsibleForSystemManagedCom
 	c.Assert(s.controller.isResponsibleForSetting(setting), Equals, true)
 }
 
+func (s *NodeControllerSuite) TestNodeControllerIsResponsibleForNodeDiskHealthMonitoringSetting(c *C) {
+	setting := newSetting(string(types.SettingNameNodeDiskHealthMonitoring), "false")
+	c.Assert(s.controller.isResponsibleForSetting(setting), Equals, true)
+}
+
+func (s *NodeControllerSuite) TestClearDiskHealthDataWhenNodeDiskHealthMonitoringDisabled(c *C) {
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	node.Status.DiskStatus = map[string]*longhorn.DiskStatus{
+		TestDiskID1: {
+			Type:                longhorn.DiskTypeFilesystem,
+			FSType:              TestDiskPathFSType,
+			DiskPath:            TestDefaultDataPath,
+			DiskName:            TestDiskID1,
+			DiskUUID:            TestDiskID1,
+			InstanceManagerName: TestInstanceManagerName,
+			HealthData: map[string]longhorn.HealthData{
+				"smart": {Source: longhorn.HealthDataSourceSMART, HealthStatus: longhorn.HealthDataStatusFailed},
+			},
+			HealthDataLastCollectedAt: metav1.Now(),
+			Conditions: types.SetCondition(nil, longhorn.DiskConditionTypeHealthDataCollected, longhorn.ConditionStatusFalse,
+				longhorn.DiskConditionReasonHealthDataCollectionFailed, "failed to collect health data"),
+		},
+	}
+
+	fixture := &NodeControllerFixture{
+		lhNodes: map[string]*longhorn.Node{TestNode1: node},
+		lhSettings: map[string]*longhorn.Setting{
+			string(types.SettingNameDefaultInstanceManagerImage): newDefaultInstanceManagerImageSetting(),
+			string(types.SettingNameNodeDiskHealthMonitoring):    newSetting(string(types.SettingNameNodeDiskHealthMonitoring), "false"),
+		},
+		lhInstanceManagers: map[string]*longhorn.InstanceManager{
+			TestInstanceManagerName: DefaultInstanceManagerTestNode1,
+		},
+		lhOrphans: map[string]*longhorn.Orphan{
+			DefaultOrphanTestNode1.Name: DefaultOrphanTestNode1,
+		},
+		pods: map[string]*corev1.Pod{
+			TestDaemon1: newDaemonPod(corev1.PodRunning, TestDaemon1, TestNamespace, TestNode1, TestIP1, &MountPropagationBidirectional),
+		},
+		nodes: map[string]*corev1.Node{
+			TestNode1: newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue),
+		},
+	}
+	s.initTest(c, fixture)
+
+	c.Assert(s.controller.diskMonitor.RunOnce(), IsNil)
+	c.Assert(s.controller.environmentCheckMonitor.RunOnce(), IsNil)
+	c.Assert(s.controller.cpuPolicyCheckMonitor.RunOnce(), IsNil)
+	c.Assert(s.controller.syncNode(getKey(node, c)), IsNil)
+
+	n, err := s.lhClient.LonghornV1beta2().Nodes(TestNamespace).Get(context.TODO(), node.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	diskStatus := n.Status.DiskStatus[TestDiskID1]
+	c.Assert(diskStatus, NotNil)
+	c.Assert(diskStatus.HealthData, IsNil)
+	c.Assert(diskStatus.HealthDataLastCollectedAt.IsZero(), Equals, true)
+	c.Assert(types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeHealthDataCollected).Status, Equals, longhorn.ConditionStatusUnknown)
+}
+
+func (s *NodeControllerSuite) TestUpdateDiskHealthDataCollectedCondition(c *C) {
+	newTestNode := func() *longhorn.Node {
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		node.Status.DiskStatus = map[string]*longhorn.DiskStatus{
+			TestDiskID1: {
+				Type:     longhorn.DiskTypeFilesystem,
+				DiskPath: TestDefaultDataPath,
+				DiskName: TestDiskID1,
+				DiskUUID: TestDiskID1,
+			},
+		}
+		return node
+	}
+	newTestDiskInfo := func(condition *longhorn.Condition) map[string]*monitor.CollectedDiskInfo {
+		info := monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false,
+			&lhtypes.DiskStat{StorageMaximum: TestDiskSize, StorageAvailable: TestDiskAvailableSize}, nil, TestInstanceManagerName, "", "")
+		info.HealthDataCondition = condition
+		return map[string]*monitor.CollectedDiskInfo{TestDiskID1: info}
+	}
+	failedCondition := &longhorn.Condition{
+		Type:    longhorn.DiskConditionTypeHealthDataCollected,
+		Status:  longhorn.ConditionStatusFalse,
+		Reason:  longhorn.DiskConditionReasonHealthDataCollectionFailed,
+		Message: "failed to collect health data",
+	}
+
+	s.initTest(c, &NodeControllerFixture{})
+
+	// The collection failure is recorded in the disk condition.
+	node := newTestNode()
+	s.controller.updateReadyDiskStatusReadyCondition(node, newTestDiskInfo(failedCondition), true)
+	condition := types.GetCondition(node.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeHealthDataCollected)
+	c.Assert(condition.Status, Equals, longhorn.ConditionStatusFalse)
+	c.Assert(condition.Reason, Equals, longhorn.DiskConditionReasonHealthDataCollectionFailed)
+	c.Assert(condition.Message, Equals, failedCondition.Message)
+
+	// No collection attempted in this round keeps the recorded condition.
+	s.controller.updateReadyDiskStatusReadyCondition(node, newTestDiskInfo(nil), true)
+	condition = types.GetCondition(node.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeHealthDataCollected)
+	c.Assert(condition.Status, Equals, longhorn.ConditionStatusFalse)
+
+	// A successful collection flips the condition.
+	s.controller.updateReadyDiskStatusReadyCondition(node, newTestDiskInfo(&longhorn.Condition{
+		Type:   longhorn.DiskConditionTypeHealthDataCollected,
+		Status: longhorn.ConditionStatusTrue,
+	}), true)
+	condition = types.GetCondition(node.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeHealthDataCollected)
+	c.Assert(condition.Status, Equals, longhorn.ConditionStatusTrue)
+	c.Assert(condition.Reason, Equals, "")
+
+	// The condition is not set when disk health monitoring is disabled.
+	node = newTestNode()
+	s.controller.updateReadyDiskStatusReadyCondition(node, newTestDiskInfo(failedCondition), false)
+	condition = types.GetCondition(node.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeHealthDataCollected)
+	c.Assert(condition.Status, Equals, longhorn.ConditionStatusUnknown)
+}
+
 func (s *NodeControllerSuite) syncInstanceManagersNodeSelectorCase(c *C, selectorValue string, kubeNodeLabels map[string]string, existingIMs map[string]*longhorn.InstanceManager) map[string]bool {
 	datastore.SkipListerCheck = true
 	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
@@ -2539,6 +2664,14 @@ func (s *NodeControllerSuite) initTest(c *C, fixture *NodeControllerFixture) {
 		c.Assert(err, IsNil)
 	}
 
+	for _, volume := range fixture.lhVolumes {
+		v, err := s.lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), volume, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(v, NotNil)
+		err = s.lhVolumeIndexer.Add(v)
+		c.Assert(err, IsNil)
+	}
+
 	for _, replica := range fixture.lhReplicas {
 		r, err := s.lhClient.LonghornV1beta2().Replicas(TestNamespace).Create(context.TODO(), replica, metav1.CreateOptions{})
 		c.Assert(err, IsNil)
@@ -2697,7 +2830,7 @@ func newCloneReplica(name, volumeName, nodeID, diskID, srcName string) *longhorn
 
 func (s *NodeControllerSuite) TestLinkedCloneEviction(c *C) {
 	// ----------------------------------------------------------------
-	// Test 1 — Manual disk eviction: both evicted
+	// Test 1 - Manual disk eviction: both evicted
 	//
 	// Disk EvictionRequested=true triggers shouldEvictReplica for every
 	// replica on that disk regardless of drain policy or node cordoning.
@@ -2746,7 +2879,7 @@ func (s *NodeControllerSuite) TestLinkedCloneEviction(c *C) {
 	}
 
 	// ----------------------------------------------------------------
-	// Test 2 — block-for-eviction + cordoned: both evicted
+	// Test 2 - block-for-eviction + cordoned: both evicted
 	//
 	// NodeDrainPolicy=block-for-eviction and node is cordoned: every replica
 	// including src and clone on the node is unconditionally evicted.
@@ -2793,12 +2926,12 @@ func (s *NodeControllerSuite) TestLinkedCloneEviction(c *C) {
 	}
 
 	// ----------------------------------------------------------------
-	// Test 3 — block-for-eviction-if-contains-last-replica + cordoned
+	// Test 3 - block-for-eviction-if-contains-last-replica + cordoned
 	//          (both last): both evicted
 	//
 	// No IM/PDB objects are registered in the fixture, so
 	// ListVolumePDBProtectedHealthyReplicasRO returns empty for every
-	// volume → hasPDBOnAnotherNode=false → shouldEvictReplica=true.
+	// volume -> hasPDBOnAnotherNode=false -> shouldEvictReplica=true.
 	// Both src and clone are in ScheduledReplica and are treated as
 	// "last healthy replica", so both are evicted by the main loop.
 	// ----------------------------------------------------------------
@@ -3416,4 +3549,358 @@ func (s *NodeControllerSuite) TestSyncInstanceManagersKeepsV2IMOnOtherNodeDuring
 	c.Assert(err, IsNil)
 	c.Assert(instanceManagers.Items, HasLen, 1)
 	c.Assert(instanceManagers.Items[0].Name, Equals, oldIM.Name)
+}
+
+// TestSyncDiskStatusKeepsUnmountedDiskUUID covers longhorn/longhorn#14102: after a node reboot the disk may not be
+// mounted yet. The disk must keep its recorded UUID, so only Ready reports the problem and the disk is recognized as
+// the same disk once it is mounted.
+func (s *NodeControllerSuite) TestSyncDiskStatusKeepsUnmountedDiskUUID(c *C) {
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	node.Spec.Disks = map[string]longhorn.DiskSpec{
+		TestDiskID1: {Type: longhorn.DiskTypeFilesystem, Path: TestDefaultDataPath, AllowScheduling: true},
+	}
+	node.Status.DiskStatus = map[string]*longhorn.DiskStatus{
+		TestDiskID1: {Type: longhorn.DiskTypeFilesystem, DiskUUID: TestDiskID1, DiskPath: TestDefaultDataPath},
+	}
+	collected := map[string]*monitor.CollectedDiskInfo{
+		TestDiskID1: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, nil,
+			map[string]string{}, TestInstanceManagerName, string(longhorn.DiskConditionReasonDiskFilesystemChanged), "disk config file not found"),
+	}
+
+	err := s.controller.syncDiskStatus(node, collected)
+	c.Assert(err, IsNil)
+
+	diskStatus := node.Status.DiskStatus[TestDiskID1]
+	c.Assert(diskStatus.DiskUUID, Equals, TestDiskID1)
+	ready := types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeReady)
+	c.Assert(ready.Status, Equals, longhorn.ConditionStatusFalse)
+	c.Assert(ready.Reason, Equals, string(longhorn.DiskConditionReasonDiskFilesystemChanged))
+}
+
+// TestMarkAllDisksNotReadyKeepsDiskUUID covers longhorn/longhorn#14102: a node going down must only flip Ready and
+// Schedulable. The recorded disk UUID identifies the disk and a reboot does not change it.
+func (s *NodeControllerSuite) TestMarkAllDisksNotReadyKeepsDiskUUID(c *C) {
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusFalse, string(longhorn.NodeConditionReasonKubernetesNodeNotReady))
+	node.Status.DiskStatus = map[string]*longhorn.DiskStatus{
+		TestDiskID1: {
+			DiskUUID: TestDiskID1,
+			DiskPath: TestDefaultDataPath,
+			Conditions: []longhorn.Condition{
+				newNodeCondition(longhorn.DiskConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+			},
+		},
+	}
+
+	s.controller.markAllDisksNotReadyWhenNodeNotReady(node)
+
+	diskStatus := node.Status.DiskStatus[TestDiskID1]
+	c.Assert(types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeReady).Status, Equals, longhorn.ConditionStatusFalse)
+	c.Assert(diskStatus.DiskUUID, Equals, TestDiskID1)
+}
+
+func TestNodeDiskRecoveryDoesNotUpdateBackingImageManagers(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		recordedUUID bool
+		ready        longhorn.ConditionStatus
+		reason       string
+		collected    *monitor.CollectedDiskInfo
+		readyAfter   longhorn.ConditionStatus
+	}{
+		{name: "filesystem drift recovery", recordedUUID: true, ready: longhorn.ConditionStatusFalse, reason: string(longhorn.DiskConditionReasonDiskFilesystemChanged), readyAfter: longhorn.ConditionStatusTrue},
+		{name: "node recovery", recordedUUID: true, ready: longhorn.ConditionStatusFalse, reason: string(longhorn.DiskConditionReasonNodeNotReady), readyAfter: longhorn.ConditionStatusTrue},
+		{name: "unknown readiness recovery", recordedUUID: true, ready: longhorn.ConditionStatusUnknown, readyAfter: longhorn.ConditionStatusTrue},
+		{name: "already ready", recordedUUID: true, ready: longhorn.ConditionStatusTrue, readyAfter: longhorn.ConditionStatusTrue},
+		{name: "first initialization", ready: longhorn.ConditionStatusFalse, readyAfter: longhorn.ConditionStatusTrue},
+		{name: "still unavailable", recordedUUID: true, ready: longhorn.ConditionStatusFalse, readyAfter: longhorn.ConditionStatusFalse,
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, nil,
+				map[string]string{}, TestInstanceManagerName, string(longhorn.DiskConditionReasonDiskFilesystemChanged), "disk config missing")},
+		{name: "replacement UUID rejected", recordedUUID: true, ready: longhorn.ConditionStatusFalse, readyAfter: longhorn.ConditionStatusFalse,
+			collected: monitor.NewDiskInfo(TestDiskID1, "replacement-uuid", TestDefaultDataPath, longhorn.DiskDriverNone, false,
+				&lhtypes.DiskStat{DiskID: "test-fsid", StorageMaximum: 100 << 30, StorageAvailable: 90 << 30, Type: "ext4"},
+				map[string]string{}, TestInstanceManagerName, "", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartingAtFixture(t)
+			nc := &NodeController{
+				baseController: newBaseController("test-node-disk-recovery", logrus.StandardLogger()),
+				ds:             f.ds,
+				eventRecorder:  record.NewFakeRecorder(100),
+				scheduler:      scheduler.NewReplicaScheduler(f.ds),
+			}
+			t.Cleanup(nc.queue.ShutDown)
+			node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+			node.Spec.Disks = map[string]longhorn.DiskSpec{
+				TestDiskID1: {Type: longhorn.DiskTypeFilesystem, Path: TestDefaultDataPath, AllowScheduling: true},
+			}
+			node.Status.DiskStatus = map[string]*longhorn.DiskStatus{
+				TestDiskID1: {
+					Type: longhorn.DiskTypeFilesystem, DiskUUID: TestDiskID1, DiskPath: TestDefaultDataPath,
+					Conditions: []longhorn.Condition{
+						{Type: longhorn.DiskConditionTypeReady, Status: tc.ready, Reason: tc.reason},
+					},
+				},
+			}
+			if !tc.recordedUUID {
+				node.Status.DiskStatus[TestDiskID1].DiskUUID = ""
+			}
+			bims := f.factories.LhInformerFactory.Longhorn().V1beta2().BackingImageManagers().Informer().GetIndexer()
+			bim := &longhorn.BackingImageManager{
+				Name: TestDiskID1, Namespace: TestNamespace,
+				Labels: types.GetBackingImageManagerLabels(TestNode1, TestDiskID1),
+				Spec:   longhorn.BackingImageManagerSpec{NodeID: TestNode1, DiskUUID: TestDiskID1, DiskPath: TestDefaultDataPath},
+			}
+			require.NoError(t, f.lh.Tracker().Add(bim))
+			require.NoError(t, bims.Add(bim.DeepCopy()))
+			collected := tc.collected
+			if collected == nil {
+				collected = monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false,
+					&lhtypes.DiskStat{DiskID: "test-fsid", StorageMaximum: 100 << 30, StorageAvailable: 90 << 30, Type: "ext4"}, map[string]string{}, TestInstanceManagerName, "", "")
+			}
+
+			require.NoError(t, nc.syncDiskStatus(node, map[string]*monitor.CollectedDiskInfo{TestDiskID1: collected}))
+			require.Equal(t, tc.readyAfter, types.GetCondition(node.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeReady).Status)
+			require.Equal(t, TestDiskID1, node.Status.DiskStatus[TestDiskID1].DiskUUID)
+			require.Empty(t, f.lh.Actions(), "the node controller must not write backing image managers on disk recovery")
+			require.Empty(t, f.kube.Actions(), "the node controller must not recreate pods")
+		})
+	}
+}
+
+func newVolumeWithDataLocality(name string, dataLocality longhorn.DataLocality) *longhorn.Volume {
+	return &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: TestNamespace,
+		},
+		Spec: longhorn.VolumeSpec{
+			NumberOfReplicas: 1,
+			DataLocality:     dataLocality,
+			DataEngine:       longhorn.DataEngineTypeV1,
+		},
+	}
+}
+
+func (s *NodeControllerSuite) TestStrictLocalReplicaEviction(c *C) {
+	strictLocalVolume := newVolumeWithDataLocality("strict-local-volume", longhorn.DataLocalityStrictLocal)
+	normalVolume := newVolumeWithDataLocality("normal-volume", longhorn.DataLocalityDisabled)
+
+	newFixture := func(drainPolicy types.NodeDrainPolicy, cordoned, nodeEvictionRequested bool) (*NodeControllerFixture, *longhorn.Node, *corev1.Node) {
+		lhNode := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		lhNode.Spec.EvictionRequested = nodeEvictionRequested
+		lhNode.Status.DiskStatus[TestDiskID1].ScheduledReplica = map[string]int64{
+			"strict-local-replica": 0, "normal-replica": 0,
+		}
+
+		kubeNode := newKubernetesNode(TestNode1,
+			corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse,
+			corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		kubeNode.Spec.Unschedulable = cordoned
+
+		return &NodeControllerFixture{
+			lhNodes:   map[string]*longhorn.Node{TestNode1: lhNode},
+			lhVolumes: []*longhorn.Volume{strictLocalVolume, normalVolume},
+			lhReplicas: []*longhorn.Replica{
+				newSrcReplica("strict-local-replica", strictLocalVolume.Name, TestNode1, TestDiskID1),
+				newSrcReplica("normal-replica", normalVolume.Name, TestNode1, TestDiskID1),
+			},
+			lhSettings: map[string]*longhorn.Setting{
+				string(types.SettingNameNodeDrainPolicy): newSetting(
+					string(types.SettingNameNodeDrainPolicy), string(drainPolicy)),
+				string(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain): newSetting(
+					string(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain), "true"),
+			},
+			nodes: map[string]*corev1.Node{TestNode1: kubeNode},
+		}, lhNode, kubeNode
+	}
+
+	assertEvictionRequested := func(replicaName string, expected bool) {
+		r, err := s.lhClient.LonghornV1beta2().Replicas(TestNamespace).Get(
+			context.TODO(), replicaName, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(r.Spec.EvictionRequested, Equals, expected)
+	}
+
+	// No PDB is registered, so both replicas count as last replicas.
+	{
+		s.SetUpTest(c)
+		fixture, lhNode, kubeNode := newFixture(types.NodeDrainPolicyBlockForEvictionIfContainsLastReplica, true, false)
+		s.initTest(c, fixture)
+
+		c.Assert(s.controller.syncReplicaEvictionRequested(lhNode, kubeNode), IsNil)
+
+		assertEvictionRequested("strict-local-replica", false)
+		assertEvictionRequested("normal-replica", true)
+	}
+
+	{
+		s.SetUpTest(c)
+		fixture, lhNode, kubeNode := newFixture(types.NodeDrainPolicyBlockForEviction, true, false)
+		s.initTest(c, fixture)
+
+		c.Assert(s.controller.syncReplicaEvictionRequested(lhNode, kubeNode), IsNil)
+
+		assertEvictionRequested("strict-local-replica", false)
+		assertEvictionRequested("normal-replica", true)
+	}
+
+	// A manual node eviction request takes precedence over the drain policy.
+	{
+		s.SetUpTest(c)
+		fixture, lhNode, kubeNode := newFixture(types.NodeDrainPolicyBlockForEvictionIfContainsLastReplica, false, true)
+		s.initTest(c, fixture)
+
+		c.Assert(s.controller.syncReplicaEvictionRequested(lhNode, kubeNode), IsNil)
+
+		assertEvictionRequested("strict-local-replica", true)
+		assertEvictionRequested("normal-replica", true)
+	}
+}
+
+func (s *NodeControllerSuite) TestStrictLocalReplicaEvictionSkipDisabled(c *C) {
+	strictLocalVolume := newVolumeWithDataLocality("strict-local-volume", longhorn.DataLocalityStrictLocal)
+
+	for _, drainPolicy := range []types.NodeDrainPolicy{
+		types.NodeDrainPolicyBlockForEviction,
+		types.NodeDrainPolicyBlockForEvictionIfContainsLastReplica,
+	} {
+		s.SetUpTest(c)
+
+		lhNode := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		lhNode.Status.DiskStatus[TestDiskID1].ScheduledReplica = map[string]int64{"strict-local-replica": 0}
+
+		kubeNode := newKubernetesNode(TestNode1,
+			corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse,
+			corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		kubeNode.Spec.Unschedulable = true
+
+		s.initTest(c, &NodeControllerFixture{
+			lhNodes:   map[string]*longhorn.Node{TestNode1: lhNode},
+			lhVolumes: []*longhorn.Volume{strictLocalVolume},
+			lhReplicas: []*longhorn.Replica{
+				newSrcReplica("strict-local-replica", strictLocalVolume.Name, TestNode1, TestDiskID1),
+			},
+			lhSettings: map[string]*longhorn.Setting{
+				string(types.SettingNameNodeDrainPolicy): newSetting(
+					string(types.SettingNameNodeDrainPolicy), string(drainPolicy)),
+				string(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain): newSetting(
+					string(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain), "false"),
+			},
+			nodes: map[string]*corev1.Node{TestNode1: kubeNode},
+		})
+
+		c.Assert(s.controller.syncReplicaEvictionRequested(lhNode, kubeNode), IsNil)
+
+		r, err := s.lhClient.LonghornV1beta2().Replicas(TestNamespace).Get(
+			context.TODO(), "strict-local-replica", metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(r.Spec.EvictionRequested, Equals, true, Commentf("drain policy %v", drainPolicy))
+	}
+}
+
+// The event reason tells whether the eviction was cancelled by the skip setting or by the drain policy.
+func (s *NodeControllerSuite) TestStrictLocalReplicaEvictionSkipPolicies(c *C) {
+	strictLocalVolume := newVolumeWithDataLocality("strict-local-volume", longhorn.DataLocalityStrictLocal)
+
+	testCases := map[types.NodeDrainPolicy]string{
+		types.NodeDrainPolicyBlockIfContainsLastReplica: constant.EventReasonEvictionSkipped,
+		types.NodeDrainPolicyAllowIfReplicaIsStopped:    constant.EventReasonEvictionCanceled,
+		types.NodeDrainPolicyAlwaysAllow:                constant.EventReasonEvictionCanceled,
+	}
+
+	for drainPolicy, expectedReason := range testCases {
+		s.SetUpTest(c)
+
+		lhNode := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		lhNode.Status.DiskStatus[TestDiskID1].ScheduledReplica = map[string]int64{"strict-local-replica": 0}
+
+		kubeNode := newKubernetesNode(TestNode1,
+			corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse,
+			corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		kubeNode.Spec.Unschedulable = true
+
+		replica := newSrcReplica("strict-local-replica", strictLocalVolume.Name, TestNode1, TestDiskID1)
+		replica.Spec.EvictionRequested = true
+
+		s.initTest(c, &NodeControllerFixture{
+			lhNodes:    map[string]*longhorn.Node{TestNode1: lhNode},
+			lhVolumes:  []*longhorn.Volume{strictLocalVolume},
+			lhReplicas: []*longhorn.Replica{replica},
+			lhSettings: map[string]*longhorn.Setting{
+				string(types.SettingNameNodeDrainPolicy): newSetting(
+					string(types.SettingNameNodeDrainPolicy), string(drainPolicy)),
+				string(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain): newSetting(
+					string(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain), "true"),
+			},
+			nodes: map[string]*corev1.Node{TestNode1: kubeNode},
+		})
+
+		c.Assert(s.controller.syncReplicaEvictionRequested(lhNode, kubeNode), IsNil)
+
+		r, err := s.lhClient.LonghornV1beta2().Replicas(TestNamespace).Get(
+			context.TODO(), "strict-local-replica", metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(r.Spec.EvictionRequested, Equals, false, Commentf("drain policy %v", drainPolicy))
+
+		events := []string{}
+		for len(s.eventRecorder.Events) > 0 {
+			events = append(events, <-s.eventRecorder.Events)
+		}
+		c.Assert(events, HasLen, 1, Commentf("drain policy %v", drainPolicy))
+		c.Assert(strings.HasPrefix(events[0], corev1.EventTypeNormal+" "+expectedReason+" "), Equals, true,
+			Commentf("drain policy %v, event %v", drainPolicy, events[0]))
+	}
+}
+
+// TestSyncOrphansKeepsOrphansOfDiskWithUnknownDataStores covers longhorn/longhorn#14680: a disk whose replica data
+// stores are unknown, because the disk is not ready or the lookup failed, must not have its orphans treated as gone.
+// Deleting such an orphan while DataCleanable is True also deletes its replica data.
+func TestSyncOrphansKeepsOrphansOfDiskWithUnknownDataStores(t *testing.T) {
+	stat := &lhtypes.DiskStat{DiskID: "test-fsid", StorageMaximum: 100 << 30, StorageAvailable: 90 << 30, Type: "ext4"}
+	for _, tc := range []struct {
+		name      string
+		collected *monitor.CollectedDiskInfo
+		deleted   bool
+	}{
+		{name: "ready disk without the orphaned data store", deleted: true,
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, stat,
+				map[string]string{}, TestInstanceManagerName, "", "")},
+		{name: "ready disk with the orphaned data store",
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, stat,
+				map[string]string{monitor.TestOrphanedReplicaDirectoryName: ""}, TestInstanceManagerName, "", "")},
+		{name: "ready disk whose data store lookup failed",
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, stat,
+				nil, TestInstanceManagerName, "", "")},
+		{name: "not ready disk",
+			collected: monitor.NewDiskInfo(TestDiskID1, TestDiskID1, TestDefaultDataPath, longhorn.DiskDriverNone, false, nil,
+				map[string]string{}, TestInstanceManagerName, string(longhorn.DiskConditionReasonNoDiskInfo), "disk config missing")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartingAtFixture(t)
+			nc := &NodeController{
+				baseController: newBaseController("test-sync-orphans", logrus.StandardLogger()),
+				ds:             f.ds,
+				controllerID:   TestNode1,
+				eventRecorder:  record.NewFakeRecorder(100),
+			}
+			t.Cleanup(nc.queue.ShutDown)
+			orphan := DefaultOrphanTestNode1.DeepCopy()
+			orphan.Labels = types.GetOrphanLabelsForOrphanedDirectory(TestNode1, TestDiskID1)
+			orphan.Status.Conditions = []longhorn.Condition{
+				{Type: longhorn.OrphanConditionTypeDataCleanable, Status: longhorn.ConditionStatusTrue},
+			}
+			require.NoError(t, f.lh.Tracker().Add(orphan))
+			require.NoError(t, f.factories.LhInformerFactory.Longhorn().V1beta2().Orphans().Informer().GetIndexer().Add(orphan.DeepCopy()))
+			node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+
+			require.NoError(t, nc.syncOrphans(node, map[string]*monitor.CollectedDiskInfo{TestDiskID1: tc.collected}))
+
+			_, err := f.lh.LonghornV1beta2().Orphans(TestNamespace).Get(context.TODO(), orphan.Name, metav1.GetOptions{})
+			if tc.deleted {
+				require.True(t, apierrors.IsNotFound(err), "the orphan of a data store gone from a ready disk must be deleted")
+				return
+			}
+			require.NoError(t, err, "the orphan must be kept")
+		})
+	}
 }

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
@@ -70,6 +71,53 @@ func hasReplicaEvictionRequested(rs map[string]*longhorn.Replica) bool {
 	return false
 }
 
+// A replica whose volume is already gone is not strict-local.
+func isStrictLocalReplica(ds *datastore.DataStore, replica *longhorn.Replica) (bool, error) {
+	volume, err := ds.GetVolumeRO(replica.Spec.VolumeName)
+	if err != nil {
+		if datastore.ErrorIsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return isDataLocalityStrictLocal(volume), nil
+}
+
+// The other policies already allow the drain, so skipping has nothing to do for them.
+func isStrictLocalEvictionSkipPolicy(nodeDrainPolicy string) bool {
+	switch nodeDrainPolicy {
+	case string(types.NodeDrainPolicyBlockForEviction),
+		string(types.NodeDrainPolicyBlockForEvictionIfContainsLastReplica),
+		string(types.NodeDrainPolicyBlockIfContainsLastReplica):
+		return true
+	}
+	return false
+}
+
+func isReplicaStopped(replica *longhorn.Replica) bool {
+	return replica.Spec.DesireState == longhorn.InstanceStateStopped &&
+		replica.Status.CurrentState == longhorn.InstanceStateStopped
+}
+
+// Only stopped replicas are removed: a detached volume does not guarantee that the replica process has exited.
+func removeStoppedStrictLocalReplicas(ds *datastore.DataStore, replicas []*longhorn.Replica) ([]*longhorn.Replica, error) {
+	remaining := []*longhorn.Replica{}
+	for _, replica := range replicas {
+		if isReplicaStopped(replica) {
+			isStrictLocal, err := isStrictLocalReplica(ds, replica)
+			if err != nil {
+				return nil, err
+			}
+			if isStrictLocal {
+				continue
+			}
+		}
+		remaining = append(remaining, replica)
+	}
+	return remaining, nil
+}
+
 func hasShardEvictionRequested(shards map[string]*longhorn.Shard) bool {
 	for _, s := range shards {
 		if s.Spec.EvictionRequested {
@@ -80,12 +128,15 @@ func hasShardEvictionRequested(shards map[string]*longhorn.Shard) bool {
 	return false
 }
 
-func isVolumeUpgrading(v *longhorn.Volume) bool {
-	return v.Status.CurrentImage != v.Spec.Image
+// isV1VolumeUpgrading returns true during a V1 engine image upgrade, which spec.Image
+// drives. A V2 image does not drive an upgrade, see syncV2VolumeImage.
+func isV1VolumeUpgrading(v *longhorn.Volume) bool {
+	return types.IsDataEngineV1(v.Spec.DataEngine) && v.Status.CurrentImage != v.Spec.Image
 }
 
-func isEngineUpgrading(e *longhorn.Engine) bool {
-	return e.Status.CurrentImage != e.Spec.Image
+// isV1EngineUpgrading returns true during a V1 engine image upgrade. See isV1VolumeUpgrading.
+func isV1EngineUpgrading(e *longhorn.Engine) bool {
+	return types.IsDataEngineV1(e.Spec.DataEngine) && e.Status.CurrentImage != e.Spec.Image
 }
 
 // The flow is: VolumeCloneStateEmpty => VolumeCloneStateInitiated => VolumeCloneStateCopyCompletedAwaitingHealthy => VolumeCloneStateFailed or VolumeCloneStateCompleted
@@ -460,4 +511,24 @@ func getContainerArgValue(args []string, flag string) string {
 		}
 	}
 	return ""
+}
+
+func isMigrationBlockedByEngine(e *longhorn.Engine) (blocked bool, reason string) {
+	var pending []string
+	for replicaName := range e.Spec.ReplicaAddressMap {
+		mode := e.Status.ReplicaModeMap[replicaName]
+		if mode == "" || mode == longhorn.ReplicaModeWO {
+			pending = append(pending, replicaName)
+		}
+	}
+	if len(pending) > 0 {
+		sort.Strings(pending)
+		return true, fmt.Sprintf("replicas %v of engine %v are pending or in rebuilding", pending, e.Name)
+	}
+	for _, status := range e.Status.PurgeStatus {
+		if status.IsPurging {
+			return true, fmt.Sprintf("snapshot purge is in progress for engine %v", e.Name)
+		}
+	}
+	return false, ""
 }

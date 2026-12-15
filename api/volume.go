@@ -61,8 +61,9 @@ func (s *Server) volumeList(apiContext *api.ApiContext) (*client.GenericCollecti
 		if err != nil {
 			return nil, err
 		}
+		// There is a race condition where the volume CRs might be removed when listing backups, so we ignore not found errors
 		backups, err := s.m.ListBackupsForVolumeSorted(v.Name)
-		if err != nil {
+		if err != nil && !apierrors.IsNotFound(err) {
 			return nil, err
 		}
 		volumeAttachment, err := s.m.GetVolumeAttachment(v.Name)
@@ -214,6 +215,8 @@ func (s *Server) VolumeCreate(rw http.ResponseWriter, req *http.Request) error {
 		DiskSelector:                    volume.DiskSelector,
 		NodeSelector:                    volume.NodeSelector,
 		TopologyRequirement:             volume.TopologyRequirement,
+		VolumeAntiAffinity:              volume.VolumeAntiAffinity,
+		InheritedVolumeAntiAffinity:     volume.InheritedVolumeAntiAffinity,
 		SnapshotDataIntegrity:           volume.SnapshotDataIntegrity,
 		SnapshotMaxCount:                volume.SnapshotMaxCount,
 		SnapshotMaxSize:                 snapshotMaxSize,

@@ -2,17 +2,27 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/kubernetes/pkg/controller"
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	clienttest "k8s.io/client-go/testing"
+	metricsfake "k8s.io/metrics/pkg/client/clientset/versioned/fake"
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
@@ -313,5 +323,365 @@ func TestUpdateEngineImagePodLivenessProbesUsesDefaultValuesOnSettingError(t *te
 	}
 	if livenessProbe.FailureThreshold != datastore.PodLivenessProbeFailureThreshold {
 		t.Fatalf("unexpected failureThreshold: got %d, want %d", livenessProbe.FailureThreshold, datastore.PodLivenessProbeFailureThreshold)
+	}
+}
+
+func TestGetCheckUpgradeRequestExtraInfo(t *testing.T) {
+	const (
+		fakeGitVersion = "v1.30.0"
+		controllerID   = "node1"
+	)
+
+	tests := []struct {
+		name          string
+		setup         func(t *testing.T, kubeClient *fake.Clientset, lhClient *lhfake.Clientset, ds *datastore.DataStore)
+		wantTags      map[string]any
+		wantFields    map[string]any
+		wantErr       bool
+		wantLogSubStr []string
+	}{
+		{
+			name: "kube server version error - returns error",
+			setup: func(t *testing.T, kubeClient *fake.Clientset, lhClient *lhfake.Clientset, ds *datastore.DataStore) {
+				fd := kubeClient.Discovery().(*fakediscovery.FakeDiscovery)
+				fd.PrependReactor("get", "version", func(action clienttest.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("api error")
+				})
+			},
+			wantTags:   map[string]any{},
+			wantFields: map[string]any{},
+			wantErr:    true,
+		},
+		{
+			name: "invalid usage setting value - logs warning and returns kubernetes version tag only",
+			setup: func(t *testing.T, kubeClient *fake.Clientset, lhClient *lhfake.Clientset, ds *datastore.DataStore) {
+				createBoolSetting(t, lhClient, types.SettingNameAllowCollectingLonghornUsage, "invalid")
+			},
+			wantTags: map[string]any{
+				"kubernetesVersion": fakeGitVersion,
+			},
+			wantFields:    map[string]any{},
+			wantLogSubStr: []string{"Failed to get Setting", string(types.SettingNameAllowCollectingLonghornUsage)},
+		},
+		{
+			name: "usage collection disabled - returns kubernetes version tag only",
+			setup: func(t *testing.T, kubeClient *fake.Clientset, lhClient *lhfake.Clientset, ds *datastore.DataStore) {
+				createBoolSetting(t, lhClient, types.SettingNameAllowCollectingLonghornUsage, "false")
+			},
+			wantTags: map[string]any{
+				"kubernetesVersion": fakeGitVersion,
+			},
+			wantFields: map[string]any{},
+		},
+		{
+			name: "responsible node lookup failure - logs warning and returns node info",
+			setup: func(t *testing.T, kubeClient *fake.Clientset, lhClient *lhfake.Clientset, ds *datastore.DataStore) {
+				createBoolSetting(t, lhClient, types.SettingNameAllowCollectingLonghornUsage, "true")
+			},
+			wantTags: map[string]any{
+				"kubernetesVersion": fakeGitVersion,
+			},
+			wantFields:    map[string]any{},
+			wantLogSubStr: []string{"Failed to get responsible Node"},
+		},
+		{
+			name: "usage collection enabled and node is responsible - returns node and cluster info, no error",
+			setup: func(t *testing.T, kubeClient *fake.Clientset, lhClient *lhfake.Clientset, ds *datastore.DataStore) {
+				createBoolSetting(t, lhClient, types.SettingNameAllowCollectingLonghornUsage, "true")
+				createLonghornNode(t, lhClient, controllerID)
+			},
+			wantTags: map[string]any{
+				"kubernetesVersion": fakeGitVersion,
+				"longhornDistro":    "unknown",
+			},
+			wantFields: map[string]any{
+				"longhornNodeCount":              1,
+				"longhornVolumeNumberOfReplicas": 0,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()
+			lhClient := lhfake.NewClientset()
+			extensionClient := apiextensionsfake.NewSimpleClientset()
+			metricsClient := metricsfake.NewSimpleClientset()
+
+			fd := kubeClient.Discovery().(*fakediscovery.FakeDiscovery)
+			fd.FakedServerVersion = &version.Info{GitVersion: fakeGitVersion}
+
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionClient, informerFactories)
+
+			logger, hook := test.NewNullLogger()
+			sc := &SettingController{
+				baseController: newBaseController("longhorn-setting", logger),
+				ds:             ds,
+				kubeClient:     kubeClient,
+				metricsClient:  metricsClient,
+				controllerID:   controllerID,
+				namespace:      TestNamespace,
+			}
+
+			if tc.setup != nil {
+				tc.setup(t, kubeClient, lhClient, ds)
+			}
+
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			informerFactories.Start(stopCh)
+			if !cache.WaitForCacheSync(stopCh,
+				informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().HasSynced,
+				informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().HasSynced,
+			) {
+				t.Fatal("failed to sync Longhorn informer caches")
+			}
+
+			gotTags, gotFields, err := sc.GetCheckUpgradeRequestExtraInfo()
+			// tags and fields are always returned as empty maps, and never nil
+			if gotTags == nil || gotFields == nil {
+				t.Fatalf("expected empty maps, but got nil tags: %v && fields: %v", gotTags, gotFields)
+			}
+
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected an error, got nil")
+			}
+
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+
+			// When no tags are expected, no fields may be returned either (the function sets the version tag before any field).
+			if len(tc.wantTags) == 0 {
+				if len(gotTags) != 0 || len(gotFields) != 0 {
+					t.Errorf("unexpected tags & fields: expected empty map, got tags: %v and fields: %v", gotTags, gotFields)
+				}
+			} else {
+				// Subset match: checks only expected tags, as the actual response may contain additional tags.
+				for key, want := range tc.wantTags {
+					if got, ok := gotTags[key]; !ok || !reflect.DeepEqual(got, want) {
+						t.Errorf("unexpected tag %q: expected %v, got %v", key, want, got)
+					}
+				}
+			}
+
+			if len(tc.wantFields) == 0 {
+				if len(gotFields) != 0 {
+					t.Errorf("unexpected fields: expected empty map, got %v", gotFields)
+				}
+			} else {
+				// Subset match: checks only expected fields, as the actual response may contain additional fields.
+				for key, want := range tc.wantFields {
+					if got, ok := gotFields[key]; !ok || !reflect.DeepEqual(got, want) {
+						t.Errorf("unexpected field %q: expected %v, got %v", key, want, got)
+					}
+				}
+			}
+
+			for _, msg := range tc.wantLogSubStr {
+				found := false
+				for _, entry := range hook.AllEntries() {
+					if strings.Contains(entry.Message, msg) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					var msgs []string
+					for _, e := range hook.AllEntries() {
+						msgs = append(msgs, fmt.Sprintf("[%s] %s", e.Level, e.Message))
+					}
+					t.Errorf("expected a log entry containing %q, got: %v", msg, msgs)
+				}
+			}
+		})
+	}
+}
+
+func createBoolSetting(t *testing.T, lhClient *lhfake.Clientset, name types.SettingName, value string) {
+	t.Helper()
+	setting := newSetting(string(name), value)
+	if err := lhClient.Tracker().Add(setting); err != nil {
+		t.Fatalf("failed to add setting %s: %v", name, err)
+	}
+}
+
+func createLonghornNode(t *testing.T, lhClient *lhfake.Clientset, name string) {
+	t.Helper()
+	node := &longhorn.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: TestNamespace},
+		Spec:       longhorn.NodeSpec{Name: name, AllowScheduling: true},
+		Status: longhorn.NodeStatus{
+			Conditions: []longhorn.Condition{
+				{Type: longhorn.NodeConditionTypeReady, Status: longhorn.ConditionStatusTrue},
+			},
+		},
+	}
+	if err := lhClient.Tracker().Add(node); err != nil {
+		t.Fatalf("failed to add node %s: %v", name, err)
+	}
+}
+
+func TestCheckInstanceManagerCPURequest(t *testing.T) {
+	const (
+		v1IMName = "instance-manager-v1"
+		v2IMName = "instance-manager-v2"
+	)
+
+	// The guaranteed instance manager CPU setting of 12% on a 4-CPU node results in a 480m request.
+	testCases := map[string]struct {
+		nodeNotReady          bool
+		v1PodCPU              string
+		v1PodResizeDeferred   bool
+		v2PodCPU              string
+		v2PodWithoutContainer bool
+
+		expectedInvalidState bool
+		expectedErr          bool
+		expectedErrContains  []string
+	}{
+		"pod specs with the configured CPU request are applied": {
+			v1PodCPU: "480m",
+			v2PodCPU: "480m",
+		},
+		"pod spec with the resized request is applied while the kubelet defers the resize": {
+			v1PodCPU:            "480m",
+			v1PodResizeDeferred: true,
+		},
+		"outdated pod specs are reported without deleting the pods": {
+			v1PodCPU:             "200m",
+			v2PodCPU:             "100m",
+			expectedInvalidState: true,
+			expectedErrContains:  []string{v1IMName, v2IMName},
+		},
+		"pod without CPU request is reported": {
+			expectedInvalidState: true,
+			expectedErrContains:  []string{v1IMName},
+		},
+		"pods on a not ready node are skipped": {
+			nodeNotReady: true,
+			v1PodCPU:     "200m",
+		},
+		"real errors take precedence over outdated pod specs": {
+			v1PodCPU:              "200m",
+			v2PodWithoutContainer: true,
+			expectedErr:           true,
+			expectedErrContains:   []string{v2IMName, "has no containers"},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()                   // nolint: staticcheck
+			lhClient := lhfake.NewSimpleClientset()                   // nolint: staticcheck
+			extensionClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+			podIndexer := informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+			kubeNodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+			settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+			lhNodeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+			imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionClient, informerFactories)
+			sc := &SettingController{
+				baseController: newBaseController("longhorn-setting", logrus.StandardLogger()),
+				ds:             ds,
+			}
+
+			mustAdd := func(indexer cache.Indexer, obj any) {
+				t.Helper()
+				if err := indexer.Add(obj); err != nil {
+					t.Fatalf("failed to index object: %v", err)
+				}
+			}
+			mustAdd(settingIndexer, newSetting(string(types.SettingNameGuaranteedInstanceManagerCPU), `{"v1":"12","v2":"12"}`))
+			mustAdd(kubeNodeIndexer, newKubernetesNodeWithKubeletVersion(TestNode1, "v1.35.0"))
+			nodeReady := longhorn.ConditionStatusTrue
+			if tc.nodeNotReady {
+				nodeReady = longhorn.ConditionStatusFalse
+			}
+			mustAdd(lhNodeIndexer, newNode(TestNode1, TestNamespace, true, nodeReady, ""))
+
+			addInstanceManager := func(imName string, dataEngine longhorn.DataEngineType, cpu string, resizeDeferred, withoutContainer bool) {
+				t.Helper()
+				mustAdd(imIndexer, newInstanceManager(imName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1,
+					nil, nil, nil, dataEngine, TestInstanceManagerImage, false))
+
+				pod := newInstanceManagerPodWithCPURequest(imName, TestNode1, cpu, corev1.PodRunning, dataEngine)
+				if resizeDeferred {
+					pod.Status.Conditions = []corev1.PodCondition{{
+						Type: corev1.PodResizePending, Status: corev1.ConditionTrue,
+						Reason: corev1.PodReasonDeferred, Message: "Node didn't have enough resource: cpu",
+					}}
+					pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+						Name: pod.Spec.Containers[0].Name,
+						Resources: &corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+						},
+					}}
+				}
+				if withoutContainer {
+					pod.Spec.Containers = nil
+				}
+				pod, err := kubeClient.CoreV1().Pods(TestNamespace).Create(context.TODO(), pod, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatalf("failed to create pod %v: %v", imName, err)
+				}
+				mustAdd(podIndexer, pod)
+			}
+			addInstanceManager(v1IMName, longhorn.DataEngineTypeV1, tc.v1PodCPU, tc.v1PodResizeDeferred, false)
+			hasV2 := tc.v2PodCPU != "" || tc.v2PodWithoutContainer
+			if hasV2 {
+				addInstanceManager(v2IMName, longhorn.DataEngineTypeV2, tc.v2PodCPU, false, tc.v2PodWithoutContainer)
+			}
+
+			err := sc.checkInstanceManagerCPURequest()
+			switch {
+			case tc.expectedInvalidState:
+				if !types.ErrorIsInvalidState(err) {
+					t.Fatalf("expected an invalid state error, got %v", err)
+				}
+			case tc.expectedErr:
+				if err == nil || types.ErrorIsInvalidState(err) {
+					t.Fatalf("expected a non invalid state error, got %v", err)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			}
+			for _, substr := range tc.expectedErrContains {
+				if !strings.Contains(err.Error(), substr) {
+					t.Errorf("expected error %q to contain %q", err.Error(), substr)
+				}
+			}
+
+			for _, action := range kubeClient.Actions() {
+				if action.GetVerb() == "delete" {
+					t.Errorf("unexpected pod deletion: %v", action)
+				}
+			}
+		})
+	}
+}
+
+func TestHasInstanceManagerCPURequestChanged(t *testing.T) {
+	oldPod := newInstanceManagerPodWithCPURequest(TestInstanceManagerName, TestNode1, "200m", corev1.PodRunning, longhorn.DataEngineTypeV1)
+
+	specChanged := oldPod.DeepCopy()
+	specChanged.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("480m")
+	if !hasInstanceManagerCPURequestChanged(oldPod, specChanged) {
+		t.Errorf("expected a CPU request change in the pod spec to be detected")
+	}
+
+	statusChanged := oldPod.DeepCopy()
+	statusChanged.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: corev1.PodReasonDeferred}}
+	statusChanged.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:      statusChanged.Spec.Containers[0].Name,
+		Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("480m")}},
+	}}
+	if hasInstanceManagerCPURequestChanged(oldPod, statusChanged) {
+		t.Errorf("expected pod status changes to be ignored")
 	}
 }

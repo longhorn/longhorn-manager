@@ -16,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 
+	"github.com/longhorn/backupstore"
+
 	lhtypes "github.com/longhorn/go-common-libs/types"
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
@@ -90,6 +92,10 @@ func (v *volumeValidator) Create(request *admission.Request, newObj runtime.Obje
 
 	if err := types.ValidateDataLocalityAndReplicaCount(volume.Spec.DataLocality, volume.Spec.NumberOfReplicas); err != nil {
 		return werror.NewInvalidError(err.Error(), "spec.dataLocality and spec.numberOfReplicas")
+	}
+
+	if err := validateVolumeAntiAffinity(volume); err != nil {
+		return err
 	}
 
 	if err := types.ValidateDataLocalityAndAccessMode(volume.Spec.DataLocality, volume.Spec.Migratable, volume.Spec.AccessMode); err != nil {
@@ -170,6 +176,10 @@ func (v *volumeValidator) Create(request *admission.Request, newObj runtime.Obje
 	}
 
 	if err := verifyVolumeDataSource(v.ds, volume); err != nil {
+		return err
+	}
+
+	if err := v.validateRestoreEncryption(volume); err != nil {
 		return err
 	}
 
@@ -259,6 +269,10 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 
 	if err := validateReplicaCount(newVolume.Spec.CloneMode, newVolume.Spec.DataLocality, newVolume.Spec.NumberOfReplicas); err != nil {
 		return werror.NewInvalidError(err.Error(), "spec.numberOfReplicas")
+	}
+
+	if err := validateVolumeAntiAffinity(newVolume); err != nil {
+		return err
 	}
 
 	// spec.numberOfReplicas and spec.dataLocality stay mutable after create, so
@@ -547,6 +561,9 @@ func validateShardedConstraints(volume *longhorn.Volume) error {
 	if volume.Spec.Migratable {
 		return werror.NewInvalidError("spec.migratable is not supported for EC (sharded) volumes", "spec.migratable")
 	}
+	if volume.Spec.VolumeAntiAffinity == longhorn.VolumeAntiAffinityEnabled {
+		return werror.NewInvalidError("spec.volumeAntiAffinity is not supported for EC (sharded) volumes", "spec.volumeAntiAffinity")
+	}
 
 	return nil
 }
@@ -564,6 +581,16 @@ func (v *volumeValidator) validateExpansionSize(oldVolume *longhorn.Volume, newV
 	if newVolume.Spec.DataLayout.Type == longhorn.VolumeDataLayoutTypeSharded && newSize > oldSize {
 		if err := v.validateECExpansionCeiling(newVolume, newSize); err != nil {
 			return err
+		}
+	}
+
+	// The engine reports the backend size, including the LUKS2 header, until it reaches
+	// the expected size. Growing by no more than the header leaves the old backend size
+	// at or above the new size, so the expansion cannot be tracked correctly.
+	if types.IsVolumeV2EncryptedVolumeWithLuksHeaderLabelTrue(newVolume) {
+		if newSize > oldSize && newSize-oldSize <= lhtypes.Luks2EncryptionHeaderSize {
+			return fmt.Errorf("expanding v2 encrypted volume %v from %v to %v is not supported: the size must grow by more than the LUKS2 header size %v",
+				newVolume.Name, oldSize, newSize, lhtypes.Luks2EncryptionHeaderSize)
 		}
 	}
 
@@ -724,6 +751,26 @@ func (v *volumeValidator) hasLocalReplicaOnSameNodeAsStrictLocalVolume(volume *l
 	}
 
 	return false, fmt.Errorf("moving a %v volume %v to another node is not supported", longhorn.DataLocalityStrictLocal, volume.Name)
+}
+
+func validateVolumeAntiAffinity(volume *longhorn.Volume) error {
+	if err := types.ValidateVolumeAntiAffinity(volume.Spec.VolumeAntiAffinity); err != nil {
+		return werror.NewInvalidError(err.Error(), "spec.volumeAntiAffinity")
+	}
+	// Also checked on update, so the replica count of an enabled volume cannot
+	// be changed until the feature is disabled on it.
+	if err := types.ValidateVolumeAntiAffinityAndReplicaCount(volume.Spec.VolumeAntiAffinity, volume.Spec.NumberOfReplicas); err != nil {
+		return werror.NewInvalidError(err.Error(), "spec.volumeAntiAffinity and spec.numberOfReplicas")
+	}
+	// A linked-clone replica has to stay on a node of the source volume, so it
+	// cannot be kept apart from the source or from the other clones of it.
+	if types.IsVolumeAntiAffinityEnabled(volume) && volume.Spec.CloneMode == longhorn.CloneModeLinkedClone {
+		return werror.NewInvalidError("spec.volumeAntiAffinity is not supported for linked-clone volumes", "spec.volumeAntiAffinity and spec.cloneMode")
+	}
+	if err := types.ValidateInheritedVolumeAntiAffinity(volume.Spec.InheritedVolumeAntiAffinity); err != nil {
+		return werror.NewInvalidError(err.Error(), "spec.inheritedVolumeAntiAffinity")
+	}
+	return nil
 }
 
 func validateDataLocalityUpdate(oldVolume *longhorn.Volume, newVolume *longhorn.Volume) error {
@@ -1066,6 +1113,32 @@ func validateNoNewRecurringJobLabels(oldVolume, newVolume *longhorn.Volume) erro
 	return nil
 }
 
+// validateRestoreEncryption rejects restoring a backup of an encrypted volume to an
+// unencrypted volume. The backup data contains the LUKS2 header, so it is larger than
+// the restored volume and cannot be decrypted without the key, and the restoration
+// would never complete.
+func (v *volumeValidator) validateRestoreEncryption(vol *longhorn.Volume) error {
+	if vol.Spec.FromBackup == "" || vol.Spec.Encrypted {
+		return nil
+	}
+
+	bName, _, _, err := backupstore.DecodeBackupURL(vol.Spec.FromBackup)
+	if err != nil {
+		return werror.NewInvalidError(errors.Wrapf(err, "failed to get backup name from backup URL %v", vol.Spec.FromBackup).Error(), "spec.fromBackup")
+	}
+	backup, err := v.ds.GetBackupRO(bName)
+	if err != nil {
+		return werror.NewInvalidError(errors.Wrapf(err, "failed to get backup %v", bName).Error(), "spec.fromBackup")
+	}
+
+	if backup.Status.Labels[types.LonghornLabelVolumeEncrypted] == types.LonghornLabelValueEnabled {
+		return werror.NewInvalidError(fmt.Sprintf(
+			"cannot restore backup %v of an encrypted volume to unencrypted volume %v: the restored volume must be encrypted",
+			bName, vol.Name), "spec.encrypted")
+	}
+	return nil
+}
+
 func verifyVolumeDataSource(ds *datastore.DataStore, vol *longhorn.Volume) error {
 	if vol.Spec.DataSource == "" {
 		return nil
@@ -1081,6 +1154,14 @@ func verifyVolumeDataSource(ds *datastore.DataStore, vol *longhorn.Volume) error
 	if vol.Spec.DataEngine != srcVol.Spec.DataEngine {
 		return werror.NewInvalidError(fmt.Sprintf("cannot clone volume with data engine %v into a volume with data engine %v", srcVol.Spec.DataEngine, vol.Spec.DataEngine), ".spec.dataSource")
 	}
+
+	// Clones copy raw blocks, so a LUKS header cannot be added or stripped on the way.
+	if srcVol.Spec.Encrypted != vol.Spec.Encrypted {
+		return werror.NewInvalidError(fmt.Sprintf(
+			"failed to clone volume %v to volume %v because encryption settings must match (source: %v, destination: %v)",
+			srcVol.Name, vol.Name, srcVol.Spec.Encrypted, vol.Spec.Encrypted), "spec.encrypted")
+	}
+
 	// If the source volume is itself a linked-clone, it must have completed cloning
 	// before it can serve as the source for another linked-clone volume.
 	if srcVol.Spec.CloneMode == longhorn.CloneModeLinkedClone &&

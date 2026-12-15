@@ -7,4 +7,4 @@ on:
 
 jobs:
   call-workflow:
-    uses: longhorn/longhorn/.github/workflows/stale.yaml@f349c091c50700cb6cb8a4df8aaa29ea214bdd48 # v1.12.1
+    uses: longhorn/longhorn/.github/workflows/stale.yaml@562c6c6df52d62b219df4b1b2b8c3aea199cf499

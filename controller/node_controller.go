@@ -214,7 +214,9 @@ func (nc *NodeController) isResponsibleForSetting(obj interface{}) bool {
 		types.SettingName(setting.Name) == types.SettingNameBackingImageCleanupWaitInterval ||
 		types.SettingName(setting.Name) == types.SettingNameOrphanResourceAutoDeletion ||
 		types.SettingName(setting.Name) == types.SettingNameNodeDrainPolicy ||
-		types.SettingName(setting.Name) == types.SettingNameSystemManagedComponentsNodeSelector
+		types.SettingName(setting.Name) == types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain ||
+		types.SettingName(setting.Name) == types.SettingNameSystemManagedComponentsNodeSelector ||
+		types.SettingName(setting.Name) == types.SettingNameNodeDiskHealthMonitoring
 }
 
 func (nc *NodeController) isResponsibleForReplica(obj interface{}) bool {
@@ -746,6 +748,7 @@ func (nc *NodeController) syncDiskStatus(node *longhorn.Node, collectedDataInfo 
 		for diskName, diskStatus := range node.Status.DiskStatus {
 			diskStatus.HealthData = nil
 			diskStatus.HealthDataLastCollectedAt = metav1.Time{}
+			diskStatus.Conditions = types.RemoveCondition(diskStatus.Conditions, longhorn.DiskConditionTypeHealthDataCollected)
 			node.Status.DiskStatus[diskName] = diskStatus
 		}
 	}
@@ -904,6 +907,16 @@ func (nc *NodeController) updateReadyDiskStatusReadyCondition(node *longhorn.Nod
 			if monitorDiskHealth {
 				diskStatus.HealthData = info.HealthData
 				diskStatus.HealthDataLastCollectedAt = metav1.NewTime(info.HealthDataLastCollectedAt)
+				if condition := info.HealthDataCondition; condition != nil {
+					eventType := corev1.EventTypeNormal
+					if condition.Status != longhorn.ConditionStatusTrue {
+						eventType = corev1.EventTypeWarning
+					}
+					diskStatus.Conditions = types.SetConditionAndRecord(diskStatus.Conditions,
+						longhorn.DiskConditionTypeHealthDataCollected, condition.Status,
+						condition.Reason, condition.Message,
+						nc.eventRecorder, node, eventType)
+				}
 			} else {
 				diskStatus.HealthData = nil
 				diskStatus.HealthDataLastCollectedAt = metav1.Time{}
@@ -1571,8 +1584,16 @@ func (nc *NodeController) syncOrphans(node *longhorn.Node, collectedDataInfo map
 	}
 
 	for diskName, diskInfo := range collectedDataInfo {
-		newOrphanedReplicaDataStores, missingOrphanedReplicaDataStores :=
-			nc.getNewAndMissingOrphanedReplicaDataStores(diskName, diskInfo.DiskUUID, diskInfo.Path, diskInfo.OrphanedReplicaDataStores)
+		// The replica data stores are unknown when the disk is not ready or when the disk monitor failed to list them
+		// (nil set). Diffing against them would treat every existing orphan of the disk as missing and delete it
+		// while DataCleanable is still True, which also deletes its data. Only the setting-based cleanup in
+		// deleteOrphansForReplicaDataStore runs for such a disk. It removes the orphans of a not ready disk once
+		// DataCleanable turns False, which keeps the data.
+		newOrphanedReplicaDataStores, missingOrphanedReplicaDataStores := map[string]string{}, map[string]string{}
+		if diskInfo.Condition == nil && diskInfo.OrphanedReplicaDataStores != nil {
+			newOrphanedReplicaDataStores, missingOrphanedReplicaDataStores =
+				nc.getNewAndMissingOrphanedReplicaDataStores(diskName, diskInfo.DiskUUID, diskInfo.Path, diskInfo.OrphanedReplicaDataStores)
+		}
 
 		if err := nc.createOrphansForReplicaDataStore(node, diskName, diskInfo, newOrphanedReplicaDataStores); err != nil {
 			return errors.Wrapf(err, "failed to create orphans for disk %v", diskName)
@@ -2072,6 +2093,10 @@ func (nc *NodeController) syncReplicaEvictionRequested(node *longhorn.Node, kube
 	if err != nil {
 		return errors.Wrapf(err, "failed to get %v setting", types.SettingNameNodeDrainPolicy)
 	}
+	skipStrictLocal, err := nc.ds.GetSettingAsBool(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain)
+	if err != nil {
+		return errors.Wrapf(err, "failed to get %v setting", types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain)
+	}
 
 	type replicaToSync struct {
 		*longhorn.Replica
@@ -2087,7 +2112,7 @@ func (nc *NodeController) syncReplicaEvictionRequested(node *longhorn.Node, kube
 				return err
 			}
 			shouldEvictReplica, reason, err := nc.shouldEvictReplica(node, kubeNode, &diskSpec, replica,
-				nodeDrainPolicy)
+				nodeDrainPolicy, skipStrictLocal)
 			if err != nil {
 				return err
 			}
@@ -2207,7 +2232,7 @@ func (nc *NodeController) shouldEvictShard(node *longhorn.Node, kubeNode *corev1
 }
 
 func (nc *NodeController) shouldEvictReplica(node *longhorn.Node, kubeNode *corev1.Node, diskSpec *longhorn.DiskSpec,
-	replica *longhorn.Replica, nodeDrainPolicy string) (bool, string, error) {
+	replica *longhorn.Replica, nodeDrainPolicy string, skipStrictLocal bool) (bool, string, error) {
 	// Replica eviction was cancelled on down or deleted nodes in previous implementations. It seems safest to continue
 	// this behavior unless we find a reason to change it.
 	if isDownOrDeleted, err := nc.ds.IsNodeDownOrDeleted(node.Spec.Name); err != nil {
@@ -2226,6 +2251,16 @@ func (nc *NodeController) shouldEvictReplica(node *longhorn.Node, kubeNode *core
 		// Node drain policy only takes effect on cordoned nodes.
 		return false, constant.EventReasonEvictionCanceled, nil
 	}
+	// A strict-local replica cannot move, so requesting its eviction only keeps the volume
+	// attached and the drain blocked. See longhorn/longhorn#8753.
+	if skipStrictLocal && isStrictLocalEvictionSkipPolicy(nodeDrainPolicy) {
+		if isStrictLocal, err := isStrictLocalReplica(nc.ds, replica); err != nil {
+			return false, "", err
+		} else if isStrictLocal {
+			return false, constant.EventReasonEvictionSkipped, nil
+		}
+	}
+
 	if nodeDrainPolicy == string(types.NodeDrainPolicyBlockForEviction) {
 		return true, constant.EventReasonEvictionAutomatic, nil
 	}

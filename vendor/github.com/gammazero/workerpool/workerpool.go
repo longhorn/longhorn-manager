@@ -2,6 +2,7 @@ package workerpool
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,20 +10,25 @@ import (
 	"github.com/gammazero/deque"
 )
 
-const (
-	// If workes idle for at least this period of time, then stop a worker.
-	idleTimeout = 2 * time.Second
-)
+// ErrStopped is returned by Do when the worker pool is stopped.
+var ErrStopped = errors.New("submitting work to stopped workerpool")
 
 // New creates and starts a pool of worker goroutines.
 //
 // The maxWorkers parameter specifies the maximum number of workers that can
 // execute tasks concurrently. When there are no incoming tasks, workers are
 // gradually stopped until there are no remaining workers.
-func New(maxWorkers int) *WorkerPool {
+func New(maxWorkers int, options ...Option) *WorkerPool {
 	// There must be at least one worker.
 	if maxWorkers < 1 {
 		maxWorkers = 1
+	}
+
+	cfg := config{
+		idleTimeout: DefaultIdleTimeout,
+	}
+	for _, opt := range options {
+		opt(&cfg)
 	}
 
 	pool := &WorkerPool{
@@ -34,7 +40,7 @@ func New(maxWorkers int) *WorkerPool {
 	}
 
 	// Start the task dispatcher.
-	go pool.dispatch()
+	go pool.dispatch(cfg.idleTimeout)
 
 	return pool
 }
@@ -49,9 +55,10 @@ type WorkerPool struct {
 	stopSignal   chan struct{}
 	waitingQueue deque.Deque[func()]
 	stopLock     sync.Mutex
+	submitLock   sync.RWMutex
 	stopOnce     sync.Once
-	stopped      bool
-	waiting      int32
+	stopped      atomic.Bool
+	waiting      atomic.Int64
 	wait         bool
 }
 
@@ -61,8 +68,8 @@ func (p *WorkerPool) Size() int {
 }
 
 // Stop stops the worker pool and waits for only currently running tasks to
-// complete. Pending tasks that are not currently running are abandoned. Tasks
-// must not be submitted to the worker pool after calling stop.
+// complete. Pending tasks that are not currently running are abandoned. Once
+// stopped, Do and DoWait return ErrStopped.
 //
 // Since creating the worker pool starts at least one goroutine, for the
 // dispatcher, Stop() or StopWait() should be called when the worker pool is no
@@ -71,27 +78,26 @@ func (p *WorkerPool) Stop() {
 	p.stop(false)
 }
 
-// StopWait stops the worker pool and waits for all queued tasks tasks to
-// complete. No additional tasks may be submitted, but all pending tasks are
-// executed by workers before this function returns.
+// StopWait stops the worker pool and waits for all queued tasks to complete.
+// No additional tasks may be submitted, but all pending tasks are executed by
+// workers before this function returns.
 func (p *WorkerPool) StopWait() {
 	p.stop(true)
 }
 
 // Stopped returns true if this worker pool has been stopped.
 func (p *WorkerPool) Stopped() bool {
-	p.stopLock.Lock()
-	defer p.stopLock.Unlock()
-	return p.stopped
+	return p.stopped.Load()
 }
 
-// Submit enqueues a function for a worker to execute.
+// Do enqueues a function for a worker to execute. Returns ErrStopped if the
+// worker pool is stopped.
 //
 // Any external values needed by the task function must be captured in a
 // closure. Any return values should be returned over a channel that is
 // captured in the task function closure.
 //
-// Submit will not block regardless of the number of tasks submitted. Each task
+// Do will not block regardless of the number of tasks submitted. Each task
 // is immediately given to an available worker or to a newly started worker. If
 // there are no available workers, and the maximum number of workers are
 // already created, then the task is put onto a waiting queue.
@@ -104,28 +110,79 @@ func (p *WorkerPool) Stopped() bool {
 // period until there are no more idle workers. Since the time to start new
 // goroutines is not significant, there is no need to retain idle workers
 // indefinitely.
+//
+// Do is safe to call concurrently with Stop or StopWait. A task submitted
+// while the worker pool is stopping is either accepted, the same as a task
+// submitted just before stopping, or rejected with ErrStopped.
+//
+// A task that panics crashes the program, as with any goroutine. Recover
+// within the task function to prevent this.
+func (p *WorkerPool) Do(task func()) error {
+	if task == nil {
+		return nil
+	}
+	// Holding submitLock for reading keeps stop from closing the taskQueue
+	// while sending to it.
+	p.submitLock.RLock()
+	defer p.submitLock.RUnlock()
+	if p.stopped.Load() {
+		return ErrStopped
+	}
+	p.taskQueue <- task
+	return nil
+}
+
+// DoWait enqueues the given function and waits for it to be executed. Returns
+// ErrStopped if the worker pool is stopped, or if the worker pool is stopped
+// with Stop before the task is executed. When stopped with StopWait, the task
+// is executed before DoWait returns.
+func (p *WorkerPool) DoWait(task func()) error {
+	if task == nil {
+		return nil
+	}
+	doneChan := make(chan struct{})
+	err := p.Do(func() {
+		task()
+		close(doneChan)
+	})
+	if err != nil {
+		return err
+	}
+	select {
+	case <-doneChan:
+	case <-p.stoppedChan:
+		// The stoppedChan is closed after all workers exit, so if the task
+		// was executed then doneChan is already closed.
+		select {
+		case <-doneChan:
+		default:
+			return ErrStopped
+		}
+	}
+	return nil
+}
+
+// Submit enqueues the given function without blocking. Submit is like Do but
+// panics instead of returning ErrStopped. Use Submit when submitting to a
+// stopped worker pool is a programming error.
 func (p *WorkerPool) Submit(task func()) {
-	if task != nil {
-		p.taskQueue <- task
+	if err := p.Do(task); err != nil {
+		panic(err)
 	}
 }
 
 // SubmitWait enqueues the given function and waits for it to be executed.
+// SubmitWait is like DoWait but panics instead of returning ErrStopped. Use
+// SubmitWait when submitting to a stopped worker pool is a programming error.
 func (p *WorkerPool) SubmitWait(task func()) {
-	if task == nil {
-		return
+	if err := p.DoWait(task); err != nil {
+		panic(err)
 	}
-	doneChan := make(chan struct{})
-	p.taskQueue <- func() {
-		task()
-		close(doneChan)
-	}
-	<-doneChan
 }
 
 // WaitingQueueSize returns the count of tasks in the waiting queue.
 func (p *WorkerPool) WaitingQueueSize() int {
-	return int(atomic.LoadInt32(&p.waiting))
+	return int(p.waiting.Load())
 }
 
 // Pause causes all workers to wait on the given Context, thereby making them
@@ -143,31 +200,38 @@ func (p *WorkerPool) WaitingQueueSize() int {
 func (p *WorkerPool) Pause(ctx context.Context) {
 	p.stopLock.Lock()
 	defer p.stopLock.Unlock()
-	if p.stopped {
+	if p.stopped.Load() {
 		return
 	}
 	ready := new(sync.WaitGroup)
 	ready.Add(p.maxWorkers)
-	for i := 0; i < p.maxWorkers; i++ {
-		p.Submit(func() {
+	for range p.maxWorkers {
+		p.taskQueue <- func() {
 			ready.Done()
 			select {
 			case <-ctx.Done():
 			case <-p.stopSignal:
 			}
-		})
+		}
 	}
 	// Wait for workers to all be paused
 	ready.Wait()
 }
 
 // dispatch sends the next queued task to an available worker.
-func (p *WorkerPool) dispatch() {
+func (p *WorkerPool) dispatch(idleTimeout time.Duration) {
 	defer close(p.stoppedChan)
-	timeout := time.NewTimer(idleTimeout)
-	var workerCount int
 	var idle bool
+	var idleTO <-chan time.Time
+	var workerCount int
 	var wg sync.WaitGroup
+
+	var timeout *time.Timer
+	if idleTimeout > 0 {
+		timeout = time.NewTimer(idleTimeout)
+		defer timeout.Stop()
+		idleTO = timeout.C
+	}
 
 Loop:
 	for {
@@ -199,11 +263,11 @@ Loop:
 				} else {
 					// Enqueue task to be executed by next available worker.
 					p.waitingQueue.PushBack(task)
-					atomic.StoreInt32(&p.waiting, int32(p.waitingQueue.Len()))
+					p.waiting.Store(int64(p.waitingQueue.Len()))
 				}
 			}
 			idle = false
-		case <-timeout.C:
+		case <-idleTO:
 			// Timed out waiting for work to arrive. Kill a ready worker if
 			// pool has been idle for a whole timeout.
 			if idle && workerCount > 0 {
@@ -220,6 +284,7 @@ Loop:
 	if p.wait {
 		p.runQueuedTasks()
 	}
+	p.waitingQueue = deque.Deque[func()]{}
 
 	// Stop all remaining workers as they become ready.
 	for workerCount > 0 {
@@ -227,8 +292,6 @@ Loop:
 		workerCount--
 	}
 	wg.Wait()
-
-	timeout.Stop()
 }
 
 // worker executes tasks and stops when it receives a nil task.
@@ -251,17 +314,22 @@ func (p *WorkerPool) stop(wait bool) {
 		// workers.
 		p.stopLock.Lock()
 		// The stopped flag prevents any additional paused workers. This makes
-		// it safe to close the taskQueue.
-		p.stopped = true
+		// it safe to close the taskQueue, since no Pause can be sending to it.
+		// Do returns ErrStopped once it sees the stopped flag.
+		p.stopped.Store(true)
 		p.stopLock.Unlock()
 		p.wait = wait
 		// Close task queue and wait for currently running tasks to finish.
+		// Acquiring submitLock waits for any Do that is sending to the
+		// taskQueue, so that the close does not race with a send.
+		p.submitLock.Lock()
 		close(p.taskQueue)
+		p.submitLock.Unlock()
 	})
 	<-p.stoppedChan
 }
 
-// processWaitingQueue puts new tasks onto the the waiting queue, and removes
+// processWaitingQueue puts new tasks onto the waiting queue, and removes
 // tasks from the waiting queue as workers become available. Returns false if
 // worker pool is stopped.
 func (p *WorkerPool) processWaitingQueue() bool {
@@ -275,7 +343,7 @@ func (p *WorkerPool) processWaitingQueue() bool {
 		// A worker was ready, so gave task to worker.
 		p.waitingQueue.PopFront()
 	}
-	atomic.StoreInt32(&p.waiting, int32(p.waitingQueue.Len()))
+	p.waiting.Store(int64(p.waitingQueue.Len()))
 	return true
 }
 
@@ -296,6 +364,6 @@ func (p *WorkerPool) runQueuedTasks() {
 	for p.waitingQueue.Len() != 0 {
 		// A worker is ready, so give task to worker.
 		p.workerQueue <- p.waitingQueue.PopFront()
-		atomic.StoreInt32(&p.waiting, int32(p.waitingQueue.Len()))
+		p.waiting.Store(int64(p.waitingQueue.Len()))
 	}
 }

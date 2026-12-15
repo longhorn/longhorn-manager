@@ -75,6 +75,9 @@ type CollectedDiskInfo struct {
 	InstanceManagerName       string
 	HealthData                map[string]longhorn.HealthData
 	HealthDataLastCollectedAt time.Time
+	// HealthDataCondition is the result of the latest health data collection. It is
+	// nil when no collection has been attempted.
+	HealthDataCondition *longhorn.Condition
 }
 
 type GetDiskStatHandler func(longhorn.DiskType, string, string, longhorn.DiskDriver, *DiskServiceClient) (*lhtypes.DiskStat, error)
@@ -311,6 +314,16 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 				continue
 			}
 
+			// A filesystem-type disk with a recorded UUID already has a disk config, so a missing one means the
+			// data path is not mounted yet or the disk was replaced. Generating a config here would write it to
+			// whatever is behind the path, such as the root filesystem, under a new UUID.
+			if disk.Type == longhorn.DiskTypeFilesystem && recordedDiskUUID != "" {
+				diskInfoMap[diskName] = NewDiskInfo(diskName, recordedDiskUUID, disk.Path, requestedDiskDriver, nodeOrDiskEvicted, nil,
+					orphanedReplicaDataStores, instanceManagerName, string(longhorn.DiskConditionReasonDiskFilesystemChanged),
+					fmt.Sprintf("Disk %v(%v) on node %v is not ready: failed to find the disk config file while disk UUID %v is recorded", diskName, disk.Path, node.Name, recordedDiskUUID))
+				continue
+			}
+
 			// Filesystem-type disk
 			//   Blindly check or generate disk config.
 			//   The handling of all disks containing the same fsid will be done in NodeController.
@@ -370,35 +383,67 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 			continue
 		}
 
+		// The replica data stores only feed orphan detection, so failing to list them must neither skip the disk,
+		// which would publish the placeholder entry without a disk stat, nor report a disk with a valid config and
+		// stat as not ready. The orphaned set is left nil so that the node controller keeps the existing orphans.
 		replicaDataStores, err := m.getReplicaDataStoresHandler(disk.Type, node, diskName, diskConfig.DiskUUID, disk.Path, string(disk.DiskDriver), diskServiceClient)
 		if err != nil {
 			m.logger.WithError(err).Warnf("Failed to get replica data stores for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
-			continue
-		}
-
-		orphanedReplicaDataStores, err = m.getOrphanedReplicaDataStores(disk.Type, diskConfig.DiskUUID, disk.Path, replicaDataStores)
-		if err != nil {
+			orphanedReplicaDataStores = nil
+		} else if orphanedReplicaDataStores, err = m.getOrphanedReplicaDataStores(disk.Type, diskConfig.DiskUUID, disk.Path, replicaDataStores); err != nil {
 			m.logger.WithError(err).Warnf("Failed to get orphaned replica data stores for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
-			continue
+			orphanedReplicaDataStores = nil
 		}
 
 		diskInfoMap[diskName] = NewDiskInfo(diskConfig.DiskName, diskConfig.DiskUUID, disk.Path, diskConfig.DiskDriver, nodeOrDiskEvicted, stat,
 			orphanedReplicaDataStores, instanceManagerName, string(longhorn.DiskConditionReasonNoDiskInfo), "")
 
+		previousHealthDataCondition := types.GetCondition(nil, longhorn.DiskConditionTypeHealthDataCollected)
 		if node.Status.DiskStatus != nil {
 			if diskStatus, ok := node.Status.DiskStatus[diskName]; ok && diskStatus != nil {
 				// Preserve existing health data to avoid losing it between collection intervals
 				diskInfoMap[diskName].HealthData = diskStatus.HealthData
 				diskInfoMap[diskName].HealthDataLastCollectedAt = diskStatus.HealthDataLastCollectedAt.Time
+				previousHealthDataCondition = types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeHealthDataCollected)
+				if monitorDiskHealth && previousHealthDataCondition.Status != longhorn.ConditionStatusUnknown {
+					// Timestamps are maintained by the controller, not collection results.
+					previousHealthDataCondition.LastProbeTime = ""
+					previousHealthDataCondition.LastTransitionTime = ""
+					diskInfoMap[diskName].HealthDataCondition = &previousHealthDataCondition
+				}
 			}
 		}
 
 		if monitorDiskHealth {
-			healthData, collectedAt, err := m.getDiskHealthHandler(disk.Type, diskName, disk.Path, diskConfig.DiskDriver, diskInfoMap[diskName].HealthDataLastCollectedAt, diskServiceClient, m.logger)
+			lastCollectedAt := diskInfoMap[diskName].HealthDataLastCollectedAt
+			healthData, collectedAt, err := m.getDiskHealthHandler(disk.Type, diskName, disk.Path, diskConfig.DiskDriver, lastCollectedAt, diskServiceClient, m.logger)
 			if err != nil {
-				m.logger.WithError(err).Debugf("Failed to get disk health for disk %v(%v)", diskName, disk.Path)
-			} else if healthData != nil {
-				diskInfoMap[diskName].HealthData = healthData
+				// Only warn on the first failure. The failure is recorded in the disk
+				// condition, so the subsequent ones would just flood the log.
+				log := m.logger.WithError(err)
+				if previousHealthDataCondition.Status == longhorn.ConditionStatusFalse {
+					log.Debugf("Failed to get disk health for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
+				} else {
+					log.Warnf("Failed to get disk health for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
+				}
+				diskInfoMap[diskName].HealthDataCondition = &longhorn.Condition{
+					Type:    longhorn.DiskConditionTypeHealthDataCollected,
+					Status:  longhorn.ConditionStatusFalse,
+					Reason:  longhorn.DiskConditionReasonHealthDataCollectionFailed,
+					Message: fmt.Sprintf("Failed to collect health data for disk %v(%v) on node %v: %v", diskName, disk.Path, node.Name, truncateDiskMessage(err.Error())),
+				}
+			} else {
+				if healthData != nil {
+					diskInfoMap[diskName].HealthData = healthData
+				}
+				// The handler returns the last collection time when the collection is skipped.
+				if !collectedAt.Equal(lastCollectedAt) {
+					diskInfoMap[diskName].HealthDataCondition = &longhorn.Condition{
+						Type:    longhorn.DiskConditionTypeHealthDataCollected,
+						Status:  longhorn.ConditionStatusTrue,
+						Message: fmt.Sprintf("Health data for disk %v(%v) on node %v is collected", diskName, disk.Path, node.Name),
+					}
+				}
 			}
 
 			diskInfoMap[diskName].HealthDataLastCollectedAt = collectedAt

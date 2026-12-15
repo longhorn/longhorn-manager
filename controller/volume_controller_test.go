@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/kubernetes/pkg/controller"
 
 	corev1 "k8s.io/api/core/v1"
@@ -255,6 +256,26 @@ func (s *TestSuite) TestVolumeLifeCycle(c *C) {
 	tc.expectVolume.Status.Conditions = setVolumeConditionWithoutTimestamp(tc.expectVolume.Status.Conditions,
 		longhorn.VolumeConditionTypeScheduled, longhorn.ConditionStatusFalse, longhorn.VolumeConditionReasonReplicaSchedulingFailure, longhorn.ErrorReplicaScheduleNodeUnavailable)
 	testCases["volume create - replica scheduling failure"] = tc
+
+	// replica scheduling waits for the volume anti-affinity terms of the pod
+	tc = generateVolumeTestCaseTemplate()
+	tc.volume.Spec.VolumeAntiAffinity = longhorn.VolumeAntiAffinityEnabled
+	tc.volume.Spec.InheritedVolumeAntiAffinity = &longhorn.InheritedVolumeAntiAffinity{PendingInheritance: true}
+	tc.copyCurrentToExpect()
+	tc.engines = nil
+	for _, r := range tc.expectReplicas {
+		r.Spec.NodeID = ""
+		r.Spec.DiskID = ""
+		r.Spec.DiskPath = ""
+		r.Spec.DataDirectoryName = ""
+	}
+	tc.replicas = tc.expectReplicas
+	tc.expectVolume.Status.State = longhorn.VolumeStateCreating
+	tc.expectVolume.Status.CurrentImage = tc.volume.Spec.Image
+	tc.expectVolume.Status.Conditions = setVolumeConditionWithoutTimestamp(tc.expectVolume.Status.Conditions,
+		longhorn.VolumeConditionTypeScheduled, longhorn.ConditionStatusFalse,
+		longhorn.VolumeConditionReasonWaitingForVolumeAntiAffinityFromPod, longhorn.ErrorReplicaScheduleVolumeAntiAffinityPending)
+	testCases["volume create - replica scheduling waits for volume anti-affinity terms"] = tc
 
 	// detaching after creation
 	tc = generateVolumeTestCaseTemplate()
@@ -527,6 +548,58 @@ func (s *TestSuite) TestVolumeLifeCycle(c *C) {
 	}
 	tc.copyCurrentToExpect()
 	testCases["newly restored volume is waiting for restoration completed"] = tc
+
+	// Newly restored volume keeps retrying after an engine-level restore error
+	tc = generateVolumeTestCaseTemplate()
+	tc.volume.Spec.NodeID = TestNode1
+	tc.volume.Spec.FromBackup = testBackupURL
+	tc.volume.Spec.Standby = false
+	tc.volume.Spec.DisableFrontend = true
+	tc.volume.Status.CurrentNodeID = TestNode1
+	tc.volume.Status.OwnerID = TestNode1
+	tc.volume.Status.State = longhorn.VolumeStateAttached
+	tc.volume.Status.Robustness = longhorn.VolumeRobustnessHealthy
+	tc.volume.Status.CurrentImage = TestEngineImage
+	tc.volume.Status.FrontendDisabled = true
+	tc.volume.Status.RestoreRequired = true
+	tc.volume.Status.RestoreInitiated = true
+	tc.volume.Status.LastBackup = TestBackupName
+	tc.volume.Status.Conditions = setVolumeConditionWithoutTimestamp(tc.volume.Status.Conditions,
+		longhorn.VolumeConditionTypeRestore, longhorn.ConditionStatusTrue, longhorn.VolumeConditionReasonRestoreInProgress, "")
+	for _, e := range tc.engines {
+		e.Spec.NodeID = TestNode1
+		e.Spec.DesireState = longhorn.InstanceStateRunning
+		e.Spec.BackupVolume = TestBackupVolumeName
+		e.Spec.RequestedBackupRestore = TestBackupName
+		e.Spec.DisableFrontend = true
+		e.Status.OwnerID = TestNode1
+		e.Status.CurrentState = longhorn.InstanceStateRunning
+		e.Status.IP = randomIP()
+		e.Status.StorageIP = e.Status.IP
+		e.Status.Port = randomPort()
+		e.Status.Endpoint = "/dev/" + tc.volume.Name
+		e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{}
+		e.Status.LastRestoredBackup = ""
+		e.Status.EngineRestoreError = "failed to sync the volume device"
+	}
+	for name, r := range tc.replicas {
+		r.Spec.HealthyAt = getTestNow()
+		r.Spec.LastHealthyAt = r.Spec.HealthyAt
+		r.Status.IP = randomIP()
+		r.Status.StorageIP = r.Status.IP
+		r.Status.Port = randomPort()
+		r.Spec.DesireState = longhorn.InstanceStateRunning
+		r.Status.CurrentState = longhorn.InstanceStateRunning
+		for _, e := range tc.engines {
+			e.Spec.ReplicaAddressMap[name] = imutil.GetURL(r.Status.StorageIP, r.Status.Port)
+			e.Status.ReplicaModeMap[name] = longhorn.ReplicaModeRW
+		}
+	}
+	tc.copyCurrentToExpect()
+	tc.expectVolume.Status.Conditions = setVolumeConditionWithoutTimestamp(tc.volume.Status.Conditions,
+		longhorn.VolumeConditionTypeRestore, longhorn.ConditionStatusTrue, longhorn.VolumeConditionReasonRestoreInProgress,
+		"Restore is being retried after an engine-level error: failed to sync the volume device")
+	testCases["newly restored volume keeps retrying after an engine-level restore error"] = tc
 
 	// try to detach newly restored volume after restoration completed
 	tc = generateVolumeTestCaseTemplate()
@@ -1993,7 +2066,7 @@ func (s *TestSuite) TestPrepareReplicasAndEngineForMigrationV2UsesTargetNodeID(c
 
 	rs := map[string]*longhorn.Replica{replica.Name: replica}
 
-	ready, revertRequired, err := vc.prepareReplicasAndEngineForTargetNode(v, TestNode1, currentEngine, migrationEngine, rs)
+	ready, revertRequired, err := vc.prepareReplicasAndEngineForTargetNode(v, TestNode1, currentEngine, migrationEngine, nil, rs)
 	c.Assert(err, IsNil)
 	c.Assert(ready, Equals, false)
 	c.Assert(revertRequired, Equals, false)
@@ -2001,6 +2074,121 @@ func (s *TestSuite) TestPrepareReplicasAndEngineForMigrationV2UsesTargetNodeID(c
 	c.Assert(migrationEngine.Spec.DesireState, Equals, longhorn.InstanceStateRunning)
 	c.Assert(len(migrationEngine.Spec.ReplicaAddressMap), Equals, 1)
 	c.Assert(replica.Spec.MigrationEngineName, Equals, migrationEngine.Name)
+}
+
+func (s *TestSuite) TestPrepareReplicasAndEngineForMigrationV2StopsEngineFrontendBeforeEngineRestart(c *C) {
+	datastore.SkipListerCheck = true
+
+	testCases := []struct {
+		name                       string
+		engineFrontendDesireState  longhorn.InstanceState
+		engineFrontendCurrentState longhorn.InstanceState
+		engineFrontendStarting     bool
+		expectEngineRestart        bool
+	}{
+		{
+			name:                       "running engine frontend is stopped first",
+			engineFrontendDesireState:  longhorn.InstanceStateRunning,
+			engineFrontendCurrentState: longhorn.InstanceStateRunning,
+			expectEngineRestart:        false,
+		},
+		{
+			name:                       "engine frontend that still desires to run is stopped first",
+			engineFrontendDesireState:  longhorn.InstanceStateRunning,
+			engineFrontendCurrentState: longhorn.InstanceStateStopped,
+			expectEngineRestart:        false,
+		},
+		{
+			name:                       "engine restart waits for the engine frontend to finish stopping",
+			engineFrontendDesireState:  longhorn.InstanceStateStopped,
+			engineFrontendCurrentState: longhorn.InstanceStateRunning,
+			expectEngineRestart:        false,
+		},
+		{
+			name:                       "engine restart waits for an in-flight engine frontend start",
+			engineFrontendDesireState:  longhorn.InstanceStateStopped,
+			engineFrontendCurrentState: longhorn.InstanceStateStopped,
+			engineFrontendStarting:     true,
+			expectEngineRestart:        false,
+		},
+		{
+			name:                       "engine is restarted once the engine frontend is stopped",
+			engineFrontendDesireState:  longhorn.InstanceStateStopped,
+			engineFrontendCurrentState: longhorn.InstanceStateStopped,
+			expectEngineRestart:        true,
+		},
+	}
+
+	for _, tc := range testCases {
+		c.Log(tc.name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+		c.Assert(err, IsNil)
+
+		nodeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		createdNode, err := lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), node, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		err = nodeIndexer.Add(createdNode)
+		c.Assert(err, IsNil)
+
+		v := newVolume(TestVolumeName, 1)
+		v.Spec.DataEngine = longhorn.DataEngineTypeV2
+
+		currentEngine := newEngineForVolume(v)
+		currentEngine.Spec.DataEngine = longhorn.DataEngineTypeV2
+		currentEngine.Status.CurrentState = longhorn.InstanceStateRunning
+
+		replica := newReplicaForVolume(v, currentEngine, TestNode1, TestDiskID1)
+		replica.Spec.DesireState = longhorn.InstanceStateRunning
+		replica.Status.CurrentState = longhorn.InstanceStateRunning
+		replica.Status.IP = randomIP()
+		replica.Status.StorageIP = replica.Status.IP
+		replica.Status.Port = randomPort()
+
+		currentEngine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{replica.Name: longhorn.ReplicaModeRW}
+
+		// The running migration engine records a replica that is no longer
+		// available, so it needs a restart.
+		staleReplicaAddressMap := map[string]string{"stale-replica": "10.0.0.1:20001"}
+		migrationEngine := newEngineForVolume(v)
+		migrationEngine.Spec.DataEngine = longhorn.DataEngineTypeV2
+		migrationEngine.Spec.Active = false
+		migrationEngine.Spec.NodeID = TestNode1
+		migrationEngine.Spec.DesireState = longhorn.InstanceStateRunning
+		migrationEngine.Spec.ReplicaAddressMap = staleReplicaAddressMap
+		migrationEngine.Status.CurrentState = longhorn.InstanceStateRunning
+
+		migrationEngineFrontend := newEngineFrontendForVolume(v, migrationEngine.Name, TestNode1, "")
+		migrationEngineFrontend.Spec.DesireState = tc.engineFrontendDesireState
+		migrationEngineFrontend.Status.CurrentState = tc.engineFrontendCurrentState
+		migrationEngineFrontend.Status.Starting = tc.engineFrontendStarting
+
+		rs := map[string]*longhorn.Replica{replica.Name: replica}
+
+		ready, revertRequired, err := vc.prepareReplicasAndEngineForTargetNode(v, TestNode1, currentEngine, migrationEngine, migrationEngineFrontend, rs)
+		c.Assert(err, IsNil)
+		c.Assert(ready, Equals, false)
+		c.Assert(revertRequired, Equals, false)
+
+		c.Assert(migrationEngineFrontend.Spec.DesireState, Equals, longhorn.InstanceStateStopped)
+		c.Assert(migrationEngineFrontend.Spec.NodeID, Equals, TestNode1)
+
+		if tc.expectEngineRestart {
+			c.Assert(migrationEngine.Spec.DesireState, Equals, longhorn.InstanceStateStopped)
+			c.Assert(migrationEngine.Spec.NodeID, Equals, "")
+			c.Assert(len(migrationEngine.Spec.ReplicaAddressMap), Equals, 0)
+		} else {
+			c.Assert(migrationEngine.Spec.DesireState, Equals, longhorn.InstanceStateRunning)
+			c.Assert(migrationEngine.Spec.NodeID, Equals, TestNode1)
+			c.Assert(migrationEngine.Spec.ReplicaAddressMap, DeepEquals, staleReplicaAddressMap)
+		}
+	}
 }
 
 func (s *TestSuite) TestPrepareReplicasAndEngineForMigrationV2SupportsSplitFrontendAndEngineNodes(c *C) {
@@ -2049,7 +2237,7 @@ func (s *TestSuite) TestPrepareReplicasAndEngineForMigrationV2SupportsSplitFront
 
 	rs := map[string]*longhorn.Replica{replica.Name: replica}
 
-	ready, revertRequired, err := vc.prepareReplicasAndEngineForTargetNode(v, TestNode2, currentEngine, migrationEngine, rs)
+	ready, revertRequired, err := vc.prepareReplicasAndEngineForTargetNode(v, TestNode2, currentEngine, migrationEngine, nil, rs)
 	c.Assert(err, IsNil)
 	c.Assert(ready, Equals, false)
 	c.Assert(revertRequired, Equals, false)
@@ -2677,6 +2865,475 @@ func (s *TestSuite) TestEvictReplicasSkipsReplenishmentForV2StrictLocalVolume(c 
 	c.Assert(rs[replica.Name], Equals, replica)
 }
 
+// HardNodeAffinity pins the replica to its node, not to its disk, so a disk eviction must still get a replacement.
+func (s *TestSuite) TestEvictReplicasReplenishesForV1StrictLocalDiskEviction(c *C) {
+	const testDiskPath2 = TestDefaultDataPath + "-2"
+
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	vIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer()
+	eIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
+	rIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Replicas().Informer().GetIndexer()
+	nIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+	eiIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineImages().Informer().GetIndexer()
+	imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+	sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	pIndexer := informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+	knIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+
+	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+
+	for name, value := range map[types.SettingName]string{
+		types.SettingNameDefaultEngineImage:          TestEngineImage,
+		types.SettingNameDefaultInstanceManagerImage: TestInstanceManagerImage,
+	} {
+		setting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(),
+			initSettingsNameValue(string(name), value), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		err = sIndexer.Add(setting)
+		c.Assert(err, IsNil)
+	}
+
+	daemon := newDaemonPod(corev1.PodRunning, TestDaemon1, TestNamespace, TestNode1, TestIP1, nil)
+	daemon, err = kubeClient.CoreV1().Pods(TestNamespace).Create(context.TODO(), daemon, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = pIndexer.Add(daemon)
+	c.Assert(err, IsNil)
+
+	engineImage := newEngineImage(TestEngineImage, longhorn.EngineImageStateDeployed)
+	engineImage.Status.NodeDeploymentMap[TestNode1] = true
+	engineImage, err = lhClient.LonghornV1beta2().EngineImages(TestNamespace).Create(context.TODO(), engineImage, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = eiIndexer.Add(engineImage)
+	c.Assert(err, IsNil)
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning,
+		TestOwnerID1, TestNode1, TestIP1,
+		map[string]longhorn.InstanceProcess{},
+		map[string]longhorn.InstanceProcess{},
+		map[string]longhorn.InstanceProcess{},
+		longhorn.DataEngineTypeV1,
+		TestInstanceManagerImage,
+		false,
+	)
+	im, err = lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), im, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = imIndexer.Add(im)
+	c.Assert(err, IsNil)
+
+	v := newVolume(TestVolumeName, 1)
+	v.Spec.DataEngine = longhorn.DataEngineTypeV1
+	v.Spec.DataLocality = longhorn.DataLocalityStrictLocal
+	v.Spec.NodeID = TestNode1
+	v.Status.CurrentNodeID = TestNode1
+	v.Status.CurrentImage = TestEngineImage
+	v.Status.State = longhorn.VolumeStateAttached
+	v, err = lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), v, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = vIndexer.Add(v)
+	c.Assert(err, IsNil)
+
+	e := newEngineForVolume(v)
+	e.Spec.NodeID = TestNode1
+	e, err = lhClient.LonghornV1beta2().Engines(TestNamespace).Create(context.TODO(), e, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+
+	replica := newReplicaForVolume(v, e, TestNode1, TestDiskID1)
+	replica.Spec.HardNodeAffinity = TestNode1
+	replica.Spec.HealthyAt = TestTimeNow
+	replica.Spec.EvictionRequested = true
+	replica, err = lhClient.LonghornV1beta2().Replicas(TestNamespace).Create(context.TODO(), replica, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = rIndexer.Add(replica)
+	c.Assert(err, IsNil)
+
+	e.Spec.ReplicaAddressMap = map[string]string{replica.Name: TestIP1}
+	e.Status.CurrentReplicaAddressMap = map[string]string{replica.Name: TestIP1}
+	e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{replica.Name: longhorn.ReplicaModeRW}
+	err = eIndexer.Add(e)
+	c.Assert(err, IsNil)
+
+	// Node 1 has a second, empty disk the replica can move to.
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	disk1Spec := node.Spec.Disks[TestDiskID1]
+	disk1Spec.EvictionRequested = true
+	node.Spec.Disks[TestDiskID1] = disk1Spec
+	node.Status.DiskStatus[TestDiskID1].StorageScheduled = TestVolumeSize
+	node.Status.DiskStatus[TestDiskID1].ScheduledReplica = map[string]int64{replica.Name: TestVolumeSize}
+	node.Spec.Disks[TestDiskID2] = longhorn.DiskSpec{
+		Type:            longhorn.DiskTypeFilesystem,
+		Path:            testDiskPath2,
+		DiskDriver:      longhorn.DiskDriverNone,
+		AllowScheduling: true,
+	}
+	disk2Status := *node.Status.DiskStatus[TestDiskID1]
+	disk2Status.StorageScheduled = 0
+	disk2Status.ScheduledReplica = nil
+	disk2Status.DiskUUID = TestDiskID2
+	disk2Status.DiskPath = testDiskPath2
+	node.Status.DiskStatus[TestDiskID2] = &disk2Status
+	node, err = lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), node, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = nIndexer.Add(node)
+	c.Assert(err, IsNil)
+
+	kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse,
+		corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+	kubeNode, err = kubeClient.CoreV1().Nodes().Create(context.TODO(), kubeNode, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = knIndexer.Add(kubeNode)
+	c.Assert(err, IsNil)
+
+	rs := map[string]*longhorn.Replica{replica.Name: replica}
+
+	err = vc.EvictReplicas(v, e, rs, 1)
+	c.Assert(err, IsNil)
+	c.Assert(len(rs), Equals, 2, Commentf("no replacement replica was created for the evicting replica"))
+
+	var newReplica *longhorn.Replica
+	for name, r := range rs {
+		if name != replica.Name {
+			newReplica = r
+		}
+	}
+	c.Assert(newReplica, NotNil)
+
+	// ReconcileVolumeState sets this before scheduling a strict-local replica.
+	newReplica.Spec.HardNodeAffinity = v.Spec.NodeID
+	scheduledReplica, errs := vc.scheduler.ScheduleReplica(newReplica, rs, v)
+	c.Assert(scheduledReplica, NotNil, Commentf("failed to schedule replacement replica: %v", errs))
+	c.Assert(scheduledReplica.Spec.NodeID, Equals, TestNode1)
+	c.Assert(scheduledReplica.Spec.DiskID, Equals, TestDiskID2)
+}
+
+func (s *TestSuite) TestCleanupFailedToScheduleReplicasRemovesStrictLocalStray(c *C) {
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	testCases := map[string]struct {
+		hasHealthyReplica bool
+		expectStrayKept   bool
+	}{
+		"healthy replica exists": {
+			hasHealthyReplica: true,
+			expectStrayKept:   false,
+		},
+		"no healthy replica": {
+			hasHealthyReplica: false,
+			expectStrayKept:   true,
+		},
+	}
+
+	for name, tc := range testCases {
+		v := newVolume(TestVolumeName, 1)
+		v.Spec.DataEngine = longhorn.DataEngineTypeV1
+		v.Spec.DataLocality = longhorn.DataLocalityStrictLocal
+		v.Spec.NodeID = TestNode1
+		v.Status.CurrentNodeID = TestNode1
+
+		e := newEngineForVolume(v)
+
+		localReplica := newReplicaForVolume(v, e, TestNode1, TestDiskID1)
+		localReplica.Namespace = TestNamespace
+		localReplica.Spec.HardNodeAffinity = TestNode1
+		if tc.hasHealthyReplica {
+			localReplica.Spec.HealthyAt = TestTimeNow
+		} else {
+			setReplicaFailedAt(localReplica, TestTimeNow)
+		}
+
+		strayReplica := newReplicaForVolume(v, e, "", "")
+		strayReplica.Namespace = TestNamespace
+		strayReplica.Spec.HardNodeAffinity = TestNode1
+
+		lhClient := lhfake.NewSimpleClientset(localReplica, strayReplica) // nolint: staticcheck
+		kubeClient := fake.NewSimpleClientset()                           // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset()        // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		vc := &VolumeController{
+			baseController: newBaseController("test-volume", logrus.StandardLogger()),
+			ds:             datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories),
+			eventRecorder:  record.NewFakeRecorder(10),
+			nowHandler:     getTestNow,
+		}
+
+		rs := map[string]*longhorn.Replica{
+			localReplica.Name: localReplica,
+			strayReplica.Name: strayReplica,
+		}
+
+		err := vc.cleanupFailedToScheduleReplicas(v, rs)
+		c.Assert(err, IsNil, Commentf(name))
+
+		_, strayKept := rs[strayReplica.Name]
+		c.Assert(strayKept, Equals, tc.expectStrayKept, Commentf(name))
+		c.Assert(rs[localReplica.Name], NotNil, Commentf(name))
+	}
+}
+
+func (s *TestSuite) TestReconcileEngineReplicaStateSkipsAutoBalanceForStrictLocalVolume(c *C) {
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	nIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+	eiIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineImages().Informer().GetIndexer()
+	sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	knIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+
+	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+
+	for name, value := range map[types.SettingName]string{
+		types.SettingNameDefaultEngineImage:          TestEngineImage,
+		types.SettingNameDefaultInstanceManagerImage: TestInstanceManagerImage,
+	} {
+		setting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(),
+			initSettingsNameValue(string(name), value), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		err = sIndexer.Add(setting)
+		c.Assert(err, IsNil)
+	}
+
+	engineImage := newEngineImage(TestEngineImage, longhorn.EngineImageStateDeployed)
+	engineImage.Status.NodeDeploymentMap = map[string]bool{TestNode1: true, TestNode2: true}
+	engineImage, err = lhClient.LonghornV1beta2().EngineImages(TestNamespace).Create(context.TODO(), engineImage, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = eiIndexer.Add(engineImage)
+	c.Assert(err, IsNil)
+
+	imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning,
+		TestNode2, TestNode2, TestIP2,
+		map[string]longhorn.InstanceProcess{},
+		map[string]longhorn.InstanceProcess{},
+		map[string]longhorn.InstanceProcess{},
+		longhorn.DataEngineTypeV1,
+		TestInstanceManagerImage,
+		false,
+	)
+	im, err = lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), im, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = imIndexer.Add(im)
+	c.Assert(err, IsNil)
+
+	// Node 1 is cordoned, node 2 is where auto-balance would want another replica.
+	for _, nodeID := range []string{TestNode1, TestNode2} {
+		cordoned := nodeID == TestNode1
+
+		node := newNode(nodeID, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		if cordoned {
+			node.Status.Conditions = types.SetCondition(node.Status.Conditions, longhorn.NodeConditionTypeSchedulable,
+				longhorn.ConditionStatusFalse, longhorn.NodeConditionReasonKubernetesNodeCordoned, "")
+		}
+		node, err = lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), node, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		err = nIndexer.Add(node)
+		c.Assert(err, IsNil)
+
+		kubeNode := newKubernetesNode(nodeID, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse,
+			corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		kubeNode.Spec.Unschedulable = cordoned
+		kubeNode, err = kubeClient.CoreV1().Nodes().Create(context.TODO(), kubeNode, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		err = knIndexer.Add(kubeNode)
+		c.Assert(err, IsNil)
+	}
+
+	testCases := map[string]struct {
+		dataLocality    longhorn.DataLocality
+		expectedReplica int
+	}{
+		"strict-local": {
+			dataLocality:    longhorn.DataLocalityStrictLocal,
+			expectedReplica: 1,
+		},
+		// Makes sure the fixture does trigger auto-balance.
+		"disabled": {
+			dataLocality:    longhorn.DataLocalityDisabled,
+			expectedReplica: 2,
+		},
+	}
+
+	for name, tc := range testCases {
+		v := newVolume(TestVolumeName, 1)
+		v.Spec.DataEngine = longhorn.DataEngineTypeV1
+		v.Spec.DataLocality = tc.dataLocality
+		v.Spec.ReplicaAutoBalance = longhorn.ReplicaAutoBalanceBestEffort
+		v.Spec.NodeID = TestNode1
+		v.Status.CurrentNodeID = TestNode1
+		v.Status.CurrentImage = TestEngineImage
+		v.Status.State = longhorn.VolumeStateAttached
+		v.Status.Robustness = longhorn.VolumeRobustnessHealthy
+
+		e := newEngineForVolume(v)
+		e.Spec.NodeID = TestNode1
+		e.Status.CurrentState = longhorn.InstanceStateRunning
+
+		r := newReplicaForVolume(v, e, TestNode1, TestDiskID1)
+		r.Spec.HealthyAt = TestTimeNow
+		// Auto-balance only counts a replica on a cordoned node while it is running.
+		r.Status.CurrentState = longhorn.InstanceStateStopped
+		if tc.dataLocality == longhorn.DataLocalityStrictLocal {
+			r.Spec.HardNodeAffinity = TestNode1
+		}
+
+		e.Spec.ReplicaAddressMap = map[string]string{r.Name: TestIP1}
+		e.Status.CurrentReplicaAddressMap = map[string]string{r.Name: TestIP1}
+		e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{r.Name: longhorn.ReplicaModeRW}
+		e.Status.ReplicaTransitionTimeMap = map[string]string{r.Name: TestTimeNow}
+
+		es := map[string]*longhorn.Engine{e.Name: e}
+		rs := map[string]*longhorn.Replica{r.Name: r}
+
+		err = vc.ReconcileEngineReplicaState(v, es, rs)
+		c.Assert(err, IsNil, Commentf(name))
+		c.Assert(rs, HasLen, tc.expectedReplica, Commentf(name))
+	}
+}
+
+// Moving a strict-local replica off a disk under pressure stays on its node, so auto-balance must still do it.
+func (s *TestSuite) TestReconcileEngineReplicaStateAutoBalancesStrictLocalVolumeUnderDiskPressure(c *C) {
+	const testDiskPath2 = TestDefaultDataPath + "-2"
+
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	nIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+	eiIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineImages().Informer().GetIndexer()
+	imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+	sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	knIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+
+	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+
+	for name, value := range map[types.SettingName]string{
+		types.SettingNameDefaultEngineImage:                       TestEngineImage,
+		types.SettingNameDefaultInstanceManagerImage:              TestInstanceManagerImage,
+		types.SettingNameReplicaAutoBalanceDiskPressurePercentage: "80",
+	} {
+		setting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(),
+			initSettingsNameValue(string(name), value), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		err = sIndexer.Add(setting)
+		c.Assert(err, IsNil)
+	}
+
+	engineImage := newEngineImage(TestEngineImage, longhorn.EngineImageStateDeployed)
+	engineImage.Status.NodeDeploymentMap = map[string]bool{TestNode1: true}
+	engineImage, err = lhClient.LonghornV1beta2().EngineImages(TestNamespace).Create(context.TODO(), engineImage, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = eiIndexer.Add(engineImage)
+	c.Assert(err, IsNil)
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning,
+		TestOwnerID1, TestNode1, TestIP1,
+		map[string]longhorn.InstanceProcess{},
+		map[string]longhorn.InstanceProcess{},
+		map[string]longhorn.InstanceProcess{},
+		longhorn.DataEngineTypeV1,
+		TestInstanceManagerImage,
+		false,
+	)
+	im, err = lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), im, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = imIndexer.Add(im)
+	c.Assert(err, IsNil)
+
+	v := newVolume(TestVolumeName, 1)
+	v.Spec.DataEngine = longhorn.DataEngineTypeV1
+	v.Spec.DataLocality = longhorn.DataLocalityStrictLocal
+	v.Spec.ReplicaAutoBalance = longhorn.ReplicaAutoBalanceBestEffort
+	v.Spec.NodeID = TestNode1
+	v.Status.CurrentNodeID = TestNode1
+	v.Status.CurrentImage = TestEngineImage
+	v.Status.State = longhorn.VolumeStateAttached
+	v.Status.Robustness = longhorn.VolumeRobustnessHealthy
+
+	e := newEngineForVolume(v)
+	e.Spec.NodeID = TestNode1
+	e.Status.CurrentState = longhorn.InstanceStateRunning
+
+	r := newReplicaForVolume(v, e, TestNode1, TestDiskID1)
+	r.Spec.HealthyAt = TestTimeNow
+	r.Spec.HardNodeAffinity = TestNode1
+	r.Status.CurrentState = longhorn.InstanceStateRunning
+
+	e.Spec.ReplicaAddressMap = map[string]string{r.Name: TestIP1}
+	e.Status.CurrentReplicaAddressMap = map[string]string{r.Name: TestIP1}
+	e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{r.Name: longhorn.ReplicaModeRW}
+	e.Status.ReplicaTransitionTimeMap = map[string]string{r.Name: TestTimeNow}
+
+	// Disk 1 holds the replica and is under pressure, disk 2 on the same node has room for it.
+	node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	node.Status.DiskStatus[TestDiskID1].StorageAvailable = TestDiskSize / 10
+	node.Status.DiskStatus[TestDiskID1].StorageScheduled = TestVolumeSize
+	node.Status.DiskStatus[TestDiskID1].ScheduledReplica = map[string]int64{r.Name: TestVolumeSize}
+	node.Spec.Disks[TestDiskID2] = longhorn.DiskSpec{
+		Type:            longhorn.DiskTypeFilesystem,
+		Path:            testDiskPath2,
+		DiskDriver:      longhorn.DiskDriverNone,
+		AllowScheduling: true,
+	}
+	disk2Status := node.Status.DiskStatus[TestDiskID1].DeepCopy()
+	disk2Status.StorageAvailable = TestDiskAvailableSize
+	disk2Status.StorageScheduled = 0
+	disk2Status.ScheduledReplica = nil
+	disk2Status.DiskUUID = TestDiskID2
+	disk2Status.DiskPath = testDiskPath2
+	node.Status.DiskStatus[TestDiskID2] = disk2Status
+	node, err = lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), node, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = nIndexer.Add(node)
+	c.Assert(err, IsNil)
+
+	kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse,
+		corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+	kubeNode, err = kubeClient.CoreV1().Nodes().Create(context.TODO(), kubeNode, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	err = knIndexer.Add(kubeNode)
+	c.Assert(err, IsNil)
+
+	es := map[string]*longhorn.Engine{e.Name: e}
+	rs := map[string]*longhorn.Replica{r.Name: r}
+
+	err = vc.ReconcileEngineReplicaState(v, es, rs)
+	c.Assert(err, IsNil)
+	c.Assert(rs, HasLen, 2)
+	for name, replica := range rs {
+		if name == r.Name {
+			continue
+		}
+		c.Assert(replica.Spec.HardNodeAffinity, Equals, TestNode1)
+	}
+}
+
 // setupReplenishReplicasTestInfra builds a degraded 2-replica volume whose replica on TestNode1 has
 // failed with the given rebuild failure reason and is still within the volume controller reuse backoff.
 func setupReplenishReplicasTestInfra(c *C, rebuildFailedReason string) (
@@ -2959,6 +3616,74 @@ func (s *TestSuite) TestCleanupAutoBalancedReplicasSkipsUnstableNodeIfItWorsensB
 	c.Assert(counts[TestNode1], Equals, 2)
 	c.Assert(counts[TestNode2], Equals, 2)
 	c.Assert(counts[testNode3], Equals, 2)
+}
+
+func (s *TestSuite) TestCleanupReplicaInNotReadyEnvSkipsReplicaWithoutInstanceManager(c *C) {
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	volume := newVolume(TestVolumeName, 3)
+	volume.Spec.DataEngine = longhorn.DataEngineTypeV1
+	volume.Status.State = longhorn.VolumeStateAttached
+
+	engine := newEngineForVolume(volume)
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning,
+		TestNode1, TestNode1, TestIP1, nil, nil, nil, longhorn.DataEngineTypeV1, TestInstanceManagerImage, false)
+
+	replicas := map[string]*longhorn.Replica{}
+	for i := 0; i < 2; i++ {
+		replica := newReplicaForVolume(volume, engine, TestNode1, TestDiskID1)
+		replica.Namespace = TestNamespace
+		replica.Spec.HealthyAt = TestTimeNow
+		replica.Status.CurrentState = longhorn.InstanceStateRunning
+		replica.Status.InstanceManagerName = im.Name
+		replicas[replica.Name] = replica
+	}
+	stoppedReplica := newReplicaForVolume(volume, engine, TestNode2, TestDiskID1)
+	stoppedReplica.Namespace = TestNamespace
+	stoppedReplica.Spec.FailedAt = TestTimeNow
+	stoppedReplica.Status.CurrentState = longhorn.InstanceStateStopped
+	stoppedReplica.Status.InstanceManagerName = ""
+	replicas[stoppedReplica.Name] = stoppedReplica
+
+	longhornNodes := []*longhorn.Node{
+		newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+		newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+	}
+
+	lhObjects := []runtime.Object{volume, engine, im}
+	for _, node := range longhornNodes {
+		lhObjects = append(lhObjects, node)
+	}
+	for _, replica := range replicas {
+		lhObjects = append(lhObjects, replica)
+	}
+
+	lhClient := lhfake.NewSimpleClientset(lhObjects...) // nolint: staticcheck
+	kubeClient := fake.NewSimpleClientset()
+	extensionsClient := apiextensionsfake.NewSimpleClientset()
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	for _, node := range longhornNodes {
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(node), IsNil)
+	}
+	c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+	vc := &VolumeController{
+		baseController: newBaseController("test-volume", logrus.StandardLogger()),
+		ds:             ds,
+		eventRecorder:  record.NewFakeRecorder(10),
+		nowHandler:     getTestNow,
+	}
+
+	cleaned, err := vc.cleanupReplicaInNotReadyEnv(volume, replicas)
+	c.Assert(err, IsNil)
+	c.Assert(cleaned, Equals, false)
+	c.Assert(replicas, HasLen, 3)
 }
 
 func (s *TestSuite) TestIsV2EngineSwitchoverInProgress(c *C) {
@@ -3397,6 +4122,63 @@ func (s *TestSuite) TestEngineSwitchoverTransitionWindowDoesNotRejectMismatch(c 
 
 	c.Assert(switchoverInProgress, Equals, true)
 	c.Assert(shouldRejectEngineNodeMismatch(v, e, switchoverInProgress), Equals, false)
+}
+
+func (s *TestSuite) TestCheckReplicaDiskPressuredSchedulableCandidatesSkipUnhealthyDisk(c *C) {
+	testCases := map[string]struct {
+		targetDiskState longhorn.HealthDataHealthStatus
+		expectCandidate bool
+	}{
+		"healthy target disk is a candidate": {
+			targetDiskState: longhorn.HealthDataStatusPassed,
+			expectCandidate: true,
+		},
+		"unhealthy target disk is skipped": {
+			targetDiskState: longhorn.HealthDataStatusFailed,
+			expectCandidate: false,
+		},
+	}
+
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		nIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+		sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+
+		vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+		c.Assert(err, IsNil)
+
+		setting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(),
+			initSettingsNameValue(string(types.SettingNameReplicaAutoBalanceDiskPressurePercentage), "90"), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(sIndexer.Add(setting), IsNil)
+
+		v := newVolume(TestVolumeName, 1)
+		r := newReplicaForVolume(v, newEngineForVolume(v), TestNode1, TestDiskID1)
+
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		node.Status.DiskStatus[TestDiskID1].ScheduledReplica = map[string]int64{r.Name: v.Spec.Size}
+		node.Spec.Disks[TestDiskID2] = node.Spec.Disks[TestDiskID1]
+		targetDiskStatus := node.Status.DiskStatus[TestDiskID1].DeepCopy()
+		targetDiskStatus.DiskUUID = TestDiskID2
+		targetDiskStatus.ScheduledReplica = map[string]int64{}
+		targetDiskStatus.HealthData = map[string]longhorn.HealthData{
+			"sda": {Source: longhorn.HealthDataSourceSMART, HealthStatus: tc.targetDiskState},
+		}
+		node.Status.DiskStatus[TestDiskID2] = targetDiskStatus
+		c.Assert(nIndexer.Add(node), IsNil)
+
+		err = vc.checkReplicaDiskPressuredSchedulableCandidates(v, r)
+		if tc.expectCandidate {
+			c.Assert(err, IsNil, Commentf("scenario: %s", name))
+		} else {
+			c.Assert(err, ErrorMatches, "no reschedulable candidates found for replica in disk pressure", Commentf("scenario: %s", name))
+		}
+	}
 }
 
 func newVolume(name string, replicaCount int) *longhorn.Volume {
@@ -3895,5 +4677,897 @@ func (s *TestSuite) runTestCases(c *C, testCases map[string]*VolumeTestCase) {
 				c.Assert(retR.Status, DeepEquals, tc.expectReplicas[retR.Name].Status)
 			}
 		}
+	}
+}
+
+// delayRecordingQueue records the items added with a delay instead of adding them.
+type delayRecordingQueue struct {
+	workqueue.TypedRateLimitingInterface[any]
+	delayed map[any]time.Duration
+}
+
+func (q *delayRecordingQueue) AddAfter(item any, duration time.Duration) {
+	q.delayed[item] = duration
+}
+
+func (s *TestSuite) TestReplicaAutoBalanceWithUnavailableManager(c *C) {
+	const testNode3 = "test-node-name-3"
+
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	now, err := util.ParseTime(TestTimeNow)
+	c.Assert(err, IsNil)
+	recently := now.Add(-30 * time.Second).Format(time.RFC3339)
+	atTolerance := now.Add(-AutoBalanceManagerUnavailableTolerance).Format(time.RFC3339)
+	longAgo := now.Add(-AutoBalanceManagerUnavailableTolerance - time.Second).Format(time.RFC3339)
+
+	testCases := []struct {
+		name            string
+		autoBalance     longhorn.ReplicaAutoBalance
+		readyStatus     longhorn.ConditionStatus
+		readyReason     string
+		transitionTime  string
+		replicaMode     longhorn.ReplicaMode
+		replicaFailed   bool
+		expectedReplica int
+		expectedRequeue bool
+	}{
+		{
+			name:            "all nodes ready, replicas are balanced",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusTrue,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 0,
+		},
+		{
+			name:            "auto-balance disabled, the manager pod was down recently",
+			autoBalance:     longhorn.ReplicaAutoBalanceDisabled,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 0,
+		},
+		{
+			name:            "least-effort waits while the manager pod was down recently",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 0,
+			expectedRequeue: true,
+		},
+		{
+			name:            "best-effort waits while the manager pod was down recently",
+			autoBalance:     longhorn.ReplicaAutoBalanceBestEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 0,
+			expectedRequeue: true,
+		},
+		{
+			name:            "best-effort resumes auto-balance when the manager pod is down for longer than the tolerance",
+			autoBalance:     longhorn.ReplicaAutoBalanceBestEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  longAgo,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 1,
+		},
+		{
+			name:            "waits while the manager pod was missing recently",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodMissing),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 0,
+			expectedRequeue: true,
+		},
+		{
+			name:            "waits while the manager pod is down for exactly the tolerance",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  atTolerance,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 0,
+			expectedRequeue: true,
+		},
+		{
+			name:            "rebalances when the manager pod is down for longer than the tolerance",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  longAgo,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 1,
+		},
+		{
+			name:            "rebalances when the Kubernetes node is not ready",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonKubernetesNodeNotReady),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 1,
+		},
+		{
+			name:            "rebalances when the Kubernetes node has pressure",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonKubernetesNodePressure),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 1,
+		},
+		{
+			name:            "rebalances when the engine does not report the replica as RW",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeWO,
+			expectedReplica: 1,
+		},
+		{
+			name:            "replenishes a failed replica while the manager pod is down",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  recently,
+			replicaMode:     longhorn.ReplicaModeERR,
+			replicaFailed:   true,
+			expectedReplica: 1,
+		},
+		{
+			name:            "rebalances when the transition time cannot be parsed",
+			autoBalance:     longhorn.ReplicaAutoBalanceLeastEffort,
+			readyStatus:     longhorn.ConditionStatusFalse,
+			readyReason:     string(longhorn.NodeConditionReasonManagerPodDown),
+			transitionTime:  "",
+			replicaMode:     longhorn.ReplicaModeRW,
+			expectedReplica: 1,
+		},
+	}
+
+	for _, tc := range testCases {
+		fmt.Printf("testing %v\n", tc.name)
+
+		volume := newVolume(TestVolumeName, 2)
+		volume.Spec.ReplicaAutoBalance = tc.autoBalance
+		volume.Status.State = longhorn.VolumeStateAttached
+		volume.Status.Robustness = longhorn.VolumeRobustnessHealthy
+		volume.Status.CurrentImage = TestEngineImage
+
+		engineImage := newEngineImage(TestEngineImage, longhorn.EngineImageStateDeployed)
+		engineImage.Status.NodeDeploymentMap = map[string]bool{TestNode1: true, TestNode2: true, testNode3: true}
+
+		engine := newEngineForVolume(volume)
+		engine.Spec.NodeID = TestNode1
+		engine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{}
+
+		replicas := map[string]*longhorn.Replica{}
+		for _, nodeID := range []string{TestNode1, TestNode2} {
+			replica := newReplicaForVolume(volume, engine, nodeID, TestDiskID1)
+			replica.Spec.HealthyAt = TestTimeNow
+			replica.Status.CurrentState = longhorn.InstanceStateRunning
+			replicas[replica.Name] = replica
+			engine.Status.ReplicaModeMap[replica.Name] = longhorn.ReplicaModeRW
+			if nodeID == TestNode2 {
+				engine.Status.ReplicaModeMap[replica.Name] = tc.replicaMode
+				if tc.replicaFailed {
+					replica.Spec.FailedAt = TestTimeNow
+				}
+			}
+		}
+
+		node2 := newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		node2.Status.Conditions = types.SetCondition(node2.Status.Conditions, longhorn.NodeConditionTypeReady, tc.readyStatus, tc.readyReason, "")
+		for i := range node2.Status.Conditions {
+			if node2.Status.Conditions[i].Type == longhorn.NodeConditionTypeReady {
+				node2.Status.Conditions[i].LastTransitionTime = tc.transitionTime
+			}
+		}
+		longhornNodes := []*longhorn.Node{
+			newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+			node2,
+			newNode(testNode3, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+		}
+		kubeNodes := []*corev1.Node{
+			newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue),
+			newKubernetesNode(TestNode2, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue),
+			newKubernetesNode(testNode3, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue),
+		}
+
+		lhObjects := []runtime.Object{volume, engine, engineImage}
+		for _, node := range longhornNodes {
+			lhObjects = append(lhObjects, node)
+		}
+		for _, replica := range replicas {
+			lhObjects = append(lhObjects, replica)
+		}
+		kubeObjects := []runtime.Object{}
+		for _, node := range kubeNodes {
+			kubeObjects = append(kubeObjects, node)
+		}
+
+		lhClient := lhfake.NewSimpleClientset(lhObjects...) // nolint: staticcheck
+		kubeClient := fake.NewSimpleClientset(kubeObjects...)
+		extensionsClient := apiextensionsfake.NewSimpleClientset()
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		for _, node := range longhornNodes {
+			c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(node), IsNil)
+		}
+		for _, node := range kubeNodes {
+			c.Assert(informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(node), IsNil)
+		}
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineImages().Informer().GetIndexer().Add(engineImage), IsNil)
+
+		ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+		queue := &delayRecordingQueue{
+			TypedRateLimitingInterface: workqueue.NewTypedRateLimitingQueue[any](workqueue.DefaultTypedControllerRateLimiter[any]()),
+			delayed:                    map[any]time.Duration{},
+		}
+		vc := &VolumeController{
+			baseController: newBaseControllerWithQueue("test-volume", logrus.StandardLogger(), queue),
+			ds:             ds,
+			eventRecorder:  record.NewFakeRecorder(10),
+			scheduler:      scheduler.NewReplicaScheduler(ds),
+			nowHandler:     getTestNow,
+		}
+
+		count, _ := vc.getReplenishReplicasCount(volume, replicas, engine)
+		queue.ShutDown()
+		c.Assert(count, Equals, tc.expectedReplica, Commentf("%v", tc.name))
+		if tc.expectedRequeue {
+			key, err := controller.KeyFunc(volume)
+			c.Assert(err, IsNil)
+			c.Assert(queue.delayed, DeepEquals, map[any]time.Duration{key: 30 * time.Second}, Commentf("%v", tc.name))
+		} else {
+			c.Assert(queue.delayed, HasLen, 0, Commentf("%v", tc.name))
+		}
+	}
+}
+
+func (s *TestSuite) TestReplicaAutoBalanceBestEffortZone(c *C) {
+	const (
+		zone1 = "zone-1"
+		zone2 = "zone-2"
+		zone3 = "zone-3"
+	)
+	zone1Nodes := []string{"zone-1-node-1", "zone-1-node-2", "zone-1-node-3", "zone-1-node-4"}
+	zone2Nodes := []string{"zone-2-node-1", "zone-2-node-2", "zone-2-node-3", "zone-2-node-4"}
+	zone3Nodes := []string{"zone-3-node-1", "zone-3-node-2"}
+	engineNode := zone1Nodes[0]
+
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	testCases := []struct {
+		name                  string
+		numberOfReplicas      int
+		replicaNodes          []string
+		failedReplicaNodes    []string
+		downNodes             []string
+		nodeSelector          []string
+		taggedNodes           []string
+		diskSelector          []string
+		diskTaggedNodes       []string
+		secondDiskTaggedNodes []string
+		withZone3             bool
+		softAntiAffinity      bool
+		topologyRegion        string
+		nodeRegions           map[string]string
+		expectedCount         int
+		expectedAffinityIn    []string
+	}{
+		{
+			name:               "3+1 adds a replica in the zone with fewer replicas",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			expectedCount:      1,
+			expectedAffinityIn: zone2Nodes[1:],
+		},
+		{
+			name:               "1+3 adds a replica in the engine zone when it has fewer replicas",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone2Nodes[0], zone2Nodes[1], zone2Nodes[2]},
+			expectedCount:      1,
+			expectedAffinityIn: zone1Nodes[1:],
+		},
+		{
+			name:             "2+2 is balanced",
+			numberOfReplicas: 4,
+			replicaNodes:     []string{zone1Nodes[0], zone1Nodes[1], zone2Nodes[0], zone2Nodes[1]},
+			expectedCount:    0,
+		},
+		{
+			name:             "2+1 is balanced",
+			numberOfReplicas: 3,
+			replicaNodes:     []string{zone1Nodes[0], zone1Nodes[1], zone2Nodes[0]},
+			expectedCount:    0,
+		},
+		{
+			name:               "3+1 reuses a failed replica when the target zone has no free node",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			failedReplicaNodes: zone2Nodes[1:],
+			expectedCount:      1,
+			expectedAffinityIn: zone2Nodes[1:],
+		},
+		{
+			name:               "3+1 waits while the failed replicas in the target zone are not reusable",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			failedReplicaNodes: zone2Nodes[1:],
+			downNodes:          zone2Nodes[1:],
+			expectedCount:      0,
+		},
+		{
+			name:               "3+1 only picks a target-zone node that matches the volume node selector",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			nodeSelector:       []string{"ssd"},
+			taggedNodes:        []string{zone2Nodes[2]},
+			expectedCount:      1,
+			expectedAffinityIn: []string{zone2Nodes[2]},
+		},
+		{
+			name:               "3+1+1 adds a replica in either of the tied smaller zones",
+			numberOfReplicas:   5,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0], zone3Nodes[0]},
+			withZone3:          true,
+			expectedCount:      1,
+			expectedAffinityIn: []string{zone2Nodes[1], zone2Nodes[2], zone2Nodes[3], zone3Nodes[1]},
+		},
+		{
+			name:               "3+1 does not reuse a failed replica on the node that already runs one",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			failedReplicaNodes: []string{zone2Nodes[0]},
+			downNodes:          zone2Nodes[1:],
+			softAntiAffinity:   true,
+			expectedCount:      0,
+		},
+		{
+			name:               "3+1 does not reuse a failed replica outside the topology requirement",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			failedReplicaNodes: []string{zone2Nodes[1]},
+			downNodes:          zone2Nodes[2:],
+			topologyRegion:     "region-a",
+			nodeRegions:        map[string]string{zone2Nodes[1]: "region-b"},
+			expectedCount:      0,
+		},
+		{
+			name:               "3+1 reuses a failed replica when the free target-zone nodes have no disk matching the disk selector",
+			numberOfReplicas:   4,
+			replicaNodes:       []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			failedReplicaNodes: []string{zone2Nodes[1]},
+			diskSelector:       []string{"ssd"},
+			diskTaggedNodes:    append(append([]string{}, zone1Nodes...), zone2Nodes[0], zone2Nodes[1]),
+			expectedCount:      1,
+			expectedAffinityIn: []string{zone2Nodes[1]},
+		},
+		{
+			name:                  "3+1 places a new replica on another disk of a node whose failed replica sits on a disk not matching the disk selector",
+			numberOfReplicas:      4,
+			replicaNodes:          []string{zone1Nodes[0], zone1Nodes[1], zone1Nodes[2], zone2Nodes[0]},
+			failedReplicaNodes:    []string{zone2Nodes[1]},
+			downNodes:             zone2Nodes[2:],
+			softAntiAffinity:      true,
+			diskSelector:          []string{"ssd"},
+			diskTaggedNodes:       append(append([]string{}, zone1Nodes...), zone2Nodes[0]),
+			secondDiskTaggedNodes: []string{zone2Nodes[1]},
+			expectedCount:         1,
+			expectedAffinityIn:    []string{zone2Nodes[1]},
+		},
+	}
+
+	for _, tc := range testCases {
+		fmt.Printf("testing %v\n", tc.name)
+
+		volume := newVolume(TestVolumeName, tc.numberOfReplicas)
+		volume.Spec.ReplicaAutoBalance = longhorn.ReplicaAutoBalanceBestEffort
+		volume.Status.State = longhorn.VolumeStateAttached
+		volume.Status.Robustness = longhorn.VolumeRobustnessHealthy
+		volume.Status.CurrentImage = TestEngineImage
+		volume.Spec.NodeSelector = tc.nodeSelector
+		volume.Spec.DiskSelector = tc.diskSelector
+		if tc.topologyRegion != "" {
+			volume.Spec.TopologyRequirement = []longhorn.VolumeTopologyTerm{{Zone: zone2, Region: tc.topologyRegion}}
+		}
+
+		engineImage := newEngineImage(TestEngineImage, longhorn.EngineImageStateDeployed)
+		engineImage.Status.NodeDeploymentMap = map[string]bool{}
+
+		engine := newEngineForVolume(volume)
+		engine.Spec.NodeID = engineNode
+		engine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{}
+
+		replicas := map[string]*longhorn.Replica{}
+		for _, nodeID := range tc.replicaNodes {
+			replica := newReplicaForVolume(volume, engine, nodeID, TestDiskID1)
+			replica.Spec.HealthyAt = TestTimeNow
+			replica.Status.CurrentState = longhorn.InstanceStateRunning
+			replicas[replica.Name] = replica
+			engine.Status.ReplicaModeMap[replica.Name] = longhorn.ReplicaModeRW
+		}
+		for _, nodeID := range tc.failedReplicaNodes {
+			replica := newReplicaForVolume(volume, engine, nodeID, TestDiskID1)
+			replica.Spec.HealthyAt = TestTimeNow
+			replica.Spec.FailedAt = TestTimeNow
+			replica.Status.CurrentState = longhorn.InstanceStateStopped
+			replicas[replica.Name] = replica
+		}
+
+		longhornNodes := []*longhorn.Node{}
+		kubeNodes := []*corev1.Node{}
+		instanceManagers := []*longhorn.InstanceManager{}
+		zoneNodes := map[string][]string{zone1: zone1Nodes, zone2: zone2Nodes}
+		if tc.withZone3 {
+			zoneNodes[zone3] = zone3Nodes
+		}
+		for zone, nodeNames := range zoneNodes {
+			for _, nodeName := range nodeNames {
+				status := longhorn.ConditionStatusTrue
+				if util.Contains(tc.downNodes, nodeName) {
+					status = longhorn.ConditionStatusFalse
+				}
+				node := newNode(nodeName, TestNamespace, true, status, "")
+				node.Status.Zone = zone
+				node.Status.Region = tc.topologyRegion
+				if region, ok := tc.nodeRegions[nodeName]; ok {
+					node.Status.Region = region
+				}
+				if util.Contains(tc.taggedNodes, nodeName) {
+					node.Spec.Tags = tc.nodeSelector
+				}
+				if util.Contains(tc.diskTaggedNodes, nodeName) {
+					disk := node.Spec.Disks[TestDiskID1]
+					disk.Tags = tc.diskSelector
+					node.Spec.Disks[TestDiskID1] = disk
+				}
+				if util.Contains(tc.secondDiskTaggedNodes, nodeName) {
+					disk := node.Spec.Disks[TestDiskID1]
+					disk.Tags = tc.diskSelector
+					node.Spec.Disks[TestDiskID2] = disk
+					diskStatus := node.Status.DiskStatus[TestDiskID1].DeepCopy()
+					diskStatus.DiskUUID = TestDiskID2
+					node.Status.DiskStatus[TestDiskID2] = diskStatus
+				}
+				longhornNodes = append(longhornNodes, node)
+				kubeNodes = append(kubeNodes, newKubernetesNode(nodeName, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue))
+				engineImage.Status.NodeDeploymentMap[nodeName] = true
+				instanceManagers = append(instanceManagers, newInstanceManager(TestInstanceManagerName+"-"+nodeName,
+					longhorn.InstanceManagerStateRunning, nodeName, nodeName, TestIP1,
+					map[string]longhorn.InstanceProcess{}, map[string]longhorn.InstanceProcess{}, map[string]longhorn.InstanceProcess{},
+					longhorn.DataEngineTypeV1, TestInstanceManagerImage, false))
+			}
+		}
+		settings := []*longhorn.Setting{
+			initSettingsNameValue(string(types.SettingNameDefaultInstanceManagerImage), TestInstanceManagerImage),
+		}
+		if tc.softAntiAffinity {
+			settings = append(settings, initSettingsNameValue(string(types.SettingNameReplicaSoftAntiAffinity), "true"))
+		}
+		for _, setting := range settings {
+			setting.Namespace = TestNamespace
+		}
+
+		lhObjects := []runtime.Object{volume, engine, engineImage}
+		for _, node := range longhornNodes {
+			lhObjects = append(lhObjects, node)
+		}
+		for _, replica := range replicas {
+			lhObjects = append(lhObjects, replica)
+		}
+		for _, im := range instanceManagers {
+			lhObjects = append(lhObjects, im)
+		}
+		for _, setting := range settings {
+			lhObjects = append(lhObjects, setting)
+		}
+		kubeObjects := []runtime.Object{}
+		for _, node := range kubeNodes {
+			kubeObjects = append(kubeObjects, node)
+		}
+
+		lhClient := lhfake.NewSimpleClientset(lhObjects...) // nolint: staticcheck
+		kubeClient := fake.NewSimpleClientset(kubeObjects...)
+		extensionsClient := apiextensionsfake.NewSimpleClientset()
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		for _, node := range longhornNodes {
+			c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(node), IsNil)
+		}
+		for _, node := range kubeNodes {
+			c.Assert(informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(node), IsNil)
+		}
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineImages().Informer().GetIndexer().Add(engineImage), IsNil)
+		for _, im := range instanceManagers {
+			c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+		}
+		for _, setting := range settings {
+			c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer().Add(setting), IsNil)
+		}
+
+		ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+		vc := &VolumeController{
+			baseController: newBaseController("test-volume", logrus.StandardLogger()),
+			ds:             ds,
+			eventRecorder:  record.NewFakeRecorder(10),
+			scheduler:      scheduler.NewReplicaScheduler(ds),
+			nowHandler:     getTestNow,
+		}
+
+		// Map iteration order inside the counting code is random, so run the
+		// same case several times to catch order-dependent results.
+		for i := 0; i < 20; i++ {
+			count, affinity := vc.getReplenishReplicasCount(volume, replicas, engine)
+			c.Assert(count, Equals, tc.expectedCount, Commentf("%v", tc.name))
+			if len(tc.expectedAffinityIn) == 0 {
+				c.Assert(affinity, Equals, "", Commentf("%v", tc.name))
+			} else {
+				c.Assert(util.Contains(tc.expectedAffinityIn, affinity), Equals, true, Commentf("%v: affinity %v", tc.name, affinity))
+			}
+		}
+	}
+}
+
+func (s *TestSuite) TestCleanupAutoBalancedReplicasWithUnavailableManager(c *C) {
+	const (
+		testNode3   = "test-node-name-3"
+		testDiskID2 = "test-disk-id-2"
+		testDiskID3 = "test-disk-id-3"
+	)
+
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	now, err := util.ParseTime(TestTimeNow)
+	c.Assert(err, IsNil)
+
+	// Node 1 has the most replicas, so best-effort picks the extra replica
+	// from it. Node 2 has two replicas on the same disk, which the fallback
+	// getPreferredReplicaCandidatesForDeletion would pick instead. The manager
+	// pod of node 3 is down within the tolerance, which must not change the
+	// deletion candidate.
+	volume := newVolume(TestVolumeName, 5)
+	volume.Spec.DataEngine = longhorn.DataEngineTypeV2
+	volume.Spec.ReplicaAutoBalance = longhorn.ReplicaAutoBalanceBestEffort
+	volume.Status.State = longhorn.VolumeStateAttached
+	volume.Status.Robustness = longhorn.VolumeRobustnessHealthy
+
+	engine := newEngineForVolume(volume)
+	engine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{}
+
+	replicas := map[string]*longhorn.Replica{}
+	for _, placement := range []struct{ nodeID, diskID string }{
+		{TestNode1, TestDiskID1}, {TestNode1, testDiskID2}, {TestNode1, testDiskID3},
+		{TestNode2, TestDiskID1}, {TestNode2, TestDiskID1},
+		{testNode3, TestDiskID1},
+	} {
+		replica := newReplicaForVolume(volume, engine, placement.nodeID, placement.diskID)
+		replica.Namespace = TestNamespace
+		replica.Spec.HealthyAt = TestTimeNow
+		replica.Spec.LastHealthyAt = TestTimeNow
+		replica.Status.CurrentState = longhorn.InstanceStateRunning
+		replicas[replica.Name] = replica
+		engine.Status.ReplicaModeMap[replica.Name] = longhorn.ReplicaModeRW
+	}
+
+	node3 := newNode(testNode3, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	node3.Status.Conditions = types.SetCondition(node3.Status.Conditions, longhorn.NodeConditionTypeReady,
+		longhorn.ConditionStatusFalse, string(longhorn.NodeConditionReasonManagerPodDown), "")
+	for i := range node3.Status.Conditions {
+		if node3.Status.Conditions[i].Type == longhorn.NodeConditionTypeReady {
+			node3.Status.Conditions[i].LastTransitionTime = now.Add(-30 * time.Second).Format(time.RFC3339)
+		}
+	}
+	node1 := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	for _, diskID := range []string{testDiskID2, testDiskID3} {
+		node1.Spec.Disks[diskID] = node1.Spec.Disks[TestDiskID1]
+		diskStatus := *node1.Status.DiskStatus[TestDiskID1]
+		diskStatus.DiskUUID = diskID
+		node1.Status.DiskStatus[diskID] = &diskStatus
+	}
+	longhornNodes := []*longhorn.Node{
+		node1,
+		newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+		node3,
+	}
+
+	kubeNodes := []*corev1.Node{}
+	for _, name := range []string{TestNode1, TestNode2, testNode3} {
+		node := newKubernetesNode(name, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		node.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-24 * time.Hour))
+		kubeNodes = append(kubeNodes, node)
+	}
+
+	lhObjects := []runtime.Object{volume, engine}
+	for _, node := range longhornNodes {
+		lhObjects = append(lhObjects, node)
+	}
+	for _, replica := range replicas {
+		lhObjects = append(lhObjects, replica)
+	}
+	kubeObjects := []runtime.Object{}
+	for _, node := range kubeNodes {
+		kubeObjects = append(kubeObjects, node)
+	}
+
+	lhClient := lhfake.NewSimpleClientset(lhObjects...) // nolint: staticcheck
+	kubeClient := fake.NewSimpleClientset(kubeObjects...)
+	extensionsClient := apiextensionsfake.NewSimpleClientset()
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	for _, node := range longhornNodes {
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(node), IsNil)
+	}
+	for _, node := range kubeNodes {
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(node), IsNil)
+	}
+
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+	vc := &VolumeController{
+		baseController: newBaseController("test-volume", logrus.StandardLogger()),
+		ds:             ds,
+		eventRecorder:  record.NewFakeRecorder(10),
+		scheduler:      scheduler.NewReplicaScheduler(ds),
+		nowHandler:     getTestNow,
+	}
+
+	cleaned, err := vc.cleanupAutoBalancedReplicas(volume, engine, replicas, replicas)
+	c.Assert(err, IsNil)
+	c.Assert(cleaned, Equals, true)
+
+	counts := map[string]int{}
+	for _, replica := range replicas {
+		counts[replica.Spec.NodeID]++
+	}
+	c.Assert(counts[TestNode1], Equals, 2)
+	c.Assert(counts[TestNode2], Equals, 2)
+	c.Assert(counts[testNode3], Equals, 1)
+}
+
+// v2ImageSyncTest is an attached V2 volume with an engine, an engine frontend and
+// three replicas, all on TestInstanceManagerImage. The default instance manager
+// image and the instance manager are already TestExtraInstanceManagerImage, and
+// instance manager automatic upgrade is enabled.
+type v2ImageSyncTest struct {
+	vc               *VolumeController
+	allowAutoUpgrade bool
+	client           *lhfake.Clientset
+	informers        *util.InformerFactories
+	volume           *longhorn.Volume
+	engine           *longhorn.Engine
+	engineFrontend   *longhorn.EngineFrontend
+	replicas         []*longhorn.Replica
+	im               *longhorn.InstanceManager
+	pod              *corev1.Pod
+}
+
+func newV2ImageSyncTest(c *C) *v2ImageSyncTest {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informers := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informers, TestOwnerID1)
+	c.Assert(err, IsNil)
+
+	v := newVolume(TestVolumeName, 3)
+	v.Namespace = TestNamespace
+	v.Spec.DataEngine = longhorn.DataEngineTypeV2
+	v.Spec.Image = TestInstanceManagerImage
+	v.Status.CurrentImage = TestInstanceManagerImage
+	v.Status.State = longhorn.VolumeStateAttached
+
+	im := newInstanceManager("im", longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1,
+		nil, nil, nil, longhorn.DataEngineTypeV2, TestExtraInstanceManagerImage, false)
+	pod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning, PodIP: TestIP1}, im.Name, TestNamespace, TestNode1)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "instance-manager", Image: im.Spec.Image, Ready: true,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+
+	e := newEngineForVolume(v)
+	e.Spec.DataEngine = v.Spec.DataEngine
+	e.Spec.Image = TestInstanceManagerImage
+	e.Status.CurrentImage = TestInstanceManagerImage
+	e.Status.CurrentState = longhorn.InstanceStateRunning
+	ef := newEngineFrontendForVolume(v, e.Name, TestNode1, "")
+	ef.Spec.Image = TestInstanceManagerImage
+	ef.Status.CurrentImage = TestInstanceManagerImage
+	ef.Status.CurrentState = longhorn.InstanceStateRunning
+
+	f := &v2ImageSyncTest{vc: vc, allowAutoUpgrade: true, client: lhClient, informers: informers, volume: v, engine: e, engineFrontend: ef, im: im, pod: pod}
+	for _, node := range []string{TestNode1, TestNode2, "test-node-3"} {
+		r := newReplicaForVolume(v, e, node, TestDiskID1)
+		r.Spec.DataEngine = v.Spec.DataEngine
+		r.Spec.Image = TestInstanceManagerImage
+		r.Status.CurrentImage = TestInstanceManagerImage
+		r.Status.CurrentState = longhorn.InstanceStateRunning
+		f.replicas = append(f.replicas, r)
+	}
+	return f
+}
+
+// seed stores the instance manager settings, the volume, the instance manager and
+// its Pod for the controller to read.
+func (f *v2ImageSyncTest) seed(c *C) {
+	lh := f.informers.LhInformerFactory.Longhorn().V1beta2()
+	setting := newSetting(string(types.SettingNameDefaultInstanceManagerImage), TestExtraInstanceManagerImage)
+	c.Assert(lh.Settings().Informer().GetIndexer().Add(setting), IsNil)
+	setting = newSetting(string(types.SettingNameAllowInstanceManagerAutomaticUpgrade),
+		fmt.Sprintf(`{"%v":"%v"}`, longhorn.DataEngineTypeV2, f.allowAutoUpgrade))
+	c.Assert(lh.Settings().Informer().GetIndexer().Add(setting), IsNil)
+	c.Assert(f.client.Tracker().Add(f.volume.DeepCopy()), IsNil)
+	c.Assert(lh.Volumes().Informer().GetIndexer().Add(f.volume.DeepCopy()), IsNil)
+	c.Assert(lh.InstanceManagers().Informer().GetIndexer().Add(f.im), IsNil)
+	c.Assert(f.informers.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(f.pod), IsNil)
+}
+
+func (f *v2ImageSyncTest) sync(c *C) bool {
+	es := map[string]*longhorn.Engine{f.engine.Name: f.engine}
+	efs := map[string]*longhorn.EngineFrontend{f.engineFrontend.Name: f.engineFrontend}
+	rs := map[string]*longhorn.Replica{}
+	for _, r := range f.replicas {
+		rs[r.Name] = r
+	}
+	updated, err := f.vc.syncV2VolumeImage(f.volume, es, rs, efs)
+	c.Assert(err, IsNil)
+	return updated
+}
+
+func (s *TestSuite) TestSyncV2VolumeImageUpdatesSpecFirst(c *C) {
+	for name, isEC := range map[string]bool{"V2 volume": false, "EC volume is excluded": true} {
+		c.Log(name)
+		f := newV2ImageSyncTest(c)
+		if isEC {
+			f.volume.Spec.DataLayout.Type = longhorn.VolumeDataLayoutTypeSharded
+		}
+		f.seed(c)
+		c.Assert(f.sync(c), Equals, !isEC)
+
+		// Only volume.spec.image is persisted first, and the rest follows on the next reconciliation.
+		stored, err := f.client.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), f.volume.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		expectedImage := TestExtraInstanceManagerImage
+		if isEC {
+			expectedImage = TestInstanceManagerImage
+		}
+		c.Assert(stored.Spec.Image, Equals, expectedImage)
+		c.Assert(stored.Status.CurrentImage, Equals, TestInstanceManagerImage)
+		c.Assert(f.engine.Spec.Image, Equals, TestInstanceManagerImage)
+	}
+}
+
+func (s *TestSuite) TestSyncV2VolumeImageWithoutAutomaticUpgrade(c *C) {
+	tests := map[string]struct {
+		mutate      func(f *v2ImageSyncTest)
+		expectSpec  string
+		expectStore bool
+	}{
+		"instances still run the old image": {
+			expectSpec: TestInstanceManagerImage,
+		},
+		"instances run the default image after the offline upgrade": {
+			mutate: func(f *v2ImageSyncTest) {
+				f.engine.Status.CurrentImage = TestExtraInstanceManagerImage
+				f.engineFrontend.Status.CurrentImage = TestExtraInstanceManagerImage
+				for _, r := range f.replicas {
+					r.Status.CurrentImage = TestExtraInstanceManagerImage
+				}
+			},
+			expectSpec:  TestExtraInstanceManagerImage,
+			expectStore: true,
+		},
+		"disabled in the middle of an upgrade": {
+			mutate: func(f *v2ImageSyncTest) {
+				f.volume.Spec.Image = TestExtraInstanceManagerImage
+				f.replicas[0].Status.CurrentImage = TestExtraInstanceManagerImage
+			},
+			expectSpec:  TestInstanceManagerImage,
+			expectStore: true,
+		},
+	}
+	for name, tt := range tests {
+		c.Log(name)
+		f := newV2ImageSyncTest(c)
+		f.allowAutoUpgrade = false
+		if tt.mutate != nil {
+			tt.mutate(f)
+		}
+		f.seed(c)
+		c.Assert(f.sync(c), Equals, tt.expectStore)
+
+		stored, err := f.client.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), f.volume.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(stored.Spec.Image, Equals, tt.expectSpec)
+	}
+}
+
+func (s *TestSuite) TestSyncV2VolumeImageFollowsRunningImage(c *C) {
+	tests := map[string]struct {
+		mutate       func(f *v2ImageSyncTest)
+		expectStatus string
+	}{
+		"all serving instances run the new image": {
+			expectStatus: TestExtraInstanceManagerImage,
+		},
+		"replica still runs the old image": {
+			mutate:       func(f *v2ImageSyncTest) { f.replicas[2].Status.CurrentImage = TestInstanceManagerImage },
+			expectStatus: TestInstanceManagerImage,
+		},
+		"deleting replica still runs the old image": {
+			mutate: func(f *v2ImageSyncTest) {
+				f.replicas[2].DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				f.replicas[2].Status.CurrentImage = TestInstanceManagerImage
+			},
+			expectStatus: TestInstanceManagerImage,
+		},
+		"stopped deleting replica is ignored": {
+			mutate: func(f *v2ImageSyncTest) {
+				f.replicas[2].DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				f.replicas[2].Status.CurrentImage = ""
+				f.replicas[2].Status.CurrentState = longhorn.InstanceStateStopped
+			},
+			expectStatus: TestExtraInstanceManagerImage,
+		},
+		"deleting engine frontend still runs the old image": {
+			mutate: func(f *v2ImageSyncTest) {
+				f.engineFrontend.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				f.engineFrontend.Status.CurrentImage = TestInstanceManagerImage
+			},
+			expectStatus: TestInstanceManagerImage,
+		},
+		"newly started replica without a confirmed image": {
+			mutate:       func(f *v2ImageSyncTest) { f.replicas[2].Status.CurrentImage = "" },
+			expectStatus: TestInstanceManagerImage,
+		},
+		"detached volume keeps the last running image": {
+			mutate: func(f *v2ImageSyncTest) {
+				f.engine.Status.CurrentState = longhorn.InstanceStateStopped
+				f.engineFrontend.Status.CurrentState = longhorn.InstanceStateStopped
+				for _, r := range f.replicas {
+					r.Status.CurrentState = longhorn.InstanceStateStopped
+				}
+			},
+			expectStatus: TestInstanceManagerImage,
+		},
+	}
+	for name, tt := range tests {
+		c.Log(name)
+		f := newV2ImageSyncTest(c)
+		f.volume.Spec.Image = TestExtraInstanceManagerImage
+		f.engine.Status.CurrentImage = TestExtraInstanceManagerImage
+		f.engineFrontend.Status.CurrentImage = TestExtraInstanceManagerImage
+		for _, r := range f.replicas {
+			r.Status.CurrentImage = TestExtraInstanceManagerImage
+		}
+		if tt.mutate != nil {
+			tt.mutate(f)
+		}
+		f.seed(c)
+		c.Assert(f.sync(c), Equals, false)
+
+		// Instance specs follow volume.spec.image, and volume.status.currentImage follows the instances.
+		c.Assert(f.engine.Spec.Image, Equals, TestExtraInstanceManagerImage)
+		c.Assert(f.engineFrontend.Spec.Image, Equals, TestExtraInstanceManagerImage)
+		for _, r := range f.replicas {
+			c.Assert(r.Spec.Image, Equals, TestExtraInstanceManagerImage)
+		}
+		c.Assert(f.volume.Status.CurrentImage, Equals, tt.expectStatus)
+		c.Assert(isV1VolumeUpgrading(f.volume), Equals, false)
 	}
 }

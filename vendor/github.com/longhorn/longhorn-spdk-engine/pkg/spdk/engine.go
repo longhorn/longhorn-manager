@@ -3,7 +3,10 @@ package spdk
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,8 +14,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 
 	retrygo "github.com/avast/retry-go/v5"
 	grpccodes "google.golang.org/grpc/codes"
@@ -113,6 +114,10 @@ func (m *MockReplicaAdder) ReplicaAddFinish(srcReplicaServiceCli, dstReplicaServ
 type Engine struct {
 	sync.RWMutex
 
+	// replicaAddLock serializes the replica add steps that suspend and resume the
+	// frontend outside the Engine lock. It must be acquired before the Engine lock.
+	replicaAddLock sync.Mutex
+
 	ctx       context.Context
 	cancelCtx context.CancelFunc
 
@@ -133,8 +138,6 @@ type Engine struct {
 	// treats every entry the same and calls any backend a "replica" - for an
 	// EC engine, that one "replica" is the shardgroup.
 	backends map[string]Backend
-
-	RaidBdevUUID string
 
 	NvmeTcpTarget *NvmeTcpTarget
 
@@ -172,7 +175,7 @@ type Engine struct {
 	// tests call TryLock() to prove the lock is truly released during phase 2.
 	// Without this, a future change that accidentally holds the lock through
 	// the RPCs (reverting to single-phase) would be undetectable from
-	// external behavior alone — replica-add would still succeed or fail
+	// external behavior alone - replica-add would still succeed or fail
 	// identically, but all other Engine operations would stall for 10+
 	// seconds on same-node NVMe-oF ETIMEDOUT.
 	replicaAddFinishUnlockedHook func()
@@ -302,7 +305,7 @@ func (e *Engine) Create(spdkClient *spdkclient.Client, replicaAddressMap map[str
 	e.checkAndUpdateInfoFromReplicasNoLock()
 
 	e.log.Infof("Connected all available replicas %+v, then launching raid during engine creation", e.backends)
-	if _, err := spdkClient.BdevRaidCreate(e.Name, spdktypes.BdevRaidLevel1, 0, replicaBdevList, ""); err != nil {
+	if err := e.createRaidBdevNoLock(spdkClient, replicaBdevList, ""); err != nil {
 		return nil, err
 	}
 
@@ -314,7 +317,7 @@ func (e *Engine) Create(spdkClient *spdkclient.Client, replicaAddressMap map[str
 		}
 	case types.FrontendUBLK:
 		e.log.Infof("Creating UBLK target for engine %v", e.Name)
-		if err := spdkClient.UblkCreateTarget("", true); err != nil {
+		if err := createUblkTarget(spdkClient); err != nil {
 			return nil, err
 		}
 	}
@@ -333,6 +336,7 @@ func (e *Engine) Create(spdkClient *spdkclient.Client, replicaAddressMap map[str
 // kernel multipath layer does not route I/O to the new path until explicitly
 // promoted.
 func (e *Engine) createNVMeTCPTarget(spdkClient *spdkclient.Client, superiorPortAllocator *commonbitmap.Bitmap, portCount int32, initialANAState NvmeTCPANAState) error {
+	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
 	podIP, err := commonnet.GetIPForPod()
 	if err != nil {
 		return err
@@ -779,46 +783,73 @@ func (e *Engine) SetSnapshotMaxCount(count int32) {
 	}
 }
 
-type replicaAddFrontendSuspendResumeWrapper func(work func() error) error
+// replicaAddFrontendSuspendResumeWrapper suspends the frontend I/O around work.
+// If suspendRequired is set, work does not run unless the frontend is
+// suspended, or cannot be suspended at all (e.g. a ublk frontend).
+type replicaAddFrontendSuspendResumeWrapper func(work func() error, suspendRequired bool) error
 
 // ReplicaAdd performs the full replica-add flow consisting of three phases:
 //
-// Phase 0 — Synchronous Setup (under Engine lock, returns on completion):
-//  1. Validate engine state is Running, dst replica doesn't exist, no other WO replica.
+// Phase 0 - Synchronous Setup (returns on completion):
+//  0. Suspend the frontend via frontendSuspendResumeWrapper (if present) before taking
+//     the Engine lock, and resume it after Phase 0 releases the Engine lock. An engine
+//     frontend snapshot operation holds the frontend lock while it calls into the
+//     Engine, so the opposite lock order deadlocks.
+//     The suspension is required: an SPDK snapshot taken while writes allocate
+//     clusters in a replica head can abort spdk_tgt or corrupt the lvstore
+//     metadata (spdk/spdk#3113). If the frontend cannot be suspended, the replica
+//     add fails, and longhorn-manager retries it.
+//  1. Under the Engine lock, validate engine state is Running, dst replica doesn't exist, no other WO replica.
 //  2. Obtain replica gRPC clients for all existing replicas, plus src/dst rebuild clients.
 //  3. Pick an RW replica as the rebuild source.
-//  4. Call replicaAddStart (optionally wrapped by frontendSuspendResumeWrapper for EF suspend/resume):
+//  4. Call replicaAddStart:
 //     a. Create rebuild snapshot across all replicas.
 //     b. Get rebuilding snapshot list from src replica.
 //     c. ReplicaRebuildingSrcStart: src replica exposes snapshot as NVMe-oF target.
 //     d. ReplicaRebuildingDstStart: dst replica attaches external snapshot, creates head.
 //     e. BdevRaidGrowBaseBdev: add dst head bdev to RAID as base bdev.
 //     f. Mark dst replica as WO in backends.
-//  5. Launch replicaAddAsync goroutine (Phase 1–2 below).
-//  6. Return nil (or setupErr on failure) — background goroutine takes over.
+//  5. Launch replicaAddAsync goroutine (Phase 1-2 below).
+//  6. Return nil (or setupErr on failure) - background goroutine takes over.
 //     On sync error: outer defer marks dst replica ERR and (if applicable) sets engine to Error state.
 //
-// Phase 1 — Shallow Copy (replicaAddAsync goroutine):
+// Phase 1 - Shallow Copy (replicaAddAsync goroutine):
 //  7. Check for setup errors: if Phase 0 failed (setupErr != nil), set asyncErr and skip to cleanup.
 //  8. adder.ReplicaShallowCopy(): copy all snapshots from src to dst; on failure set asyncErr.
 //
-// Phase 2 — Finish or Cleanup (replicaAddCleanupOrFinish, two mutually exclusive paths):
+// Phase 2 - Finish or Cleanup (replicaAddCleanupOrFinish, two mutually exclusive paths):
 //
-//	Path A — Failure (asyncErr != nil):
+//	Path A - Failure (asyncErr != nil):
 //	  9. Call e.replicaAddFinish() directly (no frontendSuspendResumeWrapper, no suspend/resume) for SPDK resource cleanup.
-//	     Replica is already ERR. replicaAddFinish uses the same DstFinish→SrcFinish order as the success path.
+//	     Replica is already ERR. replicaAddFinish uses the same DstFinish->SrcFinish order as the success path.
 //
-//	Path B — Success (asyncErr == nil):
+//	Path B - Success (asyncErr == nil):
 //	 10. Call adder.ReplicaAddFinish() via frontendSuspendResumeWrapper (if present) or directly.
 //	     frontendSuspendResumeWrapper (buildGRPCReplicaAddFrontendSuspendResumeWrapper) does:
 //	       a. EF Suspend (gRPC to EngineFrontend).
 //	       b. Execute replicaAddFinish (3-phase lock pattern):
 //	          Phase 1 (lock): read dst mode. Phase 2 (unlock): RPC calls. Phase 3 (lock): update mode.
 //	       c. EF Resume (gRPC to EngineFrontend).
-//	 11. If finish returns error: mark dst replica ERR. SPDK resource cleanup is NOT retried —
+//	 11. If finish returns error: mark dst replica ERR. SPDK resource cleanup is NOT retried -
 //	     it is the responsibility of the ReplicaAdder (mock should call Real.ReplicaAddFinish()
 //	     before returning error) or r.Delete() when the replica is subsequently removed.
-func (e *Engine) ReplicaAdd(spdkClient *spdkclient.Client, dstReplicaName, dstReplicaAddress string, fastSync bool, linkedCloneSrcReplicaName, linkedCloneSrcEngineName, linkedCloneSrcEngineAddress string, frontendSuspendResumeWrapper replicaAddFrontendSuspendResumeWrapper) (err error) {
+func (e *Engine) ReplicaAdd(spdkClient *spdkclient.Client, dstReplicaName, dstReplicaAddress string, fastSync bool, linkedCloneSrcReplicaName, linkedCloneSrcEngineName, linkedCloneSrcEngineAddress string, frontendSuspendResumeWrapper replicaAddFrontendSuspendResumeWrapper) error {
+	// The frontend suspension is not reference counted: without this lock, a
+	// concurrent replica add or finish step could resume the frontend before
+	// this one takes the rebuild snapshot.
+	e.replicaAddLock.Lock()
+	defer e.replicaAddLock.Unlock()
+
+	addFn := func() error {
+		return e.replicaAdd(spdkClient, dstReplicaName, dstReplicaAddress, fastSync, linkedCloneSrcReplicaName, linkedCloneSrcEngineName, linkedCloneSrcEngineAddress, frontendSuspendResumeWrapper)
+	}
+	if frontendSuspendResumeWrapper == nil {
+		return addFn()
+	}
+	return frontendSuspendResumeWrapper(addFn, true)
+}
+
+func (e *Engine) replicaAdd(spdkClient *spdkclient.Client, dstReplicaName, dstReplicaAddress string, fastSync bool, linkedCloneSrcReplicaName, linkedCloneSrcEngineName, linkedCloneSrcEngineAddress string, frontendSuspendResumeWrapper replicaAddFrontendSuspendResumeWrapper) (err error) {
 	updateRequired := false
 
 	e.Lock()
@@ -928,7 +959,7 @@ func (e *Engine) ReplicaAdd(spdkClient *spdkclient.Client, dstReplicaName, dstRe
 		return err
 	}
 
-	// Perform the synchronous setup phase (optionally wrapped for EF suspend/resume).
+	// Perform the synchronous setup phase. ReplicaAdd has suspended the frontend.
 	var rebuildingSnapshotList []*api.Lvol
 	var setupErr error
 	startFn := func() error {
@@ -946,19 +977,15 @@ func (e *Engine) ReplicaAdd(spdkClient *spdkclient.Client, dstReplicaName, dstRe
 		return startEngineErr
 	}
 
-	if frontendSuspendResumeWrapper != nil {
-		if wrapErr := frontendSuspendResumeWrapper(startFn); wrapErr != nil {
-			// startFn captures fatal engine errors in engineErr. The wrapper
-			// returns the work error, so keep setup failures replica-scoped.
-			setupErr = wrapErr
-		}
-	} else {
-		if fnErr := startFn(); fnErr != nil {
-			setupErr = fnErr
-		}
+	// startFn captures fatal engine errors in engineErr, so keep setup
+	// failures replica-scoped.
+	if fnErr := startFn(); fnErr != nil {
+		setupErr = fnErr
 	}
 
 	// Launch the async phase: shallow copy followed by cleanup or finish.
+	// The finish step waits for ReplicaAdd to resume the frontend, as both
+	// hold replicaAddLock.
 	// Even on setup failure, the goroutine handles SPDK resource cleanup
 	// (exposed snapshot, NVMe connections) via replicaAddCleanupOrFinish.
 	go e.replicaAddAsync(srcReplicaServiceCli, dstReplicaServiceCli, srcReplicaName, srcReplicaAddress, dstReplicaName, dstReplicaAddress, rebuildingSnapshotList, fastSync, frontendSuspendResumeWrapper, setupErr)
@@ -1021,7 +1048,7 @@ func (e *Engine) replicaAddStart(spdkClient *spdkclient.Client,
 
 	// Build LinkedCloneSource for linked-clone rebuilds (nil for normal rebuilds).
 	// If the src replica lost its clone identity (LinkedCloneInfo is nil / SourceSnapshotName
-	// is empty), fall back to a normal rebuild — the entrypoint was already lost.
+	// is empty), fall back to a normal rebuild - the entrypoint was already lost.
 	var linkedCloneSource *spdkrpc.LinkedCloneSource
 	if linkedCloneSrcReplicaName != "" && linkedCloneSrcSnapshotName != "" {
 		linkedCloneSource = &spdkrpc.LinkedCloneSource{
@@ -1136,7 +1163,7 @@ func (e *Engine) replicaAddCleanupOrFinish(
 		// outer defer. Call replicaAddFinish directly (no wrapper)
 		// for SPDK resource cleanup (exposed snapshot, NVMe
 		// connections). The mode is already ERR, so replicaAddFinish
-		// uses the same DstFinish→SrcFinish order as the success path.
+		// uses the same DstFinish->SrcFinish order as the success path.
 		if cleanupErr := e.replicaAddFinish(srcReplicaServiceCli, dstReplicaServiceCli, srcReplicaName, srcReplicaAddress, dstReplicaName, dstReplicaAddress); cleanupErr != nil {
 			e.log.WithError(cleanupErr).Errorf("Engine %s failed to clean up after replica %s add failure", e.Name, dstReplicaName)
 		}
@@ -1152,7 +1179,11 @@ func (e *Engine) replicaAddCleanupOrFinish(
 
 	var finishErr error
 	if frontendSuspendResumeWrapper != nil {
-		finishErr = frontendSuspendResumeWrapper(finishFn)
+		finishErr = func() error {
+			e.replicaAddLock.Lock()
+			defer e.replicaAddLock.Unlock()
+			return frontendSuspendResumeWrapper(finishFn, false)
+		}()
 	} else {
 		finishErr = finishFn()
 	}
@@ -1306,7 +1337,7 @@ func (e *Engine) replicaShallowCopy(dstReplicaServiceCli *client.SPDKClient, src
 // potentially slow RPC calls (ReplicaRebuildingSrcFinish, ReplicaRebuildingDstFinish):
 //
 //	Phase 1 (lock):   Read dst replica mode from backends
-//	Phase 2 (unlock): Execute RPC calls (DstFinish → SrcFinish) to src/dst replicas
+//	Phase 2 (unlock): Execute RPC calls (DstFinish -> SrcFinish) to src/dst replicas
 //	Phase 3 (lock):   Update replica mode and engine state
 func (e *Engine) replicaAddFinish(srcReplicaServiceCli, dstReplicaServiceCli *client.SPDKClient, srcReplicaName, srcReplicaAddress, dstReplicaName, dstReplicaAddress string) error {
 	defer e.closeReplicaAddClients(srcReplicaServiceCli, dstReplicaServiceCli,
@@ -1341,7 +1372,7 @@ func (e *Engine) replicaAddFinish(srcReplicaServiceCli, dstReplicaServiceCli *cl
 	// up dst-side resources (external snapshot attachment, NVMe controller).
 	var dstReplicaErr error
 	if dstReplicaStatus == nil {
-		// Dst replica was already removed from the engine map during Phase 1→2.
+		// Dst replica was already removed from the engine map during Phase 1->2.
 		// Skip dst-side finish, but still clean up src-side resources (exposed
 		// snapshot, NVMe-oF target, port) so they don't leak.
 		e.log.Infof("Engine skipped finishing rebuilding dst replica %s as it was already removed, will still clean up src replica %s", dstReplicaName, srcReplicaName)
@@ -1403,10 +1434,10 @@ func (e *Engine) replicaAddFinish(srcReplicaServiceCli, dstReplicaServiceCli *cl
 		e.ErrorMsg = ""
 	}
 
-	// Re-read replica status — it may have been removed while we were unlocked.
+	// Re-read replica status - it may have been removed while we were unlocked.
 	// Use the current mode (not the phase-1 snapshot dstMode) to decide the
 	// state transition, so that concurrent downgrades (e.g. validateReplicaStatusMapNoLock
-	// setting WO → ERR during unlocked phase 2) are not overwritten with RW.
+	// setting WO -> ERR during unlocked phase 2) are not overwritten with RW.
 	dstReplicaStatus = e.backends[dstReplicaName]
 	if dstReplicaStatus != nil {
 		switch dstReplicaStatus.Mode() {
@@ -1428,7 +1459,7 @@ func (e *Engine) replicaAddFinish(srcReplicaServiceCli, dstReplicaServiceCli *cl
 		e.log.Errorf("Engine failed to finish rebuilding replica %s from healthy replica %s (dstErr=%v)", dstReplicaName, srcReplicaName, dstReplicaErr)
 	} else if dstReplicaStatus != nil && dstReplicaStatus.Mode() == types.ModeERR {
 		// All RPCs succeeded, but the replica mode is ERR because another
-		// goroutine (e.g. validateReplicaStatusMapNoLock) downgraded WO → ERR
+		// goroutine (e.g. validateReplicaStatusMapNoLock) downgraded WO -> ERR
 		// during the unlocked phase 2. Phase 3 correctly preserved that
 		// concurrent downgrade instead of overwriting it with RW.
 		e.log.Warnf("Engine finished rebuilding RPC cleanup for replica %s from healthy replica %s, but replica mode is ERR due to concurrent downgrade during unlocked phase", dstReplicaName, srcReplicaName)
@@ -1842,13 +1873,35 @@ func (e *Engine) snapshotOperationWithoutLock(spdkClient *spdkclient.Client, sna
 			retrygo.LastErrorOnly(true),
 		).Do(
 			func() error {
-				_, err := spdkClient.BdevRaidCreate(e.Name, spdktypes.BdevRaidLevel1, 0, replicaBdevList, "")
-				return err
+				return e.createRaidBdevNoLock(spdkClient, replicaBdevList, "")
 			},
 		)
 	}
 
 	return updated, replicasErr, engineErr
+}
+
+// raidBdevCreateOptionsNoLock returns the bdev_raid_create options for the RAID bdev of the
+// engine. A RAID1-layout engine creates it with DisableAutoResize, so the RAID bdev grows only
+// when Expand asks for it with bdev_raid_resize. An EC-layout engine, inferred from the
+// backend types as isShardedEngine does, keeps the automatic resize that
+// ExpandViaBackendReset relies on.
+func (e *Engine) raidBdevCreateOptionsNoLock() spdktypes.BdevRaidCreateOptions {
+	for _, u := range e.backends {
+		if _, ok := u.(*shardGroupBackend); ok {
+			return spdktypes.BdevRaidCreateOptions{}
+		}
+	}
+	return spdktypes.BdevRaidCreateOptions{DisableAutoResize: true}
+}
+
+// createRaidBdevNoLock creates the RAID1 bdev of the engine on baseBdevs with the options of
+// its layout. SPDK applies the options before it adds the base bdevs, so no base bdev resize
+// event can grow the RAID bdev of a RAID1-layout engine on its own. Every RAID bdev creation
+// of an engine must go through this function.
+func (e *Engine) createRaidBdevNoLock(spdkClient *spdkclient.Client, baseBdevs []string, uuid string) error {
+	_, err := engineBdevRaidCreate(spdkClient, e.Name, baseBdevs, uuid, e.raidBdevCreateOptionsNoLock())
+	return err
 }
 
 // replicaSnapshotOperation forwards a single per-backend snapshot RPC
@@ -2005,11 +2058,11 @@ func (e *Engine) SnapshotClone(snapshotName, srcEngineName, srcEngineAddress str
 
 	if cloneMode == spdkrpc.CloneMode_CLONE_MODE_LINKED_CLONE {
 		if len(dstReplicaSrcReplicaPairMap) == 0 {
-			return fmt.Errorf("linked-clone snapshot clone requires a non-empty dst→src replica name map from the manager")
+			return fmt.Errorf("linked-clone snapshot clone requires a non-empty dst->src replica name map from the manager")
 		}
 		e.log.Infof("Linked-clone: dstReplicaSrcReplicaPairMap has %d entries, engine backends has %d entries",
 			len(dstReplicaSrcReplicaPairMap), len(e.backends))
-		// New path: manager provided an explicit dst→src replica name map (proxy API >= 7).
+		// New path: manager provided an explicit dst->src replica name map (proxy API >= 7).
 		return e.snapshotCloneLinkedN(snapshotName, dstReplicaSrcReplicaPairMap, srcReplicaCandidates)
 	}
 
@@ -2072,7 +2125,7 @@ func (e *Engine) SnapshotClone(snapshotName, srcEngineName, srcEngineAddress str
 }
 
 // snapshotCloneLinkedN performs SnapshotCloneDstStart on ALL RW dst replicas simultaneously
-// (linked-clone mode only). It uses the explicit dst→src replica name map provided by the
+// (linked-clone mode only). It uses the explicit dst->src replica name map provided by the
 // manager (which already ran the scheduler) instead of auto-detecting by IP+lvsUUID co-location.
 // Must be called with the engine lock held.
 func (e *Engine) snapshotCloneLinkedN(snapshotName string, dstReplicaSrcReplicaPairMap map[string]string, srcReplicaCandidates map[string]replicaCandidate) error {
@@ -2171,7 +2224,7 @@ func (e *Engine) snapshotCloneLinkedN(snapshotName string, dstReplicaSrcReplicaP
 	}
 
 	if len(cloneErrs) == len(dstEntries) {
-		// All replicas failed — return a combined error.
+		// All replicas failed - return a combined error.
 		return util.CombineErrors(errList...)
 	}
 
@@ -2371,6 +2424,18 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 		return resp, nil, err
 	}
 
+	// Fail fast on a persistently broken replica I/O path before the restore
+	// starts, instead of waiting for the idle timeout. This runs without the
+	// engine lock, so the re-checks do not block other engine RPCs.
+	if replicaName, preflightErr := e.preflightReplicaIOPathsForRestore(spdkClient); preflightErr != nil {
+		e.Lock()
+		if e.recordBackupRestoreStartErrorLocked(spdkClient, backupUrl, "", superiorPortAllocator, preflightErr) {
+			e.restore.RecordErrorSource(replicaName)
+		}
+		e.Unlock()
+		return resp, nil, preflightErr
+	}
+
 	e.Lock()
 	defer e.Unlock()
 
@@ -2384,6 +2449,12 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 		err := fmt.Errorf("the backup volume %v size %v must be the same as the Longhorn volume size %v", backupInfo.VolumeName, backupInfo.VolumeSize, e.SpecSize)
 		e.recordBackupRestoreStartErrorLocked(spdkClient, backupUrl, "", superiorPortAllocator, err)
 		return resp, nil, err
+	}
+
+	prevRestore := e.restore
+	var prevRestoreStatus *EngineRestore
+	if prevRestore != nil {
+		prevRestoreStatus = prevRestore.DeepCopy()
 	}
 
 	isFullRestore, err := e.backupRestorePrepare(spdkClient, backupUrl, credential, superiorPortAllocator)
@@ -2405,7 +2476,7 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 	// The frontend (NVMe-TCP initiator) is managed by EngineFrontend.
 	// Store the provided endpoint so EngineRestore.OpenVolumeDev can access the block device.
 	// Also copy it into e.restore.endpoint so OpenVolumeDev does not need to re-acquire the
-	// engine lock (which would deadlock — BackupRestore already holds e.Lock()).
+	// engine lock (which would deadlock - BackupRestore already holds e.Lock()).
 	e.log.Infof("Using endpoint %v for backup restore", endpoint)
 	e.restore.endpoint = endpoint
 
@@ -2415,15 +2486,17 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 	if isFullRestore {
 		e.log.Infof("Starting a new full restore for backup %v", backupUrl)
 		if err := e.backupRestore(backupUrl, concurrentLimit); err != nil {
-			e.restore.UpdateRestoreStatus(e.restore.SnapshotName, 0, err)
-			return resp, nil, errors.Wrapf(err, "failed to start full backup restore")
+			err = errors.Wrapf(err, "failed to start full backup restore")
+			e.handleBackupRestoreStartErrorLocked(resp, prevRestore, prevRestoreStatus, err)
+			return resp, nil, err
 		}
 		e.log.Infof("Successfully initiated full restore for %v to %v", backupUrl, e.Name)
 	} else {
 		e.log.Infof("Starting an incremental restore for backup %v", backupUrl)
 		if err := e.backupRestoreIncrementally(backupUrl, lastRestored, concurrentLimit); err != nil {
-			e.restore.UpdateRestoreStatus(e.restore.SnapshotName, 0, err)
-			return resp, nil, errors.Wrapf(err, "failed to start incremental backup restore")
+			err = errors.Wrapf(err, "failed to start incremental backup restore")
+			e.handleBackupRestoreStartErrorLocked(resp, prevRestore, prevRestoreStatus, err)
+			return resp, nil, err
 		}
 		e.log.Infof("Successfully initiated incremental restore for %v to %v", backupUrl, e.Name)
 	}
@@ -2447,9 +2520,36 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 	return resp, ch, nil
 }
 
-func (e *Engine) recordBackupRestoreStartErrorLocked(spdkClient *spdkclient.Client, backupURL, backupName string, superiorPortAllocator *commonbitmap.Bitmap, restoreErr error) {
+// handleBackupRestoreStartErrorLocked reports a failure to start the backupstore restore
+// per replica, like a v1 restore task error. A lock conflict is retryable, so the restore
+// status is reverted instead of being marked as failed, matching the v1 replica behavior.
+func (e *Engine) handleBackupRestoreStartErrorLocked(resp *spdkrpc.EngineBackupRestoreResponse, prevRestore, prevRestoreStatus *EngineRestore, startErr error) {
+	if backupstore.IsLockConflictError(startErr) {
+		e.log.WithError(startErr).Warn("Reverting the restore status since the backupstore lock is held by another operation")
+		if prevRestore == nil || e.restore != prevRestore {
+			// The restore built for this attempt is dropped; release its cycle
+			// context since no worker was started.
+			e.restore.ReleaseCycle()
+			e.restore = prevRestore
+		} else {
+			e.restore.Revert(prevRestoreStatus)
+		}
+	} else {
+		e.restore.UpdateRestoreStatus(e.restore.SnapshotName, 0, startErr)
+	}
+
+	for _, replicaStatus := range e.backends {
+		resp.Errors[replicaStatus.Address()] = startErr.Error()
+	}
+}
+
+// recordBackupRestoreStartErrorLocked publishes a restore start error in
+// e.restore so the control plane can observe it. It reports whether the error
+// was recorded; it declines when another restore is already in progress,
+// because e.restore then belongs to that restore.
+func (e *Engine) recordBackupRestoreStartErrorLocked(spdkClient *spdkclient.Client, backupURL, backupName string, superiorPortAllocator *commonbitmap.Bitmap, restoreErr error) (recorded bool) {
 	if restoreErr == nil {
-		return
+		return false
 	}
 
 	// If another restore is already in progress, don't overwrite its state.
@@ -2458,7 +2558,7 @@ func (e *Engine) recordBackupRestoreStartErrorLocked(spdkClient *spdkclient.Clie
 	// recording (which re-acquired it).
 	if e.IsRestoring {
 		e.log.Warnf("Skipping restore error recording for %v: another restore is already in progress", backupURL)
-		return
+		return false
 	}
 
 	if backupName == "" {
@@ -2476,6 +2576,7 @@ func (e *Engine) recordBackupRestoreStartErrorLocked(spdkClient *spdkclient.Clie
 		e.restore.StartNewRestore(backupURL, backupName, true)
 	}
 	e.restore.UpdateRestoreStatus("", 0, restoreErr)
+	return true
 }
 
 func (e *Engine) precheckBackupRestore(backupURL string) error {
@@ -2519,8 +2620,18 @@ func (e *Engine) backupRestorePrepare(spdkClient *spdkclient.Client, backupUrl s
 		}
 		if e.restore.State == btypes.ProgressStateError || e.restore.State == btypes.ProgressStateCanceled {
 			lastRestored := e.restore.LastRestored
+			// The snapshot of the last completed restore. It is still on the
+			// replicas and completeBackupRestore deletes it on the next
+			// success, so it is kept even when LastRestored is cleared below.
+			snapshotName := e.restore.SnapshotName
+			// The errored cycle is replaced, not restarted, so nothing else
+			// cancels its context; release it here. A cycle that ran and
+			// finished has already been canceled by FinalizeRestore; the
+			// second cancel is a no-op.
+			e.restore.ReleaseCycle()
 			e.restore = NewEngineRestore(spdkClient, backupUrl, backupName, e, superiorPortAllocator)
 			e.restore.LastRestored = lastRestored
+			e.restore.SnapshotName = snapshotName
 			if !e.canDoIncrementalRestore(e.restore, backupUrl, backupName) {
 				e.restore.LastRestored = ""
 			}
@@ -2553,6 +2664,96 @@ func (e *Engine) canDoIncrementalRestore(restore *EngineRestore, backupURL, requ
 	return true
 }
 
+// snapshotRevertFn reverts the engine's volume head to a snapshot. It is a
+// variable so tests can replace it.
+var snapshotRevertFn = func(e *Engine, spdkClient *spdkclient.Client, snapshotName string) error {
+	return e.SnapshotRevert(spdkClient, snapshotName)
+}
+
+// restoreBaselineSnapshotToRevertLocked returns the snapshot to revert the
+// volume head to before the next restore, or "" if no revert is needed. The
+// caller holds the engine lock.
+//
+// A restore writes into the live head. A cycle that failed or was canceled
+// after opening the device leaves the head as the baseline plus part of the
+// failed backup. Neither an incremental nor a full restore can remove those
+// blocks, so the head is reverted to the snapshot of the last completed
+// restore first.
+func (e *Engine) restoreBaselineSnapshotToRevertLocked() string {
+	if e.restore == nil || e.IsRestoring {
+		return ""
+	}
+
+	e.restore.RLock()
+	defer e.restore.RUnlock()
+
+	if e.restore.State != btypes.ProgressStateError && e.restore.State != btypes.ProgressStateCanceled {
+		return ""
+	}
+	if !e.restore.volumeDevOpened {
+		return ""
+	}
+	return e.restore.SnapshotName
+}
+
+// revertRestoreBaseline reverts the volume head to the restore baseline if
+// the previous restore cycle may have left it partially overwritten. It must
+// run before the restore data path is set up, because the revert recreates
+// the raid bdev.
+//
+// If the engine is not running or a replica is still rebuilding, it returns
+// an error and leaves the restore state as is; the next attempt reverts.
+//
+// Any other revert failure clears LastRestored and volumeDevOpened, so the
+// next attempt skips the revert and runs a full restore instead of failing
+// the same way again.
+func (e *Engine) revertRestoreBaseline(spdkClient *spdkclient.Client) error {
+	e.Lock()
+	snapshotName := e.restoreBaselineSnapshotToRevertLocked()
+	restore := e.restore
+	var transientErr error
+	if snapshotName != "" {
+		transientErr = e.revertRestoreBaselineBlockerLocked()
+	}
+	e.Unlock()
+
+	if snapshotName == "" {
+		return nil
+	}
+	if transientErr != nil {
+		return errors.Wrapf(transientErr, "cannot revert the volume head to restore baseline snapshot %v yet", snapshotName)
+	}
+
+	e.log.Infof("Reverting the volume head to restore baseline snapshot %v before the next restore", snapshotName)
+	if err := snapshotRevertFn(e, spdkClient, snapshotName); err != nil {
+		restore.Lock()
+		restore.LastRestored = ""
+		restore.volumeDevOpened = false
+		restore.Unlock()
+		e.log.WithError(err).Warnf("Failed to revert the volume head to restore baseline snapshot %v; stale blocks from the failed restore may remain and the next restore will be a full restore", snapshotName)
+		return errors.Wrapf(err, "failed to revert the volume head to restore baseline snapshot %v; the next restore will be a full restore", snapshotName)
+	}
+
+	restore.Lock()
+	restore.volumeDevOpened = false
+	restore.Unlock()
+	return nil
+}
+
+// revertRestoreBaselineBlockerLocked returns the reason a baseline revert
+// must wait, or nil. The caller holds the engine lock.
+func (e *Engine) revertRestoreBaselineBlockerLocked() error {
+	if e.State != types.InstanceStateRunning {
+		return fmt.Errorf("engine %s is in state %v", e.Name, e.State)
+	}
+	for replicaName, replicaStatus := range e.backends {
+		if isBackendDispatchable(replicaStatus) && replicaStatus.Mode() == types.ModeWO {
+			return fmt.Errorf("replica %s is still rebuilding", replicaName)
+		}
+	}
+	return nil
+}
+
 func (e *Engine) backupRestore(backupURL string, concurrentLimit int32) error {
 	backupURL = butil.UnescapeURL(backupURL)
 
@@ -2561,7 +2762,10 @@ func (e *Engine) backupRestore(backupURL string, concurrentLimit int32) error {
 		"concurrentLimit": concurrentLimit,
 	}).Info("Starting full backup restore")
 
-	return backupstore.RestoreDeltaBlockBackup(e.ctx, &backupstore.DeltaRestoreConfig{
+	// The restore cycle's own context, not the engine's: FinalizeRestore and
+	// signalStop cancel it, so an aborted restore also ends the backupstore
+	// block producers, not just the workers.
+	return backupstore.RestoreDeltaBlockBackup(e.restore.Context(), &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        e.restore,
 		Filename:        "",
@@ -2578,7 +2782,8 @@ func (e *Engine) backupRestoreIncrementally(backupURL, lastRestored string, conc
 		"concurrentLimit": concurrentLimit,
 	}).Info("Starting incremental backup restore")
 
-	return backupstore.RestoreDeltaBlockBackupIncrementally(e.ctx, &backupstore.DeltaRestoreConfig{
+	// See backupRestore for why this passes the restore cycle's context.
+	return backupstore.RestoreDeltaBlockBackupIncrementally(e.restore.Context(), &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        e.restore,
 		LastBackupName:  lastRestored,
@@ -2589,8 +2794,8 @@ func (e *Engine) backupRestoreIncrementally(backupURL, lastRestored string, conc
 
 func (e *Engine) completeBackupRestore(spdkClient *spdkclient.Client, backupSnapshotName string) (err error) {
 	// waitForRestoreComplete only reads e.restore fields under e.restore.RLock;
-	// no engine lock is needed (and must not be held — SnapshotCreate/Delete acquire it).
-	waitErr := e.waitForRestoreComplete()
+	// no engine lock is needed (and must not be held - SnapshotCreate/Delete acquire it).
+	waitErr := e.waitForRestoreComplete(spdkClient)
 
 	// Acquire the engine lock to mutate shared fields and tear down the temporary
 	// NVMe-TCP target. This runs regardless of success or failure so that the target
@@ -2621,12 +2826,26 @@ func (e *Engine) completeBackupRestore(spdkClient *spdkclient.Client, backupSnap
 	e.Unlock()
 
 	if waitErr != nil {
+		updateRequired := false
 		e.Lock()
 		e.IsRestoring = false
+		// Restore writes go through the raid bdev, so losing it is an engine failure rather than a replica one.
+		if bdevMap, err := GetBdevMap(spdkClient); err != nil {
+			e.log.WithError(err).Warn("Failed to get bdev map after backup restore failure")
+		} else if _, raidErr := e.getRaidBdevNoLock(bdevMap); raidErr != nil {
+			e.applyValidateAndUpdateErrorNoLock(raidErr, &updateRequired)
+		}
 		if e.restore != nil {
-			e.restore.UpdateRestoreStatus(e.restore.SnapshotName, 0, waitErr)
+			// The watcher gave up before the backupstore workers finished.
+			// Stop the workers that are between blocks and record the outcome
+			// before any late worker report can change it.
+			e.restore.signalStop()
+			e.restore.FinalizeRestore(waitErr)
 		}
 		e.Unlock()
+		if updateRequired {
+			e.UpdateCh <- nil
+		}
 		return errors.Wrapf(waitErr, "failed to wait for engine restore complete")
 	}
 
@@ -2635,11 +2854,7 @@ func (e *Engine) completeBackupRestore(spdkClient *spdkclient.Client, backupSnap
 		e.Lock()
 		e.IsRestoring = false
 		if e.restore != nil {
-			if err != nil {
-				e.restore.UpdateRestoreStatus(e.restore.SnapshotName, 0, err)
-			} else {
-				e.restore.FinishRestore()
-			}
+			e.restore.FinalizeRestore(err)
 		}
 		e.Unlock()
 	}()
@@ -2702,6 +2917,12 @@ func (e *Engine) cleanupTemporaryNvmeTcpTargetForRestore(spdkClient *spdkclient.
 	e.cleanupTemporaryNvmeTcpTargetForRestoreLocked(spdkClient, superiorPortAllocator, reason)
 }
 
+// cleanupTemporaryNvmeTcpTargetForRestoreLocked removes the temporary
+// NVMe-TCP target and releases its port. A StopExposeBdev failure is not
+// returned. Both the next restore and the engine deletion call StopExposeBdev
+// on the volume NQN before anything else, so a subsystem left behind here is
+// removed then. Reusing the port is safe because SPDK shares a TCP listener
+// across subsystems and hosts connect by NQN.
 func (e *Engine) cleanupTemporaryNvmeTcpTargetForRestoreLocked(spdkClient *spdkclient.Client, superiorPortAllocator *commonbitmap.Bitmap, reason string) {
 	if e.Frontend != types.FrontendEmpty || e.NvmeTcpTarget == nil {
 		return
@@ -2722,27 +2943,188 @@ func (e *Engine) cleanupTemporaryNvmeTcpTargetForRestoreLocked(spdkClient *spdkc
 	}
 }
 
-func (e *Engine) waitForRestoreComplete() error {
+// restoreIdleTimeout is how long a restore may go without completing a block
+// before the engine aborts it. It also bounds the final sync and close, which
+// report no blocks: it must be long enough for a normal flush over a slow but
+// live path, and it is the only thing that ends a sync over a path that never
+// connected.
+//
+// This is a variable so tests can shorten it.
+var restoreIdleTimeout = 10 * time.Minute
+
+// idleTimer tracks how long the reported block count has gone without
+// changing, and expires once that exceeds the timeout. The caller supplies
+// the current time, which keeps tests deterministic.
+type idleTimer struct {
+	timeout        time.Duration
+	lastReported   uint64
+	lastReportedAt time.Time
+}
+
+// newIdleTimer returns a timer whose idle clock starts at now. If blocks
+// are reported before the first check, that check sees a changed count and
+// restarts the clock.
+func newIdleTimer(timeout time.Duration, now time.Time) *idleTimer {
+	return &idleTimer{
+		timeout:        timeout,
+		lastReportedAt: now,
+	}
+}
+
+// check records the report count seen at now. A changed count restarts the
+// timer. It returns how long the count has been unchanged and whether that
+// exceeds the timeout.
+func (t *idleTimer) check(reported uint64, now time.Time) (idleFor time.Duration, expired bool) {
+	if reported != t.lastReported {
+		t.lastReported = reported
+		t.lastReportedAt = now
+		return 0, false
+	}
+	idleFor = now.Sub(t.lastReportedAt)
+	return idleFor, idleFor > t.timeout
+}
+
+// listNvmeIOPathsFn lists the NVMe I/O paths of every bdev on the local SPDK
+// target in one RPC. It is a variable so tests can replace it.
+var listNvmeIOPathsFn = func(spdkClient *spdkclient.Client) ([]spdktypes.BdevNvmePollGroupIoPaths, error) {
+	return spdkClient.BdevNvmeGetIoPaths("")
+}
+
+// findReplicaWithoutUsableIOPath returns the first replica, in name order,
+// that has no usable I/O path on some reactor, and a description of the
+// unusable paths. It returns empty strings when every replica is healthy.
+// All replicas are evaluated from one SPDK query, so a query error means no
+// replica could be checked.
+func (e *Engine) findReplicaWithoutUsableIOPath(spdkClient *spdkclient.Client) (string, string, error) {
+	type replicaBdev struct {
+		replicaName string
+		bdevName    string
+	}
+
+	e.RLock()
+	candidates := make([]replicaBdev, 0, len(e.backends))
+	for replicaName, backend := range e.backends {
+		if backend.Mode() == types.ModeERR || backend.BdevName() == "" {
+			continue
+		}
+		candidates = append(candidates, replicaBdev{replicaName: replicaName, bdevName: backend.BdevName()})
+	}
+	e.RUnlock()
+
+	// Name order makes the result stable when more than one replica is broken.
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].replicaName < candidates[j].replicaName })
+
+	if len(candidates) == 0 {
+		return "", "", nil
+	}
+
+	pollGroups, err := listNvmeIOPathsFn(spdkClient)
+	if err != nil {
+		return "", "", errors.Wrap(err, "failed to query NVMe I/O paths")
+	}
+	for _, candidate := range candidates {
+		usable, detail := nvmeEveryPollGroupHasUsableIOPath(nvmeIOPathsOfBdev(pollGroups, candidate.bdevName))
+		if !usable {
+			e.log.Warnf("Replica %s bdev %s has a reactor without a usable I/O path: %s", candidate.replicaName, candidate.bdevName, detail)
+			return candidate.replicaName, detail, nil
+		}
+	}
+	return "", "", nil
+}
+
+// recordBrokenReplicaAsRestoreErrorSource records the first replica without a
+// usable I/O path as the restore error source, so the manager fails only that
+// replica. This is best effort: the broken path may not be the cause of the
+// failure. When no broken replica is found, or the I/O path query fails, the
+// error stays at the engine level.
+func (e *Engine) recordBrokenReplicaAsRestoreErrorSource(spdkClient *spdkclient.Client) {
+	replicaName, _, queryErr := e.findReplicaWithoutUsableIOPath(spdkClient)
+	if queryErr != nil {
+		e.log.WithError(queryErr).Warn("Cannot check replica I/O paths, so no replica is recorded as the restore error source")
+	}
+	e.restore.RecordErrorSource(replicaName)
+}
+
+// restorePreflightRetryInterval and restorePreflightTimeout control how often
+// and for how long the restore preflight re-checks a broken replica I/O path
+// before giving up. The timeout must exceed replicaCtrlrLossTimeoutSec,
+// because SPDK can still reconnect the controller within that time. They are
+// package-level variables so tests can adjust them.
+var (
+	restorePreflightRetryInterval = 5 * time.Second
+	restorePreflightTimeout       = 2 * replicaCtrlrLossTimeoutSec * time.Second
+)
+
+// preflightReplicaIOPathsForRestore verifies that every replica has a usable
+// NVMe I/O path before a restore starts. A broken path is re-checked until
+// the preflight timeout, so a transient reconnect does not fail the restore.
+// On failure it returns the name of the broken replica so the caller can
+// record it as the restore error source.
+//
+// If the SPDK query keeps failing until the timeout, the restore does not
+// start and the returned name is empty.
+//
+// It sleeps between re-checks. Do not call it with the engine lock held.
+func (e *Engine) preflightReplicaIOPathsForRestore(spdkClient *spdkclient.Client) (string, error) {
+	deadline := time.Now().Add(restorePreflightTimeout)
+	for {
+		replicaName, detail, queryErr := e.findReplicaWithoutUsableIOPath(spdkClient)
+		if replicaName == "" && queryErr == nil {
+			return "", nil
+		}
+
+		var reason error
+		if replicaName != "" {
+			reason = fmt.Errorf("replica %s has no usable NVMe I/O path (%s)", replicaName, detail)
+		} else {
+			reason = errors.Wrap(queryErr, "cannot verify the replica NVMe I/O paths")
+		}
+		if time.Now().After(deadline) {
+			return replicaName, errors.Wrapf(reason, "restore preflight failed after re-checking for %v", restorePreflightTimeout)
+		}
+		e.log.WithError(reason).Warnf("Restore preflight check did not pass, re-checking in %v; giving up in %v", restorePreflightRetryInterval, time.Until(deadline).Truncate(time.Second))
+		time.Sleep(restorePreflightRetryInterval)
+	}
+}
+
+// waitForRestoreComplete blocks until the restore completes, fails, is
+// canceled, or exceeds the idle timeout. On failure or timeout, it records a
+// replica with a broken I/O path, if any, as the error source.
+func (e *Engine) waitForRestoreComplete(spdkClient *spdkclient.Client) error {
+	idleTimeout := restoreIdleTimeout
+
 	e.log.WithFields(logrus.Fields{
 		"interval":     restorePeriodicRefreshInterval.String(),
+		"idleTimeout":  idleTimeout.String(),
 		"snapshotName": e.RestoringSnapshotName,
 	}).Info("Waiting for restore to complete")
 
-	err := retrygo.New(
+	timer := newIdleTimer(idleTimeout, time.Now())
+
+	return retrygo.New(
 		retrygo.Delay(restorePeriodicRefreshInterval),
 		retrygo.MaxDelay(restorePeriodicRefreshInterval),
 		retrygo.DelayType(retrygo.FixedDelay),
-		retrygo.Attempts(0), // retry forever until success or unrecoverable error
+		retrygo.Attempts(0), // retry until success, error, cancellation, or the idle timeout expires
 	).Do(
 		func() error {
 			e.restore.RLock()
 			restoreProgress := e.restore.Progress
+			restoreReports := e.restore.statusReports
 			restoreError := e.restore.Error
 			restoreState := e.restore.State
 			e.restore.RUnlock()
 
 			if restoreState == btypes.ProgressStateCanceled {
 				return retrygo.Unrecoverable(fmt.Errorf("%v", btypes.ErrorMsgRestoreCancelled))
+			}
+			if restoreError != "" {
+				err := fmt.Errorf("%v", restoreError)
+				e.log.WithError(err).Error("Found backup restoration error")
+				// A replica I/O path that breaks mid-restore surfaces as a
+				// write error from backupstore, not as an idle restore.
+				e.recordBrokenReplicaAsRestoreErrorSource(spdkClient)
+				return retrygo.Unrecoverable(err)
 			}
 			if restoreProgress == 100 {
 				e.log.Infof("Backup restore is done: %v%%", restoreProgress)
@@ -2755,21 +3137,16 @@ func (e *Engine) waitForRestoreComplete() error {
 				"snapshotName": e.RestoringSnapshotName,
 			}).Debug("Restore is still in progress")
 
-			if restoreError != "" {
-				err := fmt.Errorf("%v", restoreError)
-				e.log.WithError(err).Error("Found backup restoration error")
+			if idleFor, expired := timer.check(restoreReports, time.Now()); expired {
+				err := fmt.Errorf("restore idle: no block completed for %v at %v%%, timeout %v", idleFor.Truncate(time.Second), restoreProgress, idleTimeout)
+				e.log.WithError(err).Error("Aborting idle restore")
+				e.recordBrokenReplicaAsRestoreErrorSource(spdkClient)
 				return retrygo.Unrecoverable(err)
 			}
 
 			return fmt.Errorf("restore is still in progress")
 		},
 	)
-
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 func (e *Engine) RestoreStatus() (*spdkrpc.RestoreStatusResponse, error) {
@@ -2779,6 +3156,11 @@ func (e *Engine) RestoreStatus() (*spdkrpc.RestoreStatusResponse, error) {
 
 	e.RLock()
 	defer e.RUnlock()
+
+	// Otherwise an engine failure would be reported as a restore error on every replica.
+	if e.State == types.InstanceStateError {
+		return nil, fmt.Errorf("cannot get restore status for engine %v in state %v: %v", e.Name, e.State, e.ErrorMsg)
+	}
 
 	if e.restore == nil {
 		for replicaName, replicaStatus := range e.backends {
@@ -2798,16 +3180,42 @@ func (e *Engine) RestoreStatus() (*spdkrpc.RestoreStatusResponse, error) {
 	lastRestored := e.restore.LastRestored
 	currentRestoringBackup := e.restore.CurrentRestoringBackup
 	backupURL := e.restore.BackupURL
+	errorSourceReplicaName := e.restore.ErrorSourceReplicaName
 	e.restore.RUnlock()
 
+	// The restore error is reported in exactly one place. If the replica that
+	// caused the error is still a member of this engine, the error appears
+	// only on that replica's entry, and the control plane fails only that
+	// replica. In every other case the error is engine-level and is reported
+	// through EngineError. Copying the error to every replica's entry would
+	// fail healthy replicas for a problem they did not cause.
+	if _, sourceIsMember := e.backends[errorSourceReplicaName]; !sourceIsMember {
+		errorSourceReplicaName = ""
+	}
+	// An error without a source replica is not final while the restore is
+	// still running: a backupstore worker publishes its error first, and the
+	// restore watcher needs up to one poll interval to inspect the replica
+	// I/O paths and record the source. Reporting the error in that window
+	// would make the control plane treat a replica failure as an engine
+	// failure. Hold the error back until the restore has ended; the next
+	// status poll then reports it, attributed or not.
+	engineErrorIsFinal := !e.IsRestoring
+	if restoreError != "" && errorSourceReplicaName == "" && engineErrorIsFinal {
+		resp.EngineError = restoreError
+	}
+
 	for replicaName, replicaStatus := range e.backends {
+		replicaError := ""
+		if replicaName == errorSourceReplicaName {
+			replicaError = restoreError
+		}
 		resp.Status[replicaStatus.Address()] = &spdkrpc.ReplicaRestoreStatusResponse{
 			ReplicaName:            replicaName,
 			ReplicaAddress:         GetBackendReplicaURL(replicaStatus.Address()),
 			IsRestoring:            e.IsRestoring,
 			LastRestored:           lastRestored,
 			Progress:               int32(restoreProgress),
-			Error:                  restoreError,
+			Error:                  replicaError,
 			State:                  string(restoreState),
 			BackupUrl:              backupURL,
 			CurrentRestoringBackup: currentRestoringBackup,
@@ -2817,115 +3225,108 @@ func (e *Engine) RestoreStatus() (*spdkrpc.RestoreStatusResponse, error) {
 	return resp, nil
 }
 
-// Expand performs an online volume expansion for the Longhorn Engine using SPDK.
-// It expands the underlying replica logical volumes (lvol), recreates the SPDK RAID bdev,
-// suspends and resumes frontend I/O as needed, and ensures cleanup and status updates on failure.
-func (e *Engine) Expand(spdkClient *spdkclient.Client, size uint64) (err error) {
-	// Add precheck
-	requireExpansion, err := e.ExpandPrecheck(spdkClient, size)
-	if err != nil {
+// Expand performs an online volume expansion of a RAID1-layout engine without tearing down
+// the RAID bdev or the engine NVMe/TCP target, and returns once the expansion is done.
+//
+// The RAID bdev is created with disable_auto_resize (createRaidBdevNoLock), so it keeps its
+// size until the expansion grows it:
+//  1. For one replica at a time, expand its lvol in place, while it stays exposed, and wait
+//     until its NVMe bdev, which stays attached to the RAID bdev, reports the new size.
+//  2. Like the V1 engine, mark the replicas that failed as ERR and remove them from the RAID
+//     bdev. The expansion fails only if every replica failed.
+//  3. Grow the RAID bdev with bdev_raid_resize.
+func (e *Engine) Expand(spdkClient *spdkclient.Client, size uint64) error {
+	expand, err := e.startExpansion(spdkClient, size)
+	if err != nil || expand == nil {
 		return err
 	}
+	return expand()
+}
 
-	e.Lock()
-	originalSize := e.SpecSize
-	if !requireExpansion {
-		if e.SpecSize < size {
-			e.SpecSize = size
+// StartExpand is Expand, but returns once the expansion has started, like the V1 engine
+// controller, since expanding the replicas one at a time can take longer than a request.
+// The caller waits until the engine no longer reports IsExpanding.
+func (e *Engine) StartExpand(spdkClient *spdkclient.Client, size uint64) error {
+	expand, err := e.startExpansion(spdkClient, size)
+	if err != nil || expand == nil {
+		return err
+	}
+	go func() {
+		if err := expand(); err != nil {
+			e.log.WithError(err).Errorf("Failed to expand engine to size %v", size)
 		}
-		// Clear stale expansion error from a previous partial failure,
-		// since there is nothing left to expand.
-		e.lastExpansionError = ""
-		e.lastExpansionFailedAt = ""
-		e.Unlock()
-		return nil
+		select {
+		case e.UpdateCh <- nil:
+		default:
+		}
+	}()
+	return nil
+}
+
+// startExpansion prechecks the expansion under the engine lock. If there is something to
+// expand, it marks the engine as expanding and returns expand, which keeps the engine lock
+// until the expansion is done. Otherwise it releases the lock and returns a nil expand.
+func (e *Engine) startExpansion(spdkClient *spdkclient.Client, size uint64) (expand func() error, err error) {
+	e.Lock()
+	defer func() {
+		if expand == nil {
+			e.Unlock()
+		}
+	}()
+
+	requireExpansion, err := e.expandPrecheckNoLock(size)
+	if err != nil {
+		return nil, err
 	}
-	defer e.Unlock()
-	if e.isExpanding {
-		return fmt.Errorf("%w", ErrExpansionInProgress)
+	if !requireExpansion {
+		raidSize, err := e.getRaidBdevSizeNoLock(spdkClient)
+		if err != nil {
+			return nil, err
+		}
+		// An engine in the error state takes the full path, which checks the RAID bdev
+		// members and moves it back to running.
+		if raidSize >= size && e.SpecSize >= size && e.State == types.InstanceStateRunning {
+			// Clear stale expansion error from a previous partial failure,
+			// since there is nothing left to expand.
+			e.lastExpansionError = ""
+			e.lastExpansionFailedAt = ""
+			return nil, nil
+		}
+		// An earlier expansion expanded the replicas but did not grow the RAID bdev.
+		e.log.Infof("Replicas are already at size %v, but raid bdev %s is at size %v, completing the expansion", size, e.Name, raidSize)
 	}
+
+	if e.Frontend == types.FrontendUBLK {
+		return nil, fmt.Errorf("not support ublk frontend for expansion for engine %s", e.Name)
+	}
+
+	originalSize := e.SpecSize
 	e.isExpanding = true
 	e.lastExpansionFailedAt = ""
 	e.lastExpansionError = ""
 
-	e.log.Info("Expanding engine frontend")
+	e.log.Infof("Expanding engine from size %v to %v without tearing down raid bdev", originalSize, size)
 
-	defer func() {
-		e.isExpanding = false
-		e.finishExpansion(originalSize, size, err)
-	}()
+	return func() (err error) {
+		defer e.Unlock()
+		defer func() {
+			e.isExpanding = false
+			e.finishExpansion(originalSize, size, err)
+		}()
 
-	var expandErr error
-
-	replicaClients, err := e.getReplicaClients()
-	if err != nil {
-		return err
-	}
-	defer e.closeReplicaClients(replicaClients)
-
-	e.log.Infof("Stopping to expose RAID bdev for engine %s", e.Name)
-	switch e.Frontend {
-	case types.FrontendUBLK:
-		return fmt.Errorf("not support ublk frontend for expansion for engine %s", e.Name)
-	case types.FrontendSPDKTCPBlockdev, types.FrontendSPDKTCPNvmf:
-		if err := spdkClient.StopExposeBdev(e.NvmeTcpTarget.Nqn); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
-			return errors.Wrapf(err, "failed to stop exposing bdev for engine %s", e.Name)
-		}
-	}
-
-	e.log.Infof("Tearing down RAID bdev for engine %s", e.Name)
-	raidBdevUUID, err := e.tearDownRaidBdev(spdkClient)
-	if err != nil {
-		return errors.Wrap(err, "failed to tear down expansion")
-	}
-	if e.RaidBdevUUID == "" {
-		e.RaidBdevUUID = raidBdevUUID
-	}
-
-	// Perform expansion
-	// We should always try to reconstruct the RAID bdev even if the expansion fails.
-	if err := e.expandReplicas(spdkClient, replicaClients, size); err != nil {
-		e.log.WithError(err).Errorf("Failed to expand replicas for engine %s", e.Name)
-		// If expansion failed, we should return the error to the caller,
-		// but we still need to Reconstruct the RAID bdev and Expose it
-		// to make sure volume is still usable (with old size).
-		// We will capture this error and return it at the end of the function.
-		// We don't return here because we need to reconstruct the RAID bdev.
-		// If we return here, the volume will be lost as we already tear down the RAID bdev.
-		// We will return this error after the deferred functions are executed.
-		// However, the err variable is named return variable, so we can just assign it.
-		// But we need to be careful not to overwrite it with nil if subsequent steps succeed.
-		// So we use a separate variable.
-		expandErr = err
-	}
-
-	e.log.Infof("Reconstructing RAID bdev for engine %s", e.Name)
-	if err := e.reconstructRaidBdev(spdkClient, e.RaidBdevUUID); err != nil {
-		return errors.Wrap(err, "failed to reconstruct RAID bdev")
-	}
-
-	switch e.Frontend {
-	case types.FrontendSPDKTCPBlockdev, types.FrontendSPDKTCPNvmf:
-		cntlid := getTargetCntlid(e.NvmeTcpTarget.IP, e.NvmeTcpTarget.Port)
-		// Preserve the current ANA state across the expand. If this engine
-		// was demoted to inaccessible during a switchover, re-exposing with
-		// optimized would create a dual-write window.
-		currentANAState := e.NvmeTcpTarget.ANAState
-		if currentANAState == "" {
-			currentANAState = NvmeTCPANAStateOptimized
-		}
-		spdkANAState, err := toSPDKListenerANAState(currentANAState)
+		replicaClients, err := e.getReplicaClients()
 		if err != nil {
-			return errors.Wrapf(err, "invalid ANA state %q for engine target %v during expand", currentANAState, e.Name)
+			return err
 		}
-		if err := e.startExposeNVMeTCPTarget(spdkClient, currentANAState, spdkANAState, cntlid); err != nil {
-			return errors.Wrapf(err, "failed to start exposing RAID bdev for engine target %v", e.Name)
-		}
-	case types.FrontendEmpty:
-		e.log.Infof("Skipping RAID bdev exposure for engine %s after expansion because frontend is empty", e.Name)
-	}
+		defer e.closeReplicaClients(replicaClients)
 
-	return expandErr
+		// Replica.Expand does nothing for a replica already at size, so this also completes
+		// an earlier expansion.
+		if err := e.expandReplicas(spdkClient, replicaClients, size); err != nil {
+			return err
+		}
+		return e.growRaidBdevNoLock(spdkClient, size)
+	}, nil
 }
 
 // ExpandViaBackendReset expands the engine by resetting each backend
@@ -2943,11 +3344,9 @@ func (e *Engine) Expand(spdkClient *spdkclient.Client, size uint64) (err error) 
 //
 // This is the path used for EC volumes: ShardGroupController already drove
 // ShardExpand + ShardGroupExpand against the ShardGroup process, so by the
-// time EngineExpand arrives the backend lvol has been resized. RAID1 still
-// uses the tear-down/expand-replicas/reconstruct cycle in Engine.Expand;
-// both layouts are expected to converge on this method once the
-// reset-refresh path is verified reliable on the SPDK build the branch
-// ships against.
+// time EngineExpand arrives the backend lvol has been resized. RAID1 uses
+// Engine.Expand, which expands the replicas itself and grows its RAID bdev,
+// created with disable_auto_resize, with an explicit bdev_raid_resize.
 func (e *Engine) ExpandViaBackendReset(spdkClient *spdkclient.Client, size uint64) (err error) {
 	const (
 		pollInterval = 500 * time.Millisecond
@@ -3032,6 +3431,10 @@ func (e *Engine) ExpandViaBackendReset(spdkClient *spdkclient.Client, size uint6
 	}
 }
 
+// finishExpansion records the result of an expansion. On success the engine moves to toSize,
+// even if some replicas failed: they were removed from the RAID bdev, which already serves
+// toSize, and their failure stays in lastExpansionError as a warning. On failure the engine
+// keeps fromSize.
 func (e *Engine) finishExpansion(fromSize, toSize uint64, err error) {
 	if err != nil {
 		e.SpecSize = fromSize
@@ -3047,123 +3450,59 @@ func (e *Engine) finishExpansion(fromSize, toSize uint64, err error) {
 
 	e.State = types.InstanceStateRunning
 	e.ErrorMsg = ""
+	e.SpecSize = toSize
 	if e.lastExpansionError != "" {
-		e.SpecSize = fromSize
 		if e.lastExpansionFailedAt == "" {
 			e.lastExpansionFailedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		}
-		e.log.Warnf("Partially failed to expand from size %v to %v; keeping engine size at %v: %v",
-			fromSize, toSize, fromSize, e.lastExpansionError)
+		e.log.Warnf("Expanded from size %v to %v, but some replicas failed and were removed from the raid bdev: %v",
+			fromSize, toSize, e.lastExpansionError)
 		return
 	}
 
-	e.SpecSize = toSize
 	e.log.Infof("Succeeded to expand from size %v to %v", fromSize, toSize)
 }
 
-func (e *Engine) tearDownRaidBdev(spdkClient *spdkclient.Client) (bdevUUID string, err error) {
-	bdevRaid, err := spdkClient.BdevRaidGet(e.Name, 0)
-	if err != nil {
-		if jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
-			// RAID bdev does not exist, do nothing
-			return "", nil
-		}
-		return "", errors.Wrapf(err, "failed to get RAID bdev %s", e.Name)
-	}
-	if len(bdevRaid) == 0 {
-		// RAID already deleted, do nothing
-		return "", nil
-	}
-
-	bdevUUID = bdevRaid[0].UUID
-
-	deleted, err := spdkClient.BdevRaidDelete(e.Name)
-	if err != nil {
-		if jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
-			e.log.WithField("engineName", e.Name).Info("RAID bdev already deleted")
-			return bdevUUID, nil
-		}
-		return bdevUUID, err
-	}
-
-	if deleted {
-		return bdevUUID, nil
-	}
-
-	return bdevUUID, fmt.Errorf("failed to delete RAID bdev %s", e.Name)
-}
-
+// expandReplicas expands the replicas one at a time, and makes the NVMe bdev of each one,
+// which stays attached to the RAID bdev, report the new size. Like the V1 engine, it goes
+// through every replica: the replicas that failed are marked as ERR and removed from the RAID
+// bdev, and it fails only if every replica failed.
 func (e *Engine) expandReplicas(spdkClient *spdkclient.Client, replicaClients map[string]*client.SPDKClient, size uint64) error {
 	e.log.Info("Expanding replicas")
 
-	var (
-		wg     sync.WaitGroup
-		mu     sync.Mutex
-		failed = make(map[string]error)
-	)
-
-	recordFailure := func(replicaName string, err error) {
+	failed := make(map[string]error)
+	for _, replicaName := range slices.Sorted(maps.Keys(replicaClients)) {
+		err := expansionReplicaExpand(replicaClients[replicaName], replicaName, size)
 		if err == nil {
-			return
+			err = waitForNvmeBdevSize(spdkClient, e.backends[replicaName].BdevName(), size)
 		}
-		mu.Lock()
-		failed[replicaName] = err
-		mu.Unlock()
+		if err != nil {
+			e.log.WithError(err).WithField("replica", replicaName).Warn("Failed to expand replica")
+			failed[replicaName] = err
+		}
 	}
 
-	for replicaName, replicaClient := range replicaClients {
-		replicaName, replicaClient := replicaName, replicaClient
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					recordFailure(replicaName, fmt.Errorf("panic during replica expansion: %v", r))
-					e.log.WithField("replica", replicaName).Errorf("Panic during replica expansion: %v", r)
-				}
-			}()
-
-			if err := e.expandSingleReplica(spdkClient, replicaName, replicaClient, size); err != nil {
-				recordFailure(replicaName, err)
-			}
-		}()
-	}
-
-	wg.Wait()
-
-	return e.handleReplicaExpandResult(replicaClients, failed)
+	return e.handleReplicaExpandResult(spdkClient, replicaClients, failed)
 }
 
-func (e *Engine) expandSingleReplica(spdkClient *spdkclient.Client, replicaName string, replicaClient *client.SPDKClient, size uint64) error {
-	replicaStatus, ok := e.backends[replicaName]
-	if !ok {
-		e.log.WithField("replica", replicaName).Warn("Replica not found in status map")
-		return nil
-	}
-
-	replica, err := replicaClient.ReplicaGet(replicaName)
+// handleReplicaExpandResult also fails the replicas that raid1 removed from the RAID bdev on
+// its own, for example after a write failed: they are out of sync, so they cannot serve the
+// new size even if they expanded.
+func (e *Engine) handleReplicaExpandResult(spdkClient *spdkclient.Client, replicaClients map[string]*client.SPDKClient, failed map[string]error) error {
+	members, err := e.getRaidBdevMembersNoLock(spdkClient)
 	if err != nil {
-		return errors.Wrap(err, "get replica failure")
-	}
-
-	if replica.SpecSize == size {
-		return nil
-	}
-
-	if err := disconnectNVMfBdev(spdkClient, replicaStatus.BdevName(), disconnectMaxRetries, disconnectRetryInterval); err != nil {
 		return err
 	}
-
-	if err := replicaClient.ReplicaExpand(replicaName, size); err != nil {
-		return err
+	evicted := map[string]error{}
+	for replicaName := range replicaClients {
+		if bdevName := e.backends[replicaName].BdevName(); !members[bdevName] {
+			evicted[replicaName] = fmt.Errorf("base bdev %s is no longer a member of raid bdev %s", bdevName, e.Name)
+			if _, ok := failed[replicaName]; !ok {
+				failed[replicaName] = evicted[replicaName]
+			}
+		}
 	}
 
-	_, err = connectNVMfBdev(spdkClient, replicaName, replicaStatus.Address(), e.ctrlrLossTimeout, e.fastIOFailTimeoutSec, maxRetries, retryInterval)
-	return err
-}
-
-func (e *Engine) handleReplicaExpandResult(replicaClients map[string]*client.SPDKClient, failed map[string]error) error {
 	if len(failed) == 0 {
 		e.log.Info("All replicas expand success")
 		return nil
@@ -3174,14 +3513,15 @@ func (e *Engine) handleReplicaExpandResult(replicaClients map[string]*client.SPD
 	if len(failed) == len(replicaClients) {
 		e.log.WithFields(logrus.Fields{"failedReplicas": aggregatedErr}).
 			Error("All replicas failed to expand")
-		return fmt.Errorf("all replicas failed to expand; aborting RAID recreation: %+v", aggregatedErr)
+		// Like the V1 engine, the replicas that are out of sync are marked as ERR although the
+		// expansion failed. The others still serve the current size.
+		e.markReplicasERR(evicted)
+		return fmt.Errorf("all replicas failed to expand; the raid bdev keeps its size: %+v", aggregatedErr)
 	}
 
-	e.markReplicasERR(failed)
-	e.lastExpansionError = fmt.Sprintf("%+v", aggregatedErr)
 	e.log.WithFields(logrus.Fields{"failedReplicas": aggregatedErr}).
-		Warn("Some replicas failed to expand and have been marked as ERR")
-	return nil
+		Warn("Some replicas failed to expand, marking them as ERR and removing them from the raid bdev")
+	return e.failReplicasForExpansionNoLock(spdkClient, failed)
 }
 
 func aggregateReplicaErrors(failed map[string]error) map[string]string {
@@ -3200,55 +3540,158 @@ func (e *Engine) markReplicasERR(failed map[string]error) {
 	}
 }
 
-func (e *Engine) reconstructRaidBdev(spdkClient *spdkclient.Client, bdevRaidUUID string) (err error) {
-	e.log.WithFields(logrus.Fields{
-		"engineName": e.Name,
-		"volumeName": e.VolumeName,
-		"frontend":   e.Frontend,
-	}).Info("Reconstructing RAID bdev")
+// failReplicasForExpansionNoLock marks the replicas that cannot serve the new size as ERR,
+// records the failure as a warning, and removes their base bdevs from the RAID bdev, which
+// is sized by its smallest base bdev.
+func (e *Engine) failReplicasForExpansionNoLock(spdkClient *spdkclient.Client, failed map[string]error) error {
+	e.markReplicasERR(failed)
+	e.lastExpansionError = fmt.Sprintf("%+v", aggregateReplicaErrors(failed))
 
-	// create the same name of raid bdev
-	replicaBdevList := []string{}
-	for _, replicaStatus := range e.backends {
-		if replicaStatus.Mode() != types.ModeRW {
+	for replicaName := range failed {
+		replicaStatus, ok := e.backends[replicaName]
+		if !ok || replicaStatus.BdevName() == "" {
 			continue
 		}
-		if replicaStatus.BdevName() == "" {
-			continue
+		e.log.Infof("Removing base bdev %s of replica %s from raid bdev %s for expansion", replicaStatus.BdevName(), replicaName, e.Name)
+		if _, err := expansionBdevRaidRemoveBaseBdev(spdkClient, replicaStatus.BdevName()); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+			return errors.Wrapf(err, "failed to remove base bdev %s of replica %s from raid bdev %s", replicaStatus.BdevName(), replicaName, e.Name)
 		}
-		replicaBdevList = append(replicaBdevList, replicaStatus.BdevName())
 	}
-	if len(replicaBdevList) == 0 {
-		return fmt.Errorf("no healthy replica bdevs available for RAID creation")
-	}
-
-	if _, err := spdkClient.BdevRaidCreate(e.Name, spdktypes.BdevRaidLevel1, 0, replicaBdevList, bdevRaidUUID); err != nil {
-		return err
-	}
-
-	// wait the raid bdev is created
-	backoff := wait.Backoff{
-		Steps:    10,
-		Duration: time.Second,
-		Factor:   1.5,
-		Jitter:   0.1,
-		Cap:      time.Second * 10,
-	}
-
-	if err := retry.RetryOnConflict(backoff, func() error {
-		_, err := spdkClient.BdevRaidGet(e.Name, 0)
-		return err
-	}); err != nil {
-		return err
-	}
-
 	return nil
+}
+
+// Retry bounds of the replica bdev size wait and the raid bdev resize, variables so that tests
+// can shorten them.
+var (
+	expansionRetryInterval = 500 * time.Millisecond
+	expansionRetryTimeout  = 20 * time.Second
+)
+
+// growRaidBdevNoLock grows the RAID bdev of the engine to size in place with
+// bdev_raid_resize. The NVMe bdevs of its members must already report size.
+func (e *Engine) growRaidBdevNoLock(spdkClient *spdkclient.Client, size uint64) error {
+	resp, err := e.resizeRaidBdevNoLock(spdkClient, size/helpertypes.MiB)
+	if err != nil {
+		return errors.Wrapf(err, "failed to resize raid bdev %s to size %v", e.Name, size)
+	}
+	e.log.Infof("Resized raid bdev %s from %v to %v blocks (resized: %v)", e.Name, resp.OldBlockcnt, resp.NewBlockcnt, resp.Resized)
+	return nil
+}
+
+// waitForNvmeBdevSize waits until the NVMe bdev bdevName, which stays attached to the RAID
+// bdev, reports at least size. The replica resizes its lvol while it stays exposed, so its
+// NVMe-oF target sends a namespace attribute changed notice, which makes the bdev read the new
+// size.
+func waitForNvmeBdevSize(spdkClient *spdkclient.Client, bdevName string, size uint64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), expansionRetryTimeout)
+	defer cancel()
+
+	err := retrygo.New(
+		retrygo.Context(ctx),
+		retrygo.UntilSucceeded(),
+		retrygo.Delay(expansionRetryInterval),
+		retrygo.DelayType(retrygo.FixedDelay),
+		retrygo.LastErrorOnly(true),
+		retrygo.WrapContextErrorWithLastError(true),
+	).Do(func() error {
+		bdevs, err := expansionBdevGetBdevs(spdkClient, bdevName)
+		if err != nil {
+			return err
+		}
+		if len(bdevs) != 1 {
+			return fmt.Errorf("found %d bdevs for %s", len(bdevs), bdevName)
+		}
+		if bdevSize := bdevs[0].NumBlocks * uint64(bdevs[0].BlockSize); bdevSize < size {
+			return fmt.Errorf("bdev %s reports size %v, smaller than %v", bdevName, bdevSize, size)
+		}
+		return nil
+	})
+	return errors.Wrapf(retryLastError(err), "timed out waiting for bdev %s to report size %v", bdevName, size)
+}
+
+// retryLastError returns the last error of the retried function from a retrygo error that
+// also wraps the context error, so that the error stays on a single line.
+func retryLastError(err error) error {
+	var retryErr retrygo.Error
+	if errors.As(err, &retryErr) && retryErr.LastError() != nil {
+		return retryErr.LastError()
+	}
+	return err
+}
+
+// getRaidBdevMembersNoLock returns the names of the configured base bdevs of the RAID bdev
+// that are not being removed. raid1 schedules the removal of a failed member, which stays
+// configured until the asynchronous removal completes, so it is not counted as a member.
+func (e *Engine) getRaidBdevMembersNoLock(spdkClient *spdkclient.Client) (map[string]bool, error) {
+	bdevRaid, err := e.getRaidBdevInfoNoLock(spdkClient)
+	if err != nil {
+		return nil, err
+	}
+	if bdevRaid.DriverSpecific == nil || bdevRaid.DriverSpecific.Raid == nil {
+		return nil, fmt.Errorf("cannot find the members of raid bdev %s", e.Name)
+	}
+
+	members := map[string]bool{}
+	for _, baseBdev := range bdevRaid.DriverSpecific.Raid.BaseBdevsList {
+		if baseBdev.IsConfigured && !baseBdev.RemoveScheduled && baseBdev.Name != "" {
+			members[baseBdev.Name] = true
+		}
+	}
+	return members, nil
+}
+
+// resizeRaidBdevNoLock grows the RAID bdev from its current members with bdev_raid_resize.
+// SPDK refuses the resize with ENOSPC, keeping the size, if a member is smaller than
+// expectedSizeInMib. It refuses with EBUSY while a base bdev is being removed or added,
+// for example a removal that SPDK started on its own, so a busy RAID bdev is retried.
+func (e *Engine) resizeRaidBdevNoLock(spdkClient *spdkclient.Client, expectedSizeInMib uint64) (spdktypes.BdevRaidResizeResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), expansionRetryTimeout)
+	defer cancel()
+
+	resp, err := retrygo.NewWithData[spdktypes.BdevRaidResizeResponse](
+		retrygo.Context(ctx),
+		retrygo.UntilSucceeded(),
+		retrygo.Delay(expansionRetryInterval),
+		retrygo.DelayType(retrygo.FixedDelay),
+		retrygo.LastErrorOnly(true),
+		retrygo.WrapContextErrorWithLastError(true),
+		retrygo.RetryIf(jsonrpc.IsJSONRPCRespErrorDeviceOrResourceBusy),
+		retrygo.OnRetry(func(_ uint, err error) {
+			e.log.WithError(err).Warnf("Raid bdev %s is busy, will retry resizing it", e.Name)
+		}),
+	).Do(func() (spdktypes.BdevRaidResizeResponse, error) {
+		return expansionBdevRaidResize(spdkClient, e.Name, expectedSizeInMib)
+	})
+	return resp, retryLastError(err)
+}
+
+func (e *Engine) getRaidBdevInfoNoLock(spdkClient *spdkclient.Client) (*spdktypes.BdevInfo, error) {
+	bdevRaid, err := expansionBdevRaidGet(spdkClient, e.Name)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to get raid bdev %s", e.Name)
+	}
+	if len(bdevRaid) == 0 {
+		return nil, fmt.Errorf("raid bdev %s not found", e.Name)
+	}
+	return &bdevRaid[0], nil
+}
+
+func (e *Engine) getRaidBdevSizeNoLock(spdkClient *spdkclient.Client) (uint64, error) {
+	bdevRaid, err := e.getRaidBdevInfoNoLock(spdkClient)
+	if err != nil {
+		return 0, err
+	}
+	return bdevRaid.NumBlocks * uint64(bdevRaid.BlockSize), nil
 }
 
 func (e *Engine) ExpandPrecheck(spdkClient *spdkclient.Client, size uint64) (requireExpansion bool, err error) {
 	e.Lock()
 	defer e.Unlock()
 
+	return e.expandPrecheckNoLock(size)
+}
+
+func (e *Engine) expandPrecheckNoLock(size uint64) (requireExpansion bool, err error) {
 	e.log.Info("Prechecking engine expansion")
 
 	if e.isExpanding {

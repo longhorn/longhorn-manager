@@ -40,9 +40,11 @@ import (
 	safelog "github.com/longhorn/longhorn-spdk-engine/pkg/log"
 )
 
-const (
-	restorePeriodicRefreshInterval = 2 * time.Second
+// restorePeriodicRefreshInterval is how often restore progress is polled.
+// It is a package-level variable so tests can shrink it.
+var restorePeriodicRefreshInterval = 2 * time.Second
 
+const (
 	lvolRangeShallowCopyLength = uint64(1 << 8)
 
 	setParentRetryAttempts = 10
@@ -363,6 +365,7 @@ func (r *Replica) GetAddress() string {
 }
 
 func (r *Replica) prepareIPAndPorts(portCount int32, superiorPortAllocator *commonbitmap.Bitmap) error {
+	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
 	podIP, err := commonnet.GetIPForPod()
 	if err != nil {
 		return err
@@ -683,14 +686,14 @@ func (r *Replica) syncCloneReplicaInfo(spdkClient *spdkclient.Client, bdevLvolMa
 
 	actualParent := rootBdev.DriverSpecific.Lvol.BaseSnapshot
 
-	// Case 1: The chain root's parent is the expected entrypoint — also verify that
+	// Case 1: The chain root's parent is the expected entrypoint - also verify that
 	// the entrypoint itself is correctly parented to the src snapshot.
 	// The entrypoint may have become an orphaned root (empty base_snapshot) if the
 	// src replica was rebuilt: rebuildingDstShallowCopyPrepare detaches all children
 	// of a corrupted or outdated snapshot, including any clone entrypoints, before
 	// deleting or reusing the snapshot. If the instance manager restarted before
 	// RebuildingDstSnapshotCreate could re-parent the entrypoint, the orphaned
-	// entrypoint persists. The chain-root → entrypoint link uses lvol names (not
+	// entrypoint persists. The chain-root -> entrypoint link uses lvol names (not
 	// UUIDs), so it survives the rebuild even though the entrypoint is broken.
 	if actualParent == r.cloneEntrypointLvolName {
 		expectedSrcSnapshotLvolName := GetReplicaSnapshotLvolName(r.cloneSourceReplicaName, r.cloneSourceSnapshotName)
@@ -1342,7 +1345,7 @@ func constructSnapshotLvolMap(replicaName string, bdevLvolMap map[string]*spdkty
 			continue
 		}
 		for _, childLvolName := range bdevLvolMap[curSvcLvol.Name].DriverSpecific.Lvol.Clones {
-			// Exclude clone entrypoint lvols — they are tracked separately
+			// Exclude clone entrypoint lvols - they are tracked separately
 			if IsCloneEntrypointOfReplica(replicaName, childLvolName) || IsCloneEntrypointTmpHeadLvol(childLvolName) {
 				delete(curSvcLvol.Children, childLvolName)
 				continue
@@ -1447,6 +1450,11 @@ func (r *Replica) Create(spdkClient *spdkclient.Client, portCount int32, superio
 	if r.State != types.InstanceStatePending && r.State != types.InstanceStateStopped {
 		updateRequired = false
 		return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "invalid state %s for replica %s creation", r.State, r.Name)
+	}
+
+	// A stopped replica keeps the clone error of its last run. This new run must not report it.
+	if staleErr, cleared := r.clearStaleSnapshotCloneDstError(); cleared {
+		r.log.Infof("Cleared the snapshot clone error left by an earlier attempt: %v", staleErr)
 	}
 
 	defer func() {
@@ -1608,7 +1616,7 @@ func (r *Replica) Delete(spdkClient *spdkclient.Client, cleanupRequired bool, su
 			r.reconstructRequired = true
 		}
 
-		// Rebuild interrupted — SnapshotLvolMap is stale.
+		// Rebuild interrupted - SnapshotLvolMap is stale.
 		if r.State == types.InstanceStateStopped && wasRebuilding && !cleanupRequired {
 			r.reconstructRequired = true
 		}
@@ -1766,16 +1774,8 @@ func (r *Replica) Expand(spdkClient *spdkclient.Client, size uint64) error {
 		return nil
 	}
 
-	// If the bdev is exposed, we must stop exposing it before the resize.
-	reExposeBdev := false
-	if r.IsExposed {
-		if err := spdkClient.StopExposeBdev(helpertypes.GetNQN(r.Name)); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
-			return errors.Wrapf(err, "failed to stop expose replica %v before expansion", r.Name)
-		}
-		r.IsExposed = false
-		reExposeBdev = true
-	}
-
+	// The lvol grows while it stays exposed: the NVMe-oF target notifies the engine of the
+	// new namespace size, so the engine NVMe bdev in the RAID bdev keeps serving I/O.
 	resized, err := spdkClient.BdevLvolResize(r.Alias, util.BytesToMiB(size))
 	if !resized || err != nil {
 		r.log.Warn("Failed to expand replica or returned false; verifying lvol size")
@@ -1801,15 +1801,6 @@ func (r *Replica) Expand(spdkClient *spdkclient.Client, size uint64) error {
 		}
 
 		r.log.Info("Replica expansion succeeded despite earlier error")
-	}
-
-	// If we had previously exposed the bdev, we must re-expose it after the resize.
-	if reExposeBdev {
-		if err := spdkClient.StartExposeBdev(helpertypes.GetNQN(r.Name), r.Head.UUID, generateNGUID(r.Name), r.IP, strconv.Itoa(int(r.PortStart)),
-			helpertypes.InternalHostNQN); err != nil {
-			return errors.Wrapf(err, "failed to start expose replica %v after expansion", r.Name)
-		}
-		r.IsExposed = true
 	}
 
 	// Blindly clean up then update the caches for the head
@@ -2479,7 +2470,7 @@ func (r *Replica) SnapshotCloneDstStart(spdkClient *spdkclient.Client, snapshotN
 		}()
 
 		// Always notify the src replica to clear its snapshotCloningSrcCache
-		// entry — on success as completion, on failure as cleanup.
+		// entry - on success as completion, on failure as cleanup.
 		defer func() {
 			if cleanupErr := srcReplicaServiceCli.ReplicaSnapshotCloneSrcFinish(
 				r.snapshotCloningDstCache.srcReplicaName, r.Name); cleanupErr != nil {
@@ -2866,6 +2857,22 @@ func (r *Replica) doCleanupForSnapshotCloneDst(spdkClient *spdkclient.Client, cl
 	return util.CombineErrors(aggregatedErrors...)
 }
 
+// clearStaleSnapshotCloneDstError drops the error left by a finished clone attempt and returns it.
+// Otherwise longhorn-manager reads this error as the result of the next attempt and never starts it.
+// A "complete" state is kept so a finished clone is not run again. The caller must hold the replica lock.
+func (r *Replica) clearStaleSnapshotCloneDstError() (staleErr string, cleared bool) {
+	if r.isSnapshotCloning || r.snapshotCloningDstCache.cloningState != types.ProgressStateError {
+		return "", false
+	}
+
+	staleErr = r.snapshotCloningDstCache.cloningError
+	r.snapshotCloningDstCache.processedClusters = 0
+	r.snapshotCloningDstCache.totalClusters = 0
+	r.snapshotCloningDstCache.cloningError = ""
+	r.snapshotCloningDstCache.cloningState = ""
+	return staleErr, true
+}
+
 func (r *Replica) snapshotLinkedCloneSrcStart(spdkClient *spdkclient.Client, snapshotName, dstReplicaName string) (err error) {
 	defer func() {
 		err = errors.Wrap(err, "failed to do snapshotLinkedCloneSrcStart")
@@ -2889,7 +2896,7 @@ func (r *Replica) snapshotLinkedCloneSrcStart(spdkClient *spdkclient.Client, sna
 		epAlias := spdktypes.GetLvolAlias(r.LvsName, epLvolName)
 		epBdev, err := spdkClient.BdevLvolGetByName(epAlias, 0)
 		if err != nil {
-			// Entrypoint is in the map but missing from SPDK — stale map entry; recreate.
+			// Entrypoint is in the map but missing from SPDK - stale map entry; recreate.
 			r.log.WithError(err).Warnf("Clone entrypoint %s is in map but not found in SPDK; removing stale entry and recreating", epLvolName)
 			delete(r.cloneEntrypointMap, epLvolName)
 			epInfo = nil
@@ -2975,7 +2982,7 @@ func createCloneEntrypointLvol(spdkClient *spdkclient.Client, log *safelog.SafeL
 	}
 
 	// Step 2: Snapshot the tmp head to create the read-only entrypoint.
-	// After this: srcSnapshot → entrypoint(read-only) → tmpHead(writable, child of entrypoint)
+	// After this: srcSnapshot -> entrypoint(read-only) -> tmpHead(writable, child of entrypoint)
 	epUUID, err := spdkClient.BdevLvolSnapshot(tmpHeadUUID, epLvolName, []spdkclient.Xattr{})
 	if err != nil {
 		if _, delErr := spdkClient.BdevLvolDelete(tmpHeadAlias); delErr != nil {
@@ -3876,7 +3883,7 @@ func (r *Replica) RebuildingDstStart(spdkClient *spdkclient.Client, srcReplicaNa
 	dstHeadLvolAddress := net.JoinHostPort(r.IP, strconv.Itoa(int(r.PortStart)))
 
 	// Snapshots may be deleted below hence this cache will become stale.
-	// On success, RebuildingDstFinish→construct() clears this flag.
+	// On success, RebuildingDstFinish->construct() clears this flag.
 	r.reconstructRequired = true
 
 	// Delete extra snapshots if any
@@ -4692,7 +4699,7 @@ func (r *Replica) RebuildingDstSnapshotCreate(spdkClient *spdkclient.Client, sna
 	}
 	// Guarantee the snapshot lvol has the correct parent after rebuilding.
 	// The ancestor snapshot's parent is a clone entrypoint for linked-clone replicas; however the
-	// entrypoint does not exist on DST at this point — it will be set in RebuildingDstFinish.
+	// entrypoint does not exist on DST at this point - it will be set in RebuildingDstFinish.
 	// Treat it the same as an empty parent here so we do not accidentally call BdevLvolDetachParent.
 	dstSnapParentLvolName := ""
 	if srcSnapSvcLvol.Parent == "" || IsCloneEntrypointLvol(srcSnapSvcLvol.Parent) {
