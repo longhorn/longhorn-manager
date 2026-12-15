@@ -72,10 +72,10 @@ require (
 	github.com/longhorn/go-iscsi-helper v0.0.0-20261111091915-a9bc4284e8cf
 	github.com/longhorn/go-spdk-helper v0.16.0
 	github.com/longhorn/longhorn-engine v1.14.0-dev-20261129
-	github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261129
+	github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261129.0.20261204063402-ac870f0cdb62
 	github.com/longhorn/longhorn-share-manager v1.13.0-rc2
 	github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261129
-	github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf
+	github.com/longhorn/types v0.0.0-20261204020559-88ed1dde3045
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	// dynamiclistener v0.7.1 has nil pointer dereference issues, so temporarily pin to v0.7.0
