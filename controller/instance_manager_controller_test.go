@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 
@@ -1123,5 +1124,311 @@ func (s *TestSuite) TestInterruptModeSettingRecreatesPodWithoutCPUIsolation(c *C
 		for _, isolationArg := range isolationArgs {
 			c.Assert(hasArg(args, isolationArg), Equals, false, Commentf("test case: %v, args: %v", name, args))
 		}
+	}
+}
+
+func drainFakeRecorderEvents(recorder *record.FakeRecorder) []string {
+	events := []string{}
+	for {
+		select {
+		case event := <-recorder.Events:
+			events = append(events, event)
+		default:
+			return events
+		}
+	}
+}
+
+func (s *TestSuite) TestSyncStatusWithPodChecksStorageNetworkAttachment(c *C) {
+	const (
+		storageNetwork = "kube-system/storage-network"
+		otherNetwork   = "kube-system/other-network"
+	)
+	networksAnnotation := string(types.CNIAnnotationNetworks)
+	networkStatusAnnotation := string(types.CNIAnnotationNetworkStatus)
+	deprecatedNetworkStatusAnnotation := string(types.CNIAnnotationNetworksStatus)
+
+	requested := types.CreateCniAnnotation(types.CniNetwork{Name: storageNetwork, Interface: types.StorageNetworkInterface})
+	attached := fmt.Sprintf(`[{"name":"cbr0","interface":"eth0","ips":["%s"]},{"name":"%s","interface":"%s","ips":["192.168.1.10"]}]`,
+		TestIP1, storageNetwork, types.StorageNetworkInterface)
+	attachedToOtherNetwork := fmt.Sprintf(`[{"name":"%s","interface":"%s","ips":["192.168.1.10"]}]`, otherNetwork, types.StorageNetworkInterface)
+
+	runningInstance := map[string]longhorn.InstanceProcess{
+		"instance": {Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStateRunning}},
+	}
+
+	testCases := map[string]struct {
+		storageNetworkSetting string
+		podAnnotations        map[string]string
+		podAbsent             bool
+		podNotReady           bool
+		replicas              map[string]longhorn.InstanceProcess
+		shards                map[string]longhorn.InstanceProcess
+		engineFrontends       map[string]longhorn.InstanceProcess
+		upgradeInProgress     bool
+		previousCondition     longhorn.ConditionStatus
+
+		expectedState     longhorn.InstanceManagerState
+		expectedPodReady  longhorn.ConditionStatus
+		expectedCondition longhorn.ConditionStatus // ConditionStatusUnknown means the condition is absent.
+		expectedEvents    int
+	}{
+		"storage network is not configured": {
+			expectedState:     longhorn.InstanceManagerStateRunning,
+			expectedPodReady:  longhorn.ConditionStatusTrue,
+			expectedCondition: longhorn.ConditionStatusUnknown,
+		},
+		"pod has an IP on the storage network": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested, networkStatusAnnotation: attached},
+			expectedState:         longhorn.InstanceManagerStateRunning,
+			expectedPodReady:      longhorn.ConditionStatusTrue,
+			expectedCondition:     longhorn.ConditionStatusTrue,
+		},
+		"pod reports the IP in the deprecated annotation": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested, deprecatedNetworkStatusAnnotation: attached},
+			expectedState:         longhorn.InstanceManagerStateRunning,
+			expectedPodReady:      longhorn.ConditionStatusTrue,
+			expectedCondition:     longhorn.ConditionStatusTrue,
+		},
+		"pod without the network status is replaced": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			expectedState:         longhorn.InstanceManagerStateError,
+			expectedPodReady:      longhorn.ConditionStatusFalse,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod attached to another network is replaced": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested, networkStatusAnnotation: attachedToOtherNetwork},
+			expectedState:         longhorn.InstanceManagerStateError,
+			expectedPodReady:      longhorn.ConditionStatusFalse,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod with a malformed network status is replaced": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested, networkStatusAnnotation: "not-json"},
+			expectedState:         longhorn.InstanceManagerStateError,
+			expectedPodReady:      longhorn.ConditionStatusFalse,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod with a running replica is kept": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			replicas:              runningInstance,
+			expectedState:         longhorn.InstanceManagerStateRunning,
+			expectedPodReady:      longhorn.ConditionStatusTrue,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod with a running shard is kept": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			shards:                runningInstance,
+			expectedState:         longhorn.InstanceManagerStateRunning,
+			expectedPodReady:      longhorn.ConditionStatusTrue,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod with only an engine frontend is kept during an upgrade": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			engineFrontends:       runningInstance,
+			upgradeInProgress:     true,
+			expectedState:         longhorn.InstanceManagerStateRunning,
+			expectedPodReady:      longhorn.ConditionStatusTrue,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod without instances is replaced during an upgrade": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			upgradeInProgress:     true,
+			expectedState:         longhorn.InstanceManagerStateUpgrading,
+			expectedPodReady:      longhorn.ConditionStatusFalse,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod with only an engine frontend is kept outside an upgrade": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			engineFrontends:       runningInstance,
+			expectedState:         longhorn.InstanceManagerStateRunning,
+			expectedPodReady:      longhorn.ConditionStatusTrue,
+			expectedCondition:     longhorn.ConditionStatusFalse,
+			expectedEvents:        1,
+		},
+		"pod with only a suspended engine frontend is kept outside an upgrade": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			engineFrontends: map[string]longhorn.InstanceProcess{
+				"instance": {Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStateSuspended}},
+			},
+			expectedState:     longhorn.InstanceManagerStateRunning,
+			expectedPodReady:  longhorn.ConditionStatusTrue,
+			expectedCondition: longhorn.ConditionStatusFalse,
+			expectedEvents:    1,
+		},
+		"pod that did not request the configured network is left to the setting sync": {
+			storageNetworkSetting: storageNetwork,
+			expectedState:         longhorn.InstanceManagerStateRunning,
+			expectedPodReady:      longhorn.ConditionStatusTrue,
+			expectedCondition:     longhorn.ConditionStatusUnknown,
+		},
+		"condition of the previous pod is dropped while the pod is not ready": {
+			storageNetworkSetting: storageNetwork,
+			podAnnotations:        map[string]string{networksAnnotation: requested},
+			podNotReady:           true,
+			previousCondition:     longhorn.ConditionStatusFalse,
+			expectedState:         longhorn.InstanceManagerStateStarting,
+			expectedPodReady:      longhorn.ConditionStatusFalse,
+			expectedCondition:     longhorn.ConditionStatusUnknown,
+		},
+		"condition of the previous pod is dropped when the pod is gone": {
+			storageNetworkSetting: storageNetwork,
+			podAbsent:             true,
+			previousCondition:     longhorn.ConditionStatusFalse,
+			expectedState:         longhorn.InstanceManagerStateError,
+			expectedPodReady:      longhorn.ConditionStatusFalse,
+			expectedCondition:     longhorn.ConditionStatusUnknown,
+		},
+	}
+
+	for name, tc := range testCases {
+		fmt.Printf("testing %v\n", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		pIndexer := informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+		sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+		imuIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer()
+
+		imc, err := newTestInstanceManagerController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+
+		c.Assert(sIndexer.Add(newSetting(string(types.SettingNameStorageNetwork), tc.storageNetworkSetting)), IsNil)
+
+		im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1,
+			nil, tc.engineFrontends, tc.replicas, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Status.InstanceShards = tc.shards
+		if tc.previousCondition != "" {
+			im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached,
+				tc.previousCondition, longhorn.InstanceManagerConditionReasonNetworkAttachmentFailed, "")
+		}
+
+		if tc.upgradeInProgress {
+			imu := newInstanceManagerUpgrade("imu-test", TestNode1, im.Spec.Image, longhorn.InstanceManagerUpgradeStateWaitingForSourceIM)
+			c.Assert(imuIndexer.Add(imu), IsNil)
+		}
+
+		pod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, im.Name, im.Namespace, im.Spec.NodeID)
+		pod.Annotations = tc.podAnnotations
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "instance-manager", Ready: !tc.podNotReady}}
+		if !tc.podAbsent {
+			c.Assert(pIndexer.Add(pod), IsNil)
+		}
+
+		// The second sync must not report the same pod again.
+		for range 2 {
+			err = imc.syncStatusWithPod(im)
+			c.Assert(err, IsNil, Commentf("test case: %v", name))
+		}
+
+		c.Assert(im.Status.CurrentState, Equals, tc.expectedState, Commentf("test case: %v", name))
+		podReady := types.GetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady)
+		c.Assert(podReady.Status, Equals, tc.expectedPodReady, Commentf("test case: %v", name))
+		condition := types.GetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached)
+		c.Assert(condition.Status, Equals, tc.expectedCondition, Commentf("test case: %v", name))
+
+		events := drainFakeRecorderEvents(imc.eventRecorder.(*record.FakeRecorder))
+		c.Assert(events, HasLen, tc.expectedEvents, Commentf("test case: %v, events: %v", name, events))
+		for _, event := range events {
+			c.Assert(strings.Contains(event, longhorn.InstanceManagerConditionReasonNetworkAttachmentFailed), Equals, true,
+				Commentf("test case: %v, event: %v", name, event))
+		}
+	}
+}
+
+func (s *TestSuite) TestHandlePodReplacesPodWithoutStorageNetworkDuringLiveUpgrade(c *C) {
+	testCases := map[string]struct {
+		storageNetworkAttached longhorn.ConditionStatus
+		expectPodDeleted       bool
+	}{
+		"pod without the storage network is deleted": {
+			storageNetworkAttached: longhorn.ConditionStatusFalse,
+			expectPodDeleted:       true,
+		},
+		"pod is kept while the upgrade is in progress": {},
+	}
+
+	for name, tc := range testCases {
+		fmt.Printf("testing %v\n", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		pIndexer := informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+		kubeNodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+		imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+		imuIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer()
+		sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+		lhNodeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+
+		imc, err := newTestInstanceManagerController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+
+		createDangerZoneSettingsForV2(c, lhClient, sIndexer)
+
+		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		_, err = kubeClient.CoreV1().Nodes().Create(context.TODO(), kubeNode, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(kubeNodeIndexer.Add(kubeNode), IsNil)
+
+		lhNode := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		_, err = lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), lhNode, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(lhNodeIndexer.Add(lhNode), IsNil)
+
+		im := newInstanceManager("im-upgrade", longhorn.InstanceManagerStateUpgrading, TestNode1, TestNode1, TestIP1,
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestExtraInstanceManagerImage, false)
+		if tc.storageNetworkAttached != "" {
+			im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached,
+				tc.storageNetworkAttached, longhorn.InstanceManagerConditionReasonNetworkAttachmentFailed, "")
+		}
+		_, err = lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), im, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(imIndexer.Add(im), IsNil)
+
+		imu := newInstanceManagerUpgrade("imu-test", TestNode1, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStateWaitingForSourceIM)
+		_, err = lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Create(context.TODO(), imu, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(imuIndexer.Add(imu), IsNil)
+
+		pod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, im.Name, im.Namespace, im.Spec.NodeID)
+		pod.Spec.Containers = []corev1.Container{{Name: "instance-manager", Image: TestExtraInstanceManagerImage}}
+		_, err = kubeClient.CoreV1().Pods(TestNamespace).Create(context.TODO(), pod, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(pIndexer.Add(pod), IsNil)
+
+		err = imc.handlePod(im)
+		c.Assert(err, IsNil, Commentf("test case: %v", name))
+
+		// handlePod creates the replacement in the same call, so check the delete request itself.
+		podDeleted := false
+		for _, action := range kubeClient.Actions() {
+			if action.Matches("delete", "pods") {
+				podDeleted = true
+			}
+		}
+		c.Assert(podDeleted, Equals, tc.expectPodDeleted, Commentf("test case: %v", name))
 	}
 }
