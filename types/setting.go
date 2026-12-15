@@ -1279,8 +1279,10 @@ var (
 	}
 
 	SettingDefinitionAutoCleanupSystemGeneratedSnapshot = SettingDefinition{
-		DisplayName:        "Automatically Cleanup System Generated Snapshot",
-		Description:        "This setting enables Longhorn to automatically cleanup the system generated snapshot before and after replica rebuilding.",
+		DisplayName: "Automatically Cleanup System Generated Snapshot",
+		Description: "This setting enables Longhorn to automatically cleanup the system generated snapshot before and after replica rebuilding. " +
+			"The cleanup before the rebuild is skipped for a failed replica that is reused, so that the rebuild only sends the differences, and the cleanup after the rebuild still runs. " +
+			"It is also done before the rebuild when the engine refuses the rebuild snapshot because the snapshot count or size limit of the volume is reached.",
 		Category:           SettingCategorySnapshot,
 		Type:               SettingTypeBool,
 		Required:           true,
