@@ -13,6 +13,7 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/longhorn/longhorn-manager/datastore"
+	"github.com/longhorn/longhorn-manager/types"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 	lhfake "github.com/longhorn/longhorn-manager/k8s/pkg/client/clientset/versioned/fake"
@@ -82,6 +83,7 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 		name             string
 		kubeNodeExists   bool
 		disksSynced      bool
+		localDataEngine  bool
 		mutate           func(*longhorn.Node, *longhorn.Node)
 		expectedErrorMsg string
 	}{
@@ -226,6 +228,36 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 				newNode.Spec.AllowScheduling = false
 			},
 		},
+		{
+			name:            "changing a disk's provisioning mode is rejected",
+			kubeNodeExists:  true,
+			disksSynced:     true,
+			localDataEngine: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				oldDisk := oldNode.Spec.Disks["disk-1"]
+				oldDisk.Type = longhorn.DiskTypeLVM
+				oldDisk.ProvisioningMode = longhorn.ProvisioningModeThin
+				oldNode.Spec.Disks["disk-1"] = oldDisk
+
+				newDisk := oldDisk
+				// The empty mode is the type default, thick for an lvm disk,
+				// so clearing a thin disk's mode is a change.
+				newDisk.ProvisioningMode = ""
+				newNode.Spec.Disks["disk-1"] = newDisk
+			},
+			expectedErrorMsg: "provisioning mode of disk disk-1 cannot change",
+		},
+		{
+			name:           "thick provisioning mode on a non-lvm disk is rejected",
+			kubeNodeExists: true,
+			disksSynced:    true,
+			mutate: func(_, newNode *longhorn.Node) {
+				disk := newNode.Spec.Disks["disk-1"]
+				disk.ProvisioningMode = longhorn.ProvisioningModeThick
+				newNode.Spec.Disks["disk-1"] = disk
+			},
+			expectedErrorMsg: "cannot be thick provisioned",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -235,6 +267,13 @@ func TestNodeValidatorUpdateLostKubernetesNode(t *testing.T) {
 			if tc.kubeNodeExists {
 				err := validator.ds.KubeNodeInformer.GetStore().Add(&corev1.Node{
 					ObjectMeta: metav1.ObjectMeta{Name: nodeValidatorTestName},
+				})
+				require.NoError(t, err)
+			}
+			if tc.localDataEngine {
+				err := validator.ds.SettingInformer.GetStore().Add(&longhorn.Setting{
+					ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameLocalDataEngine), Namespace: nodeValidatorTestNamespace},
+					Value:      "true",
 				})
 				require.NoError(t, err)
 			}

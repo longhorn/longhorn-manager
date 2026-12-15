@@ -150,10 +150,10 @@ func (m *EnvironmentCheckMonitor) collectEnvironmentCheckData(node *longhorn.Nod
 		}
 	}
 
-	return m.environmentCheck(kubeNode)
+	return m.environmentCheck(node, kubeNode)
 }
 
-func (m *EnvironmentCheckMonitor) environmentCheck(kubeNode *corev1.Node) *CollectedEnvironmentCheckInfo {
+func (m *EnvironmentCheckMonitor) environmentCheck(node *longhorn.Node, kubeNode *corev1.Node) *CollectedEnvironmentCheckInfo {
 	collectedData := &CollectedEnvironmentCheckInfo{
 		conditions: []longhorn.Condition{},
 	}
@@ -170,7 +170,7 @@ func (m *EnvironmentCheckMonitor) environmentCheck(kubeNode *corev1.Node) *Colle
 		isV2DataEngine = false
 	}
 
-	isLocalThinDataEngine := m.isLocalDataEngineThin()
+	isLocalThinDataEngine := m.isLocalDataEngineThin(node)
 
 	m.checkKernelModulesLoaded(kubeNode, isV2DataEngine, isLocalThinDataEngine, collectedData)
 
@@ -399,10 +399,10 @@ func (m *EnvironmentCheckMonitor) checkHugePages(kubeNode *corev1.Node, collecte
 	)
 }
 
-// isLocalDataEngineThin reports whether the local data engine is enabled in
-// thin provisioning mode, which is the only case that needs the thin-pool
-// device-mapper target on the host.
-func (m *EnvironmentCheckMonitor) isLocalDataEngineThin() bool {
+// isLocalDataEngineThin reports whether the local data engine is enabled and
+// the node has a thin lvm disk, which is the only case that needs the
+// thin-pool device-mapper target on the host.
+func (m *EnvironmentCheckMonitor) isLocalDataEngineThin(node *longhorn.Node) bool {
 	isLocalDataEngine, err := m.ds.GetSettingAsBool(types.SettingNameLocalDataEngine)
 	if err != nil {
 		m.logger.WithError(err).Debug("Failed to fetch local-data-engine setting")
@@ -411,12 +411,12 @@ func (m *EnvironmentCheckMonitor) isLocalDataEngineThin() bool {
 	if !isLocalDataEngine {
 		return false
 	}
-	provisioningMode, err := m.ds.GetSettingValueExistedByDataEngine(types.SettingNameDataEngineProvisioningMode, longhorn.DataEngineTypeLocal)
-	if err != nil {
-		m.logger.WithError(err).Debug("Failed to fetch data-engine-provisioning-mode setting")
-		return false
+	for _, disk := range node.Spec.Disks {
+		if disk.Type == longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThin {
+			return true
+		}
 	}
-	return provisioningMode == string(longhorn.VolumeProvisioningModeThin)
+	return false
 }
 
 func (m *EnvironmentCheckMonitor) checkKernelModulesLoaded(kubeNode *corev1.Node, isV2DataEngine, isLocalThinDataEngine bool, collectedData *CollectedEnvironmentCheckInfo) {
