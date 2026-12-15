@@ -428,3 +428,11 @@ func TestToBackingImageResourceExposesConditions(t *testing.T) {
 		t.Fatalf("unexpected Failed condition %+v", failed)
 	}
 }
+
+func TestVolumeSchemaAllowsProvisioningModeOnCreate(t *testing.T) {
+	volumeSchema := NewSchema().Schema("volume")
+	field := volumeSchema.Field("provisioningMode")
+	if !field.Create {
+		t.Fatal("expected provisioningMode to be accepted when creating a volume")
+	}
+}
