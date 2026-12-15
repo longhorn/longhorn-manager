@@ -99,9 +99,11 @@ func (v *volumeMutator) Create(request *admission.Request, newObj runtime.Object
 
 	if volume.Spec.NumberOfReplicas == 0 {
 		// EC (sharded) volumes require exactly one replica; fault tolerance comes from
-		// parity chunks, so the validator rejects any other count.
+		// parity chunks, so the validator rejects any other count. Local volumes hold
+		// exactly one replica too, whatever the default replica count says, since the
+		// validator rejects any other count.
 		numberOfReplicas := 1
-		if volume.Spec.DataLayout.Type != longhorn.VolumeDataLayoutTypeSharded {
+		if volume.Spec.DataLayout.Type != longhorn.VolumeDataLayoutTypeSharded && !types.IsDataEngineLocal(volume.Spec.DataEngine) {
 			count, err := v.getDefaultReplicaCount(volume.Spec.DataEngine)
 			if err != nil {
 				return nil, werror.NewInvalidError(errors.Wrap(err, "failed to get valid number for setting default replica count").Error(), "")

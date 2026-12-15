@@ -449,9 +449,12 @@ func GetSettingValidValue(definition types.SettingDefinition, value string) (str
 		return "", err
 	}
 
-	// Get values from customized value
+	// Get values from customized value. The strict parser keeps a missing v1
+	// or v2 key absent (it fills only the new local key), so a partial value
+	// still fails the validator instead of silently resetting the other
+	// engine to the definition default.
 	if types.IsJSONFormat(value) {
-		values, err = types.ParseDataEngineSpecificSettingWithDefaults(definition, value)
+		values, err = types.ParseDataEngineSpecificSetting(definition, value)
 	} else {
 		values, err = types.ParseSettingSingleValue(definition, value)
 	}

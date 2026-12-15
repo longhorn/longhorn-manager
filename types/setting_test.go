@@ -28,9 +28,11 @@ func TestParseDataEngineSpecificSettingWithDefaultsFillsMissingKeys(t *testing.T
 	}
 }
 
-// The plain parser must stay strict so validation can still reject a value
-// that does not carry every data engine key of the definition.
-func TestParseDataEngineSpecificSettingKeepsMissingKeysAbsent(t *testing.T) {
+// The plain parser stays strict for the v1 and v2 keys, so validation can
+// still reject a partial value, but it fills a missing local key from the
+// definition default: values stored or templated before the local data engine
+// existed carry only the v1 and v2 keys and must stay valid.
+func TestParseDataEngineSpecificSettingFillsOnlyTheLocalKey(t *testing.T) {
 	definition, ok := GetSettingDefinition(SettingNameGuaranteedInstanceManagerCPU)
 	if !ok {
 		t.Fatal("setting definition not found")
@@ -41,16 +43,16 @@ func TestParseDataEngineSpecificSettingKeepsMissingKeysAbsent(t *testing.T) {
 		t.Fatalf("ParseDataEngineSpecificSetting failed: %v", err)
 	}
 
-	if len(values) != 1 {
-		t.Fatalf("a partial value must parse to only the keys it carries, got %v", values)
+	if _, ok := values[longhorn.DataEngineTypeV2]; ok {
+		t.Fatalf("the strict parser must not fill a missing v2 key, got %v", values)
 	}
-	if _, ok := values[longhorn.DataEngineTypeLocal]; ok {
-		t.Fatalf("the strict parser must not fill missing keys, got %v", values)
+	if _, ok := values[longhorn.DataEngineTypeLocal]; !ok {
+		t.Fatalf("a missing local key must be filled from the default, got %v", values)
 	}
 }
 
-// A user-submitted value missing a data engine key must still fail
-// validation, as it did before the defaults fill existed.
+// A user-submitted value missing a v1 or v2 key must still fail validation,
+// while a value from before the local data engine existed must stay valid.
 func TestValidateDataEngineSpecificSettingRejectsPartialValue(t *testing.T) {
 	definition, ok := GetSettingDefinition(SettingNameGuaranteedInstanceManagerCPU)
 	if !ok {
@@ -66,8 +68,11 @@ func TestValidateDataEngineSpecificSettingRejectsPartialValue(t *testing.T) {
 		t.Fatal("setting definition not found")
 	}
 
-	if err := validateSettingInt(intDefinition, `{"v1":"3","v2":"3"}`); err == nil {
-		t.Fatal("a value missing the local key must be rejected")
+	if err := validateSettingInt(intDefinition, `{"v1":"3","v2":"3"}`); err != nil {
+		t.Fatalf("a value from before the local key existed must stay valid: %v", err)
+	}
+	if err := validateSettingInt(intDefinition, `{"v1":"3"}`); err == nil {
+		t.Fatal("a value missing the v2 key must be rejected")
 	}
 	if err := validateSettingInt(intDefinition, `{"v1":"3","v2":"3","local":"1"}`); err != nil {
 		t.Fatalf("a complete value must pass: %v", err)

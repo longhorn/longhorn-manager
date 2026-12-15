@@ -72,6 +72,69 @@ func TestValidateNodeDiskPaths(t *testing.T) {
 	}
 }
 
+func TestValidateLVMDiskDevices(t *testing.T) {
+	testCases := []struct {
+		name          string
+		disks         map[string]longhorn.DiskSpec
+		errorMessages []string
+	}{
+		{
+			name: "distinct devices across disk types",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop4"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/loop7;/dev/loop6"},
+			},
+		},
+		{
+			name: "device listed by two lvm disks",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-lvm-1": {Type: longhorn.DiskTypeLVM, Path: "/dev/loop5"},
+				"disk-lvm-2": {Type: longhorn.DiskTypeLVM, Path: "/dev/loop7;/dev/loop5"},
+			},
+			errorMessages: []string{"belongs to one volume group", "/dev/loop5", "disk-lvm-1", "disk-lvm-2"},
+		},
+		{
+			name: "device that is a block disk's path",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop5"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/loop7;/dev/loop5"},
+			},
+			errorMessages: []string{"already the path of block disk disk-block", "/dev/loop5", "disk-lvm"},
+		},
+		{
+			name: "device that is a filesystem disk's path",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-fs":  {Type: longhorn.DiskTypeFilesystem, Path: "/var/lib/longhorn"},
+				"disk-lvm": {Type: longhorn.DiskTypeLVM, Path: "/var/lib/longhorn"},
+			},
+			errorMessages: []string{"already the path of filesystem disk disk-fs"},
+		},
+		{
+			name: "normalized device matching a block disk's path",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-block": {Type: longhorn.DiskTypeBlock, Path: "/dev/loop5"},
+				"disk-lvm":   {Type: longhorn.DiskTypeLVM, Path: "/dev/../dev/loop5"},
+			},
+			errorMessages: []string{"already the path of block disk disk-block"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLVMDiskDevices(tc.disks)
+			if len(tc.errorMessages) == 0 {
+				require.NoError(t, err)
+				return
+			}
+
+			require.Error(t, err)
+			for _, message := range tc.errorMessages {
+				assert.Contains(t, err.Error(), message)
+			}
+		})
+	}
+}
+
 func TestFilepathCleanWithBDF(t *testing.T) {
 	input := "00:1f.3"
 	cleaned := filepath.Clean(input)
