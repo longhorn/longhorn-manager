@@ -910,9 +910,10 @@ var (
 			"Depending on how you deployed Longhorn, you need to set taint tolerations for user deployed components in Helm chart or deployment YAML file. " +
 			"All Longhorn volumes should be detached before modifying toleration settings. " +
 			"We recommend setting tolerations during Longhorn deployment because the Longhorn system cannot be operated during the update. " +
-			"Multiple tolerations can be set here, and these tolerations are separated by semicolon. For example: \n\n" +
-			"* `key1=value1:NoSchedule; key2:NoExecute:` this toleration tolerates everything because an empty key with operator `Exists` matches all keys, values and effects \n\n" +
-			"* `key1=value1:`  this toleration has empty effect. It matches all effects with key `key1` \n\n" +
+			"Multiple tolerations can be specified and separated by semicolons. For example:\n\n" +
+			"* `key1=value1:NoSchedule; key2:NoExecute`: specifies two tolerations using `Equal` (`key1=value1:NoSchedule`) and `Exists` (`key2:NoExecute`).\n\n" +
+			"* `:`: this toleration tolerates everything because an empty key with operator `Exists` matches all keys, values, and effects.\n\n" +
+			"* `key1=value1:` this toleration has an empty effect and matches all effects with key `key1`.\n\n" +
 			"Because `kubernetes.io` is used as the key of all Kubernetes default tolerations, it should not be used in the toleration settings.\n\n",
 		Category:           SettingCategoryDangerZone,
 		Type:               SettingTypeString,
@@ -926,7 +927,8 @@ var (
 		Description: "This setting configures taint tolerations **only for system managed Kubernetes CSI sidecar components** (e.g., csi-attacher, csi-provisioner, csi-resizer, csi-snapshotter). " +
 			"It is intended for environments where nodes are dedicated for Longhorn storage by applying taints. " +
 			"Multiple tolerations can be specified and separated by semicolons. For example:\n\n" +
-			"* `key1=value1:NoSchedule; key2:NoExecute:` this toleration tolerates everything because an empty key with operator `Exists` matches all keys, values, and effects.\n\n" +
+			"* `key1=value1:NoSchedule; key2:NoExecute`: specifies two tolerations using `Equal` (`key1=value1:NoSchedule`) and `Exists` (`key2:NoExecute`).\n\n" +
+			"* `:`: this toleration tolerates everything because an empty key with operator `Exists` matches all keys, values, and effects.\n\n" +
 			"* `key1=value1:` this toleration has an empty effect and matches all effects with key `key1`.\n\n" +
 			"Because `kubernetes.io` is used as the key for Kubernetes default tolerations, it should not be used in the toleration settings.\n\n",
 		Category:           SettingCategoryGeneral,
@@ -947,7 +949,7 @@ var (
 			"All Longhorn volumes should be detached before modifying node selector settings. " +
 			"We recommend setting node selector during Longhorn deployment because the Longhorn system cannot be operated during the update. " +
 			"Multiple label key-value pairs are separated by semicolon. For example: \n\n" +
-			"* `label-key1=label-value1; label-key2=label-value2` \n\n" +
+			"* `label-key1:label-value1;label-key2:label-value2` \n\n" +
 			"Please see the documentation at https://longhorn.io for more detailed instructions about changing node selector",
 		Category:           SettingCategoryDangerZone,
 		Type:               SettingTypeString,
@@ -966,7 +968,7 @@ var (
 			"2. Configure node selector for system managed Kubernetes CSI sidecar components using this setting.\n\n" +
 			"3. Configure node selector for other system managed components in system-managed-components-node-selector.\n\n" +
 			"Multiple label key-value pairs can be specified and separated by semicolons. For example:\n\n" +
-			"* `label-key1=label-value1; label-key2=label-value2`\n\n",
+			"* `label-key1:label-value1;label-key2:label-value2`\n\n",
 		Category:           SettingCategoryGeneral,
 		Type:               SettingTypeString,
 		Required:           false,
