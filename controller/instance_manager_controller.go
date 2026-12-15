@@ -518,15 +518,21 @@ func shouldRecreateInstanceManagerPodDuringInstanceManagerUpgrade(pod *corev1.Po
 	return !isInstanceManagerUpgradeTransientPodState(pod)
 }
 
-// syncStatusWithPod updates the InstanceManager based on the pod current phase only,
-// regardless of the InstanceManager previous status.
+// syncStatusWithPod updates the InstanceManager based on the pod current phase and, for a
+// ready pod, its storage network attachment, regardless of the InstanceManager previous status.
 func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceManager) error {
 	log := getLoggerForInstanceManager(imc.logger, im)
 
 	previousState := im.Status.CurrentState
+	isReady := false
 	defer func() {
 		if previousState != im.Status.CurrentState {
 			log.Infof("Instance manager state is updated from %v to %v after syncing with the pod", previousState, im.Status.CurrentState)
+		}
+		if !isReady {
+			// The condition describes a ready pod only. Drop it so that it is not
+			// carried over to the next pod.
+			im.Status.Conditions = types.RemoveCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached)
 		}
 	}()
 
@@ -584,17 +590,35 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 			im.Status.CurrentState = longhorn.InstanceManagerStateStarting
 		}
 	case corev1.PodRunning:
-		isReady := true
+		isReady = true
 		// Make sure readiness probe has passed.
 		for _, st := range pod.Status.ContainerStatuses {
 			isReady = isReady && st.Ready
 		}
 
 		if isReady {
-			im.Status.CurrentState = longhorn.InstanceManagerStateRunning
 			im.Status.IP = pod.Status.PodIP
-			im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady,
-				longhorn.ConditionStatusTrue, longhorn.InstanceManagerConditionReasonPodRunning, "")
+
+			needsReplacement, err := imc.syncStorageNetworkAttachment(im, pod)
+			if err != nil {
+				return err
+			}
+			switch {
+			case !needsReplacement:
+				im.Status.CurrentState = longhorn.InstanceManagerStateRunning
+				im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady,
+					longhorn.ConditionStatusTrue, longhorn.InstanceManagerConditionReasonPodRunning, "")
+			case imu != nil:
+				// Report Upgrading like the other pod states seen during an upgrade. The pod
+				// serves no instances, so it is safe to replace.
+				im.Status.CurrentState = longhorn.InstanceManagerStateUpgrading
+				im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady,
+					longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonPodUpgrading, "")
+			default:
+				im.Status.CurrentState = longhorn.InstanceManagerStateError
+				im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady,
+					longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonNetworkAttachmentFailed, "Instance manager pod has no IP on the storage network")
+			}
 		} else {
 			if imu != nil {
 				im.Status.CurrentState = longhorn.InstanceManagerStateUpgrading
@@ -620,6 +644,76 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 	}
 
 	return nil
+}
+
+// syncStorageNetworkAttachment checks whether a ready pod has an IP on the storage network
+// and records the result in the StorageNetworkAttached condition. It returns true when the
+// pod has no such IP and no running, starting or suspended instances, which means the pod
+// must be replaced. The storage network is attached only when the pod is created, so a pod
+// that started without it never gets it.
+func (imc *InstanceManagerController) syncStorageNetworkAttachment(im *longhorn.InstanceManager, pod *corev1.Pod) (needsReplacement bool, err error) {
+	setting, err := imc.ds.GetSettingWithAutoFillingRO(types.SettingNameStorageNetwork)
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to get %v setting", types.SettingNameStorageNetwork)
+	}
+
+	// A pod that did not request the configured network is replaced by the danger zone
+	// setting sync, not here.
+	isRequested, err := imc.isSettingStorageNetworkSynced(setting, pod)
+	if err != nil {
+		return false, err
+	}
+	if setting.Value == types.CniNetworkNone || !isRequested {
+		im.Status.Conditions = types.RemoveCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached)
+		return false, nil
+	}
+
+	_, attachErr := datastore.GetPodIPOnNetwork(pod, setting.Value)
+	if attachErr == nil {
+		im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached,
+			longhorn.ConditionStatusTrue, "", "")
+		return false, nil
+	}
+
+	message := fmt.Sprintf("Instance manager pod has no IP on storage network %v: %v", setting.Value, attachErr)
+	if types.GetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached).Status != longhorn.ConditionStatusFalse {
+		getLoggerForInstanceManager(imc.logger, im).Warn(message)
+		imc.eventRecorder.Event(im, corev1.EventTypeWarning, longhorn.InstanceManagerConditionReasonNetworkAttachmentFailed, message)
+	}
+	im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached,
+		longhorn.ConditionStatusFalse, longhorn.InstanceManagerConditionReasonNetworkAttachmentFailed, message)
+
+	// Replacing the pod stops its instances, so wait until it is idle.
+	return !hasActiveInstances(im), nil
+}
+
+// hasActiveInstances reports whether the instance manager status lists a running, starting
+// or suspended instance that replacing the pod would disrupt. A v2 engine frontend counts
+// too: its NVMe/TCP connection is opened from the pod network namespace, so it survives a
+// container restart but not the pod.
+func hasActiveInstances(im *longhorn.InstanceManager) bool {
+	for _, instances := range []map[string]longhorn.InstanceProcess{
+		im.Status.InstanceEngines,
+		im.Status.InstanceEngineFrontends,
+		im.Status.InstanceReplicas,
+		im.Status.InstanceShards,
+		im.Status.InstanceShardGroups,
+	} {
+		for _, instance := range instances {
+			switch instance.Status.State {
+			case longhorn.InstanceStateRunning, longhorn.InstanceStateStarting, longhorn.InstanceStateSuspended:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isStorageNetworkAttachmentMissing reports whether the pod has to be replaced because it
+// has no IP on the storage network.
+func isStorageNetworkAttachmentMissing(im *longhorn.InstanceManager) bool {
+	condition := types.GetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeStorageNetworkAttached)
+	return condition.Status == longhorn.ConditionStatusFalse && !hasActiveInstances(im)
 }
 
 func (imc *InstanceManagerController) syncStatusWithNode(im *longhorn.InstanceManager) error {
@@ -787,7 +881,8 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 	if err != nil {
 		return errors.Wrapf(err, "failed to get pod for instance manager %v", im.Name)
 	}
-	if instanceManagerUpgradeInProgress && isInstanceManagerUpgradeTransientPodState(pod) {
+	replacePodForStorageNetwork := isStorageNetworkAttachmentMissing(im)
+	if instanceManagerUpgradeInProgress && isInstanceManagerUpgradeTransientPodState(pod) && !replacePodForStorageNetwork {
 		return nil
 	}
 
@@ -820,7 +915,8 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 		return err
 	}
 
-	recreatePodDuringInstanceManagerUpgrade := instanceManagerUpgradeInProgress && shouldRecreateInstanceManagerPodDuringInstanceManagerUpgrade(pod)
+	recreatePodDuringInstanceManagerUpgrade := instanceManagerUpgradeInProgress &&
+		(shouldRecreateInstanceManagerPodDuringInstanceManagerUpgrade(pod) || replacePodForStorageNetwork)
 
 	// When hugepage settings are not synced and the pod is eligible for deletion,
 	// decide whether to block or allow based on node hugepage capacity.
@@ -849,7 +945,9 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 		return nil
 	}
 
-	if isPodDeletedOrNotRunning {
+	if replacePodForStorageNetwork {
+		log.Warnf("Deleting instance manager pod %v because it has no IP on the storage network", im.Name)
+	} else if isPodDeletedOrNotRunning {
 		log.Warnf("Instance manager pod %v is deleted or not running, recreating the pod", im.Name)
 	} else {
 		log.Warnf("Deleting instance manager pod %v because some danger zone settings are not synced since no instances are running and the following conditions are met: "+
