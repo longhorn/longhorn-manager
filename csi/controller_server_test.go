@@ -297,10 +297,22 @@ func TestGetCapacity(t *testing.T) {
 			overProvisioningPercentage: "200",
 			node:                       newNode("node-0", "storage", "", true, true, true, false),
 			dataEngine:                 "local",
-			provisioningMode:           string(longhorn.VolumeProvisioningModeThin),
+			provisioningMode:           string(longhorn.ProvisioningModeThin),
 			maximumVolumeSize:          3300,
 			disks: []*disk{
-				newDiskWithType(1950, 300, 0, "", longhorn.DiskTypeLVM, true, true, false),
+				thinDisk(newDiskWithType(1950, 300, 0, "", longhorn.DiskTypeLVM, true, true, false)),
+				thinDisk(newDiskWithType(1500, 500, 0, "", longhorn.DiskTypeLVM, true, true, false)),
+			},
+		},
+		{
+			testName:                   "local engine thin storage class skips thick disks",
+			overProvisioningPercentage: "200",
+			node:                       newNode("node-0", "storage", "", true, true, true, false),
+			dataEngine:                 "local",
+			provisioningMode:           string(longhorn.ProvisioningModeThin),
+			maximumVolumeSize:          3300,
+			disks: []*disk{
+				thinDisk(newDiskWithType(1950, 300, 0, "", longhorn.DiskTypeLVM, true, true, false)),
 				newDiskWithType(1500, 500, 0, "", longhorn.DiskTypeLVM, true, true, false),
 			},
 		},
@@ -558,9 +570,16 @@ func newDisk(storageMaximum, storageReserved, storageScheduled int64, tags strin
 	return newDiskWithType(storageMaximum, storageReserved, storageScheduled, tags, diskType, isCondOk, allowScheduling, evictionRequested)
 }
 
+// thinDisk marks a fixture disk as thin provisioned.
+func thinDisk(d *disk) *disk {
+	d.spec.ProvisioningMode = longhorn.ProvisioningModeThin
+	return d
+}
+
 func newDiskWithType(storageMaximum, storageReserved, storageScheduled int64, tags string, diskType longhorn.DiskType, isCondOk, allowScheduling, evictionRequested bool) *disk {
 	disk := &disk{
 		spec: longhorn.DiskSpec{
+			Type:              diskType,
 			StorageReserved:   storageReserved,
 			Tags:              strings.Split(tags, ","),
 			AllowScheduling:   allowScheduling,

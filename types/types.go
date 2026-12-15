@@ -1805,6 +1805,34 @@ func IsDataEngineLocal(dataEngine longhorn.DataEngineType) bool {
 	return dataEngine == longhorn.DataEngineTypeLocal
 }
 
+// GetEffectiveDiskProvisioningMode is the mode a disk allocates with when its
+// immutable provisioningMode field has not been stamped by the node webhook
+// yet: lvm disks default to thick, the other disk types allocate thin by
+// nature.
+func GetEffectiveDiskProvisioningMode(disk longhorn.DiskSpec) longhorn.ProvisioningMode {
+	if disk.ProvisioningMode != "" {
+		return disk.ProvisioningMode
+	}
+	if disk.Type == longhorn.DiskTypeLVM {
+		return longhorn.ProvisioningModeThick
+	}
+	return longhorn.ProvisioningModeThin
+}
+
+// GetEffectiveVolumeProvisioningMode is the mode a volume allocates with when
+// its immutable provisioningMode field has not been stamped by the volume
+// webhook yet: thick for local volumes, thin for the other engines, where the
+// field is informational and nothing schedules or validates on it.
+func GetEffectiveVolumeProvisioningMode(dataEngine longhorn.DataEngineType, mode longhorn.ProvisioningMode) longhorn.ProvisioningMode {
+	if mode != "" {
+		return mode
+	}
+	if IsDataEngineLocal(dataEngine) {
+		return longhorn.ProvisioningModeThick
+	}
+	return longhorn.ProvisioningModeThin
+}
+
 func MergeStringMaps(baseMap, overwriteMap map[string]string) map[string]string {
 	result := map[string]string{}
 	for k, v := range baseMap {
@@ -1895,11 +1923,11 @@ func IsInstanceManagerUpgradeAuthorizedByControl(imu *longhorn.InstanceManagerUp
 }
 
 // lvmDiskPathSeparator separates the block devices of a local data engine
-// disk path: `dev[;dev...]`, or a volume group name on its own.
+// disk path: `dev[;dev...]`.
 const lvmDiskPathSeparator = ";"
 
 // SplitLVMDiskPath returns the cleaned, non-empty elements of a local data
-// engine disk path: its block devices, or the single volume group name.
+// engine disk path: its block devices.
 func SplitLVMDiskPath(diskPath string) []string {
 	var elements []string
 	for _, element := range strings.Split(diskPath, lvmDiskPathSeparator) {

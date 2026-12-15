@@ -536,7 +536,7 @@ func (c *InstanceManagerClient) EngineInstanceCreate(req *EngineInstanceCreateRe
 
 type ReplicaInstanceCreateRequest struct {
 	Replica                       *longhorn.Replica
-	ProvisioningMode              longhorn.VolumeProvisioningMode
+	ProvisioningMode              longhorn.ProvisioningMode
 	DiskName                      string
 	DataPath                      string
 	BackingImagePath              string
