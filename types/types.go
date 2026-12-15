@@ -480,11 +480,6 @@ func (e *NotFoundError) Error() string {
 	return fmt.Sprintf("cannot find %v", e.Name)
 }
 
-func (e *NotFoundError) Is(target error) bool {
-	_, ok := target.(*NotFoundError)
-	return ok
-}
-
 type ErrorInvalidState struct {
 	Reason string
 }
@@ -1466,6 +1461,13 @@ func CreateDisksFromAnnotation(annotation string, storageReservedPercentage int6
 			return nil, fmt.Errorf("invalid disk %+v", disk)
 		}
 
+		// The filesystem branch below would stat an lvm disk's device list as
+		// a mount point, so lvm disks must be added through the node spec
+		// instead.
+		if disk.Type == longhorn.DiskTypeLVM {
+			return nil, fmt.Errorf("disk %v is an lvm disk, which the default disks annotation does not support; add it to the node spec instead", disk.Path)
+		}
+
 		for _, vDisk := range validDisks {
 			if vDisk.Path == disk.Path {
 				return nil, fmt.Errorf("duplicate disk path %v", disk.Path)
@@ -1805,33 +1807,24 @@ func IsDataEngineLocal(dataEngine longhorn.DataEngineType) bool {
 	return dataEngine == longhorn.DataEngineTypeLocal
 }
 
-// GetEffectiveDiskProvisioningMode is the mode a disk allocates with when its
-// immutable provisioningMode field has not been stamped by the node webhook
-// yet: lvm disks default to thick, the other disk types allocate thin by
-// nature.
-func GetEffectiveDiskProvisioningMode(disk longhorn.DiskSpec) longhorn.ProvisioningMode {
-	if disk.ProvisioningMode != "" {
-		return disk.ProvisioningMode
-	}
-	if disk.Type == longhorn.DiskTypeLVM {
-		return longhorn.ProvisioningModeThick
-	}
-	return longhorn.ProvisioningModeThin
+// IsDiskManagedByDiskService reports whether disks of the given type are
+// managed through the instance manager disk service (v2 block disks and local
+// LVM disks) instead of being read directly from the node filesystem.
+func IsDiskManagedByDiskService(diskType longhorn.DiskType) bool {
+	return diskType == longhorn.DiskTypeBlock || diskType == longhorn.DiskTypeLVM
 }
 
-// GetEffectiveVolumeProvisioningMode is the mode a volume allocates with when
-// its immutable provisioningMode field has not been stamped by the volume
-// webhook yet: thick for local volumes, thin for the other engines, where the
-// field is informational and nothing schedules or validates on it.
-func GetEffectiveVolumeProvisioningMode(dataEngine longhorn.DataEngineType, mode longhorn.ProvisioningMode) longhorn.ProvisioningMode {
-	if mode != "" {
-		return mode
-	}
-	if IsDataEngineLocal(dataEngine) {
-		return longhorn.ProvisioningModeThick
-	}
-	return longhorn.ProvisioningModeThin
-}
+// DefaultLocalDataEngineProvisioningMode is the provisioning mode the
+// mutating webhooks stamp on local volumes and LVM disks when the field is
+// empty; thick is what gives the local data engine its near direct disk
+// performance.
+const DefaultLocalDataEngineProvisioningMode = longhorn.ProvisioningModeThick
+
+// FrontendLocal is the instance frontend name of the local data engine,
+// aligned with the frontend names of the other engines. The replica LV is
+// exposed directly as a kernel block device, so no frontend process runs
+// behind it and the endpoint is the device path the instance manager reports.
+const FrontendLocal = "local-blockdev"
 
 func MergeStringMaps(baseMap, overwriteMap map[string]string) map[string]string {
 	result := map[string]string{}

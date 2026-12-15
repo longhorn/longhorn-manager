@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
 	. "gopkg.in/check.v1"
@@ -29,21 +28,6 @@ type TestSuite struct {
 }
 
 var _ = Suite(&TestSuite{})
-
-func TestNotFoundErrorSupportsErrorsIs(t *testing.T) {
-	err := &NotFoundError{Name: "test resource"}
-	target := &NotFoundError{}
-
-	if !errors.Is(err, target) {
-		t.Fatal("expected errors.Is to recognize NotFoundError")
-	}
-	if !errors.Is(errors.Wrap(err, "get failed"), target) {
-		t.Fatal("expected errors.Is to recognize a wrapped NotFoundError")
-	}
-	if errors.Is(fmt.Errorf("some other error"), target) {
-		t.Fatal("expected errors.Is to reject an unrelated error")
-	}
-}
 
 func TestDataEnginePredicates(t *testing.T) {
 	tests := []struct {
@@ -754,6 +738,14 @@ func (s *TestSuite) TestCreateDisksFromAnnotationWithBlockDiskPath(c *C) {
 	}
 }
 
+func (s *TestSuite) TestCreateDisksFromAnnotationRejectsLVMDisk(c *C) {
+	annotation := `[{"path":"/dev/sdb;/dev/sdc","diskType":"lvm","allowScheduling":true}]`
+
+	_, err := CreateDisksFromAnnotation(annotation, 30)
+	c.Assert(err, NotNil)
+	c.Assert(strings.Contains(err.Error(), "lvm disk"), Equals, true)
+}
+
 func (s *TestSuite) TestIsVolumeAffectedByInstanceManagerUpgrade(c *C) {
 	newVolume := func() *longhorn.Volume {
 		return &longhorn.Volume{
@@ -1077,25 +1069,6 @@ func TestSplitLVMDiskPath(t *testing.T) {
 	} {
 		if got := SplitLVMDiskPath(path); !reflect.DeepEqual(got, want) {
 			t.Errorf("SplitLVMDiskPath(%q) = %v, want %v", path, got, want)
-		}
-	}
-}
-
-func TestGetEffectiveVolumeProvisioningMode(t *testing.T) {
-	testCases := []struct {
-		dataEngine longhorn.DataEngineType
-		mode       longhorn.ProvisioningMode
-		want       longhorn.ProvisioningMode
-	}{
-		{longhorn.DataEngineTypeLocal, "", longhorn.ProvisioningModeThick},
-		{longhorn.DataEngineTypeV1, "", longhorn.ProvisioningModeThin},
-		{longhorn.DataEngineTypeV2, "", longhorn.ProvisioningModeThin},
-		{longhorn.DataEngineTypeLocal, longhorn.ProvisioningModeThin, longhorn.ProvisioningModeThin},
-		{longhorn.DataEngineTypeV1, longhorn.ProvisioningModeThin, longhorn.ProvisioningModeThin},
-	}
-	for _, tc := range testCases {
-		if got := GetEffectiveVolumeProvisioningMode(tc.dataEngine, tc.mode); got != tc.want {
-			t.Errorf("GetEffectiveVolumeProvisioningMode(%v, %q) = %v, want %v", tc.dataEngine, tc.mode, got, tc.want)
 		}
 	}
 }

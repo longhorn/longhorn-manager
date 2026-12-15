@@ -718,8 +718,16 @@ func handleConditionLastTransitionTime(existingStatus, newStatus *longhorn.Volum
 func (c *VolumeController) EvictReplicas(v *longhorn.Volume,
 	e *longhorn.Engine, rs map[string]*longhorn.Replica, healthyCount int) (err error) {
 	// A local volume keeps its single replica for life: the LV is the data,
-	// and there is no second copy to evict to.
+	// and there is no second copy to evict to. Node eviction still propagates
+	// the request to the replica, so surface the stall instead of ignoring it.
 	if types.IsDataEngineLocal(v.Spec.DataEngine) {
+		for _, replica := range rs {
+			if replica.Spec.EvictionRequested {
+				c.eventRecorder.Eventf(v, corev1.EventTypeWarning, constant.EventReasonEvictionFailed,
+					"local volume %v cannot be evicted because its replica cannot move off its logical volume; delete the volume instead", v.Name)
+				break
+			}
+		}
 		return nil
 	}
 
@@ -3584,7 +3592,7 @@ func (c *VolumeController) reconcileVolumeSize(v *longhorn.Volume, e *longhorn.E
 	log := getLoggerForVolume(c.logger, v)
 
 	if types.IsDataEngineLocal(v.Spec.DataEngine) {
-		if types.GetEffectiveVolumeProvisioningMode(v.Spec.DataEngine, v.Spec.ProvisioningMode) == longhorn.ProvisioningModeThick {
+		if v.Spec.ProvisioningMode == longhorn.ProvisioningModeThick {
 			v.Status.ActualSize = v.Spec.Size
 		} else {
 			// TODO: Report the unique physical chunks used by the thin head and

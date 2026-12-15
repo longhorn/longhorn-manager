@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
 
@@ -863,4 +864,97 @@ func TestSyncSnapshotCRs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newTestEngineControllerForLocal(t *testing.T) (*EngineController, *util.InformerFactories) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+
+	ec, err := NewEngineController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, nil,
+		TestNamespace, TestNode1, util.NewAtomicCounter(), NewSnapshotConcurrentLimiter())
+	require.NoError(t, err)
+	return ec, informerFactories
+}
+
+func newRunningLocalEngine() *longhorn.Engine {
+	return &longhorn.Engine{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-engine-1", Namespace: TestNamespace},
+		Spec: longhorn.EngineSpec{
+			InstanceSpec: longhorn.InstanceSpec{
+				VolumeName: "test-volume-1",
+				NodeID:     TestNode1,
+				DataEngine: longhorn.DataEngineTypeLocal,
+				VolumeSize: 2 * 1024 * 1024 * 1024,
+			},
+			ReplicaAddressMap: map[string]string{"test-replica-1": ""},
+		},
+		Status: longhorn.EngineStatus{
+			InstanceStatus: longhorn.InstanceStatus{
+				CurrentState:        longhorn.InstanceStateRunning,
+				InstanceManagerName: "instance-manager-1",
+			},
+			CurrentSize: 1 * 1024 * 1024 * 1024,
+		},
+	}
+}
+
+// TestSyncLocalEngineEndpointSurvivesExpansionFailure pins the status-drop
+// fix: a failing expansion must not prevent the endpoint computed in the
+// same sync from being published, and must surface through
+// LastExpansionError instead of an error that discards the status update.
+func TestSyncLocalEngineEndpointSurvivesExpansionFailure(t *testing.T) {
+	ec, factories := newTestEngineControllerForLocal(t)
+	indexers := factories.LhInformerFactory.Longhorn().V1beta2()
+
+	im := &longhorn.InstanceManager{
+		ObjectMeta: metav1.ObjectMeta{Name: "instance-manager-1", Namespace: TestNamespace},
+		Spec:       longhorn.InstanceManagerSpec{NodeID: TestNode1, DataEngine: longhorn.DataEngineTypeLocal},
+		Status: longhorn.InstanceManagerStatus{
+			CurrentState: longhorn.InstanceManagerStateRunning,
+			InstanceEngines: map[string]longhorn.InstanceProcess{
+				"test-engine-1": {Status: longhorn.InstanceProcessStatus{Endpoint: "/dev/longhorn-vg-a/lv-1"}},
+			},
+		},
+	}
+	require.NoError(t, indexers.InstanceManagers().Informer().GetIndexer().Add(im))
+	replica := &longhorn.Replica{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-replica-1", Namespace: TestNamespace},
+		Spec: longhorn.ReplicaSpec{
+			InstanceSpec: longhorn.InstanceSpec{VolumeName: "test-volume-1", NodeID: TestNode1, DataEngine: longhorn.DataEngineTypeLocal},
+			DiskID:       "disk-uuid-1",
+		},
+	}
+	require.NoError(t, indexers.Replicas().Informer().GetIndexer().Add(replica))
+	// The node has no ready disk with the replica's DiskID, so the
+	// expansion fails before reaching the instance manager.
+	node := &longhorn.Node{ObjectMeta: metav1.ObjectMeta{Name: TestNode1, Namespace: TestNamespace}}
+	require.NoError(t, indexers.Nodes().Informer().GetIndexer().Add(node))
+
+	engine := newRunningLocalEngine()
+	require.NoError(t, ec.syncLocalEngineEndpoint(engine))
+	ec.syncLocalEngineExpansion(engine)
+
+	require.Equal(t, "/dev/longhorn-vg-a/lv-1", engine.Status.Endpoint, "the endpoint must be published although the expansion failed")
+	require.Contains(t, engine.Status.LastExpansionError, "LVM disk", "the expansion failure must be recorded for the user")
+	require.NotEmpty(t, engine.Status.LastExpansionFailedAt)
+	require.Equal(t, int64(1*1024*1024*1024), engine.Status.CurrentSize)
+}
+
+// TestSyncLocalEngineExpansionClearsRecordedFailure checks that a settled
+// size clears a previously recorded expansion failure.
+func TestSyncLocalEngineExpansionClearsRecordedFailure(t *testing.T) {
+	ec, _ := newTestEngineControllerForLocal(t)
+
+	engine := newRunningLocalEngine()
+	engine.Status.CurrentSize = engine.Spec.VolumeSize
+	engine.Status.LastExpansionError = "stale"
+	engine.Status.LastExpansionFailedAt = "sometime"
+
+	ec.syncLocalEngineExpansion(engine)
+
+	require.Empty(t, engine.Status.LastExpansionError)
+	require.Empty(t, engine.Status.LastExpansionFailedAt)
 }
