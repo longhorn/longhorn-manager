@@ -6,10 +6,12 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -324,7 +326,80 @@ func isWorkloadMountReady(podsStatus map[corev1.PodPhase][]string) bool {
 	return len(podsStatus[corev1.PodRunning]) == nonTerminalWorkloadCount
 }
 
-func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath string, mounter mount.Interface, customMountOptions []string) error {
+// getRWXVolumeNumberOfConnections returns the value of the
+// rwx-volume-number-of-connections setting, used as the NFS nconnect mount
+// option. 0 means the nconnect mount option is left out. A setting that
+// cannot be read or is invalid falls back to the default, so it never blocks
+// the mount.
+func (ns *NodeServer) getRWXVolumeNumberOfConnections() int {
+	settingName := types.SettingNameRWXVolumeNumberOfConnections
+	log := ns.log.WithField("setting", settingName)
+
+	setting, err := ns.apiClient.Setting.ById(string(settingName))
+	if err != nil {
+		log.WithError(err).Warnf("Failed to get setting, using the default value %v", types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+	if setting == nil {
+		log.Warnf("Setting not found, using the default value %v", types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+
+	return parseRWXVolumeNumberOfConnections(setting.Value, log)
+}
+
+func parseRWXVolumeNumberOfConnections(value string, log logrus.FieldLogger) int {
+	if err := types.ValidateSetting(string(types.SettingNameRWXVolumeNumberOfConnections), value); err != nil {
+		log.WithError(err).Warnf("Invalid setting value, using the default value %v", types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+
+	numberOfConnections, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		log.WithError(err).Warnf("Failed to parse setting value %q, using the default value %v", value, types.DefaultRWXVolumeNumberOfConnections)
+		return types.DefaultRWXVolumeNumberOfConnections
+	}
+	return numberOfConnections
+}
+
+// getSharedVolumeMountOptionsList returns the NFS mount options to try in order.
+// Custom mount options (from the StorageClass nfsOptions parameter) are used
+// as they are, with no fallback. Otherwise the default options are tried
+// first, then fallbacks for older kernels that reject an option with "an
+// incorrect mount option was specified": soft instead of softerr (kernel
+// < 5.6), and finally without nconnect (kernel < 5.3).
+func getSharedVolumeMountOptionsList(customMountOptions []string, nconnect int) [][]string {
+	if len(customMountOptions) != 0 {
+		return [][]string{customMountOptions}
+	}
+
+	defaultMountOptions := []string{
+		"vers=4.1",
+		"noresvport",
+		//"sync",    // sync mode is prohibitively expensive on the client, so we allow for host defaults
+		//"intr",
+		//"hard",
+		//"softerr", // for this release we use soft mode, so we can always cleanup mount points
+		"timeo=600", // This is tenths of a second, so a 60 second timeout, each retrans the timeout will be linearly increased, 60s, 120s, 240s, 480s, 600s(max)
+		"retrans=5", // We try the io operation for a total of 5 times, before failing
+	}
+
+	withNconnect := slices.Clone(defaultMountOptions)
+	if nconnect > 0 {
+		withNconnect = append(withNconnect, fmt.Sprintf("nconnect=%d", nconnect))
+	}
+
+	mountOptionsList := [][]string{
+		append(slices.Clone(withNconnect), "softerr"),
+		append(slices.Clone(withNconnect), "soft"),
+	}
+	if nconnect > 0 {
+		mountOptionsList = append(mountOptionsList, append(slices.Clone(defaultMountOptions), "soft"))
+	}
+	return mountOptionsList
+}
+
+func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath string, mounter mount.Interface, mountOptionsList [][]string) error {
 	log := ns.log.WithFields(logrus.Fields{"function": "nodeStageSharedVolume"})
 
 	isMnt, err := ensureMountPoint(targetPath, mounter)
@@ -350,32 +425,22 @@ func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath 
 	exportPath := uri.Path
 	export := fmt.Sprintf("%s:%s", server, exportPath)
 
-	defaultMountOptions := []string{
-		"vers=4.1",
-		"noresvport",
-		//"sync",    // sync mode is prohibitively expensive on the client, so we allow for host defaults
-		//"intr",
-		//"hard",
-		//"softerr", // for this release we use soft mode, so we can always cleanup mount points
-		"timeo=600", // This is tenths of a second, so a 60 second timeout, each retrans the timeout will be linearly increased, 60s, 120s, 240s, 480s, 600s(max)
-		"retrans=5", // We try the io operation for a total of 5 times, before failing
+	if len(mountOptionsList) == 0 {
+		return status.Errorf(codes.Internal, "no mount options for shared volume %v", volumeID)
 	}
 
-	mountOptions := append(defaultMountOptions, []string{"softerr"}...)
-	if len(customMountOptions) != 0 {
-		mountOptions = customMountOptions
-	}
-
-	log.Infof("Mounting shared volume %v on node %v via share endpoint %v with mount options %v", volumeID, ns.nodeID, shareEndpoint, mountOptions)
-	if err := mounter.Mount(export, targetPath, fsType, mountOptions); err != nil {
-		if len(customMountOptions) == 0 && strings.Contains(err.Error(), "an incorrect mount option was specified") {
-			log.WithError(err).Warnf("Failed to mount volume %v with default mount options, retrying with soft mount", volumeID)
-			mountOptions = append(defaultMountOptions, []string{"soft"}...)
-			err = mounter.Mount(export, targetPath, fsType, mountOptions)
-			if err == nil {
-				return nil
-			}
+	for i, mountOptions := range mountOptionsList {
+		if i == 0 {
+			log.Infof("Mounting shared volume %v on node %v via share endpoint %v with mount options %v", volumeID, ns.nodeID, shareEndpoint, mountOptions)
+		} else {
+			log.WithError(err).Warnf("Failed to mount volume %v with the previous mount options, retrying with mount options %v", volumeID, mountOptions)
 		}
+		err = mounter.Mount(export, targetPath, fsType, mountOptions)
+		if err == nil || !strings.Contains(err.Error(), "an incorrect mount option was specified") {
+			break
+		}
+	}
+	if err != nil {
 		// Log with mounting node and kernel version for possible troubleshooting.  Don't step on actual mount error.
 		kernelRelease, err1 := lhns.GetKernelRelease()
 		if err1 != nil {
@@ -392,7 +457,38 @@ func (ns *NodeServer) nodeStageSharedVolume(volumeID, shareEndpoint, targetPath 
 	return nil
 }
 
-func (ns *NodeServer) nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType string, mountFlags []string, mounter *mount.SafeFormatAndMount) error {
+func probeDeviceForInitialization(
+	devicePath, volumeID string,
+	mayInitialize bool,
+	probe func(string) (string, error),
+	checkReadable func(string) error,
+) (string, error) {
+	diskFormat, err := probe(devicePath)
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "failed to evaluate device filesystem %v format: %v", devicePath, err)
+	}
+	if diskFormat != "" || !mayInitialize {
+		return diskFormat, nil
+	}
+	if err := checkReadable(devicePath); err != nil {
+		return "", status.Errorf(
+			codes.Aborted,
+			"device %v is not readable, refusing to initialize volume %v: %v",
+			devicePath,
+			volumeID,
+			err,
+		)
+	}
+
+	return diskFormat, nil
+}
+
+func (ns *NodeServer) nodeStageMountVolume(
+	volumeID, devicePath, stagingTargetPath, fsType, observedFormat string,
+	mountFlags []string,
+	checkReadable func(string) error,
+	mounter *mount.SafeFormatAndMount,
+) error {
 	log := ns.log.WithFields(logrus.Fields{"function": "nodeStageMountVolume"})
 
 	isMnt, err := ensureMountPoint(stagingTargetPath, mounter)
@@ -407,8 +503,21 @@ func (ns *NodeServer) nodeStageMountVolume(volumeID, devicePath, stagingTargetPa
 		return status.Error(codes.Internal, errors.Wrapf(err, "failed to check if device %v exists", devicePath).Error())
 	}
 
-	log.Infof("Formatting device %v with fsType %v and mounting at %v with mount flags %v", devicePath, fsType, stagingTargetPath, mountFlags)
-	if err := mounter.FormatAndMount(devicePath, stagingTargetPath, fsType, mountFlags); err != nil {
+	guard := &formatGuardExec{
+		Interface:      mounter.Exec,
+		devicePath:     devicePath,
+		observedFormat: observedFormat,
+		checkReadable:  checkReadable,
+	}
+	guardedMounter := *mounter
+	guardedMounter.Exec = guard
+
+	log.Infof("Staging device %v with fsType %v at %v with mount flags %v", devicePath, fsType, stagingTargetPath, mountFlags)
+	if err := guardedMounter.FormatAndMount(devicePath, stagingTargetPath, fsType, mountFlags); err != nil {
+		if guard.rejectionErr != nil {
+			log.WithError(guard.rejectionErr).Warnf("Refusing to format device %v for volume %v", devicePath, volumeID)
+			return status.Errorf(codes.Aborted, "refusing to format device %v for volume %v: %v", devicePath, volumeID, guard.rejectionErr)
+		}
 		return status.Error(codes.Internal, err.Error())
 	}
 	return ns.checkStagedMount(volumeID, stagingTargetPath, mountFlags, mounter, syncMountPointDirectory)
@@ -572,14 +681,21 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 			return nil, status.Errorf(codes.Aborted, "volume %s share not yet available", volumeID)
 		}
 
-		// undocumented field to allow testing different nfs mount options
-		// this can be used to enable the default host (ubuntu) client async mode
-		var mountOptions []string
+		// The StorageClass nfsOptions parameter takes precedence: when set, its
+		// mount options are used as they are, and the
+		// rwx-volume-number-of-connections setting is ignored.
+		var customMountOptions []string
 		if len(req.VolumeContext["nfsOptions"]) > 0 {
-			mountOptions = strings.Split(req.VolumeContext["nfsOptions"], ",")
+			customMountOptions = strings.Split(req.VolumeContext["nfsOptions"], ",")
 		}
 
-		if err := ns.nodeStageSharedVolume(volumeID, volume.ShareEndpoint, stagingTargetPath, mounter, mountOptions); err != nil {
+		numberOfConnections := 0
+		if len(customMountOptions) == 0 {
+			numberOfConnections = ns.getRWXVolumeNumberOfConnections()
+		}
+
+		mountOptionsList := getSharedVolumeMountOptionsList(customMountOptions, numberOfConnections)
+		if err := ns.nodeStageSharedVolume(volumeID, volume.ShareEndpoint, stagingTargetPath, mounter, mountOptionsList); err != nil {
 			return nil, err
 		}
 
@@ -592,9 +708,21 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		devicePath = v2DevicePath
 	}
 
-	diskFormat, err := getDiskFormat(devicePath)
+	// Only paths that can initialize the device need the readability guard.
+	// Unencrypted raw block volumes are bind-mounted without encryption or mkfs.
+	mayInitialize := volume.Encrypted || volumeCapability.GetBlock() == nil
+	diskFormat, err := probeDeviceForInitialization(
+		devicePath,
+		volumeID,
+		mayInitialize,
+		getDiskFormat,
+		checkDeviceReadable,
+	)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to evaluate device filesystem %v format: %v", devicePath, err)
+		if status.Code(err) == codes.Aborted {
+			log.WithError(err).Warnf("Refusing to initialize unreadable device %v for volume %v", devicePath, volumeID)
+		}
+		return nil, err
 	}
 
 	dataEngine := volume.DataEngine
@@ -648,6 +776,25 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 
 		// update the device path to point to the new crypto device
 		devicePath = cryptoDevice
+
+		// Filesystem volumes are formatted and mounted through the mapper. Probe
+		// it independently so the format guard protects the device on which mkfs
+		// would actually run.
+		if volumeCapability.GetBlock() == nil {
+			diskFormat, err = probeDeviceForInitialization(
+				devicePath,
+				volumeID,
+				true,
+				getDiskFormat,
+				checkDeviceReadable,
+			)
+			if err != nil {
+				if status.Code(err) == codes.Aborted {
+					log.WithError(err).Warnf("Refusing to initialize unreadable crypto device %v for volume %v", devicePath, volumeID)
+				}
+				return nil, err
+			}
+		}
 	}
 
 	if volumeCapability.GetBlock() != nil {
@@ -676,7 +823,16 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, status.Errorf(codes.Internal, "volume %v cannot get format mounter that support filesystem %v creation", volumeID, fsType)
 	}
 
-	if err := ns.nodeStageMountVolume(volumeID, devicePath, stagingTargetPath, fsType, options, formatMounter); err != nil {
+	if err := ns.nodeStageMountVolume(
+		volumeID,
+		devicePath,
+		stagingTargetPath,
+		fsType,
+		diskFormat,
+		options,
+		checkDeviceReadable,
+		formatMounter,
+	); err != nil {
 		return nil, err
 	}
 
@@ -723,6 +879,31 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 
 	mounter := mount.New("")
 
+	// optionally try to retrieve the volume and check if it's an RWX volume
+	volume, _ := ns.apiClient.Volume.ById(volumeID)
+
+	// NodeStageVolume mounts a regular RWX volume in the host mount namespace (see getMounter), so the host's mount
+	// adds an entry to the host's /run/mount/utab. Unmount it in the host mount namespace first to remove that entry.
+	// The unmount below is the fallback.
+	if requireHostNamespaceMounter, _ := ns.requireHostNamespaceMounter(volume, nil, nil); requireHostNamespaceMounter {
+		// Like UnmountWithForce in the fallback, retry with -f only when the umount times out.
+		for _, umountArgs := range [][]string{{"umount", stagingTargetPath}, {"umount", "-f", stagingTargetPath}} {
+			unmountCtx, cancel := context.WithTimeout(ctx, defaultForceUmountTimeout)
+			cmd := exec.CommandContext(unmountCtx, nsmounterPath, umountArgs...)
+			// Do not wait for a umount helper that outlives the timeout and still holds the output pipes.
+			cmd.WaitDelay = time.Second
+			output, err := cmd.CombinedOutput()
+			timedOut := unmountCtx.Err() == context.DeadlineExceeded
+			cancel()
+			if err != nil && !strings.Contains(string(output), "not mounted") {
+				log.WithError(err).Warnf("Failed to run %v in the host mount namespace, output: %s", umountArgs, output)
+			}
+			if !timedOut {
+				break
+			}
+		}
+	}
+
 	// CO owns the staging_path so we only unmount but not remove the path
 	if err := unmount(stagingTargetPath, mounter); err != nil {
 		return nil, status.Error(codes.Internal, errors.Wrapf(err, "failed to unmount volume %s mount point %v", volumeID, stagingTargetPath).Error())
@@ -738,9 +919,7 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		return nil, status.Error(codes.Internal, errors.Wrapf(err, "failed to clean up volume %s device mount point %v", volumeID, deviceFilePath).Error())
 	}
 
-	// optionally try to retrieve the volume and check if it's an RWX volume
-	// if it is we let the share-manager clean up the crypto device
-	volume, _ := ns.apiClient.Volume.ById(volumeID)
+	// if it is an RWX volume, we let the share-manager clean up the crypto device
 	dataEngine := string(longhorn.DataEngineTypeV1)
 	if volume != nil {
 		dataEngine = volume.DataEngine
@@ -1136,7 +1315,7 @@ func (ns *NodeServer) getMounter(volume *longhornclient.Volume, volumeCapability
 		return nil, err
 	}
 	if requireHostNamespaceMounter {
-		return mount.New("/usr/local/sbin/nsmounter"), nil
+		return mount.New(nsmounterPath), nil
 	}
 
 	// mounter that can format and use hard coded filesystem params

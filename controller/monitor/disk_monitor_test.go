@@ -535,3 +535,37 @@ func TestCollectDiskDataRecreatesInitializedBlockDisk(t *testing.T) {
 	assert.Equal(1, generateCalls)
 	assert.Equal(testBlockDiskUUID, generatedUUID)
 }
+
+// TestCollectDiskDataKeepsDiskOnFailedReplicaDataStoreLookup covers longhorn/longhorn#14680: when listing a disk's
+// replica data stores fails, the disk must still be reported with its stat. Skipping it left the entry created before
+// the lookup, which has no disk stat and, with a reachable instance manager, no condition, so the node controller
+// treated the disk as ready and dereferenced the nil stat in updateReadyDiskStatusReadyCondition. The lookup only
+// feeds orphan detection, so the disk stays ready and its orphaned set is unknown (nil).
+func TestCollectDiskDataKeepsDiskOnFailedReplicaDataStoreLookup(t *testing.T) {
+	assert := require.New(t)
+
+	m := newTestDiskMonitor(t,
+		func(diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver, client *DiskServiceClient) (*util.DiskConfig, error) {
+			return &util.DiskConfig{DiskName: diskName, DiskUUID: testFilesystemDiskUUID, State: string(spdkdisk.DiskStateReady)}, nil
+		},
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+			return nil, errors.New("unexpected disk config generation")
+		},
+	)
+	// The default instance manager image setting lets the instance manager lookup succeed, as it does in a
+	// cluster, so the entry created before the replica data store lookup carries no condition.
+	assert.NoError(m.ds.SettingInformer.GetStore().Add(&longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultInstanceManagerImage), Namespace: testNamespace},
+		Value:      "longhornio/longhorn-instance-manager:test",
+	}))
+	m.getReplicaDataStoresHandler = func(diskType longhorn.DiskType, node *longhorn.Node, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient) (map[string]string, error) {
+		return nil, errors.New("context deadline exceeded")
+	}
+
+	diskInfo, ok := m.collectDiskData(newTestFilesystemDiskNode(testFilesystemDiskUUID))[testFilesystemDiskName]
+	assert.True(ok)
+	assert.Nil(diskInfo.Condition, "a disk with a valid config and stat must not be reported not ready")
+	assert.NotNil(diskInfo.DiskStat)
+	assert.Equal(testFilesystemDiskUUID, diskInfo.DiskUUID)
+	assert.Nil(diskInfo.OrphanedReplicaDataStores, "an unknown orphaned set must be nil, not empty")
+}

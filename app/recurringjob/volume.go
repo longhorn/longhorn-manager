@@ -51,6 +51,11 @@ func startVolumeJobs(job *Job, recurringJob *longhorn.RecurringJob, startJob sta
 		return errors.Wrapf(err, "failed to get %v setting", allowDetachedSetting)
 	}
 	job.logger.Infof("Setting %v is %v", allowDetachedSetting, allowDetached)
+	if allowDetached && taskRequiresAttachedVolume(job.task) {
+		// filterVolumesForJob then keeps only attached volumes.
+		job.logger.Infof("Job type %v needs an attached volume, detached volumes are skipped", job.task)
+		allowDetached = false
+	}
 
 	volumes, err := getVolumesBySelector(types.LonghornLabelRecurringJob, job.name, job.namespace, job.lhClient)
 	if err != nil {
@@ -118,6 +123,15 @@ func startVolumeJobs(job *Job, recurringJob *longhorn.RecurringJob, startJob sta
 		job.logger.WithError(uErr).Warn("Failed to update recurring job condition")
 	}
 	return err
+}
+
+// taskRequiresAttachedVolume reports whether the job type calls an API action that
+// Longhorn offers only for an attached volume (snapshotPurge, trimFilesystem).
+// The other job types run on a detached volume:
+//   - `snapshot` and `backup` tasks attach the volume automatically.
+//   - `snapshot-delete` does not need an attached volume, because it only lists and deletes snapshot CRs.
+func taskRequiresAttachedVolume(task longhorn.RecurringJobType) bool {
+	return task == longhorn.RecurringJobTypeSnapshotCleanup || task == longhorn.RecurringJobTypeFilesystemTrim
 }
 
 func startVolumeJob(job *Job, recurringJob *longhorn.RecurringJob,

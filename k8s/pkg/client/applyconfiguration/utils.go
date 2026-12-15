@@ -126,6 +126,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &longhornv1beta2.HealthAttributeApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("HealthData"):
 		return &longhornv1beta2.HealthDataApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("InheritedVolumeAntiAffinity"):
+		return &longhornv1beta2.InheritedVolumeAntiAffinityApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("InstanceManager"):
 		return &longhornv1beta2.InstanceManagerApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("InstanceManagerSpec"):
@@ -256,6 +258,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &longhornv1beta2.V2DataEngineStatusApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("Volume"):
 		return &longhornv1beta2.VolumeApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("VolumeAntiAffinityTerm"):
+		return &longhornv1beta2.VolumeAntiAffinityTermApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("VolumeAttachment"):
 		return &longhornv1beta2.VolumeAttachmentApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("VolumeAttachmentSpec"):

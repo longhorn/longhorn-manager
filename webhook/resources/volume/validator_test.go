@@ -176,6 +176,59 @@ func TestValidateTopologyZonePin(t *testing.T) {
 	assert.NoError(t, validateTopologyZonePin(newVolume(nil, longhorn.ReplicaZoneSoftAntiAffinityDisabled)))
 }
 
+func TestValidateVolumeAntiAffinity(t *testing.T) {
+	newVolume := func(value longhorn.VolumeAntiAffinity, replicas int, fromPod *longhorn.InheritedVolumeAntiAffinity) *longhorn.Volume {
+		return &longhorn.Volume{
+			Spec: longhorn.VolumeSpec{
+				NumberOfReplicas:            replicas,
+				VolumeAntiAffinity:          value,
+				InheritedVolumeAntiAffinity: fromPod,
+			},
+		}
+	}
+	fromPod := func(operator metav1.LabelSelectorOperator) *longhorn.InheritedVolumeAntiAffinity {
+		return &longhorn.InheritedVolumeAntiAffinity{
+			Pod: "prod/kafka-0",
+			RequiredTerms: []longhorn.VolumeAntiAffinityTerm{{
+				Namespaces: []string{"prod"},
+				LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: operator, Values: []string{"kafka"}},
+				}},
+			}},
+		}
+	}
+
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume("", 3, nil)))
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityDisabled, 3, nil)))
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 1, fromPod(metav1.LabelSelectorOpIn))))
+
+	err := validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 3, nil))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "replica count should be 1")
+
+	assert.Error(t, validateVolumeAntiAffinity(newVolume("required", 1, nil)))
+	assert.Error(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 1, fromPod("Between"))))
+
+	// A linked-clone replica has to stay on a node of the source volume.
+	linkedClone := newVolume(longhorn.VolumeAntiAffinityEnabled, 1, nil)
+	linkedClone.Spec.CloneMode = longhorn.CloneModeLinkedClone
+	err = validateVolumeAntiAffinity(linkedClone)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "not supported for linked-clone volumes")
+	linkedClone.Spec.VolumeAntiAffinity = longhorn.VolumeAntiAffinityDisabled
+	assert.NoError(t, validateVolumeAntiAffinity(linkedClone))
+
+	// EC volumes place shards instead of replicas.
+	ec := newVolume(longhorn.VolumeAntiAffinityEnabled, 1, nil)
+	ec.Spec.DataLayout.Type = longhorn.VolumeDataLayoutTypeSharded
+	ec.Spec.DataLocality = longhorn.DataLocalityDisabled
+	err = validateShardedConstraints(ec)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.volumeAntiAffinity is not supported")
+	ec.Spec.VolumeAntiAffinity = longhorn.VolumeAntiAffinityDisabled
+	assert.NoError(t, validateShardedConstraints(ec))
+}
+
 const linkedCloneTestNamespace = "longhorn-system"
 
 // newLinkedCloneTestDataStore returns a datastore whose volume and snapshot
@@ -443,6 +496,78 @@ func TestValidateExpansionSizeV2EncryptedHeader(t *testing.T) {
 			// Allowed cases fail later on the volume readiness check, which this test does not set up.
 			rejected := err != nil && strings.Contains(err.Error(), "LUKS2 header size")
 			assert.Equal(t, tc.wantReject, rejected, "err: %v", err)
+		})
+	}
+}
+
+// TestValidateRestoreEncryption checks that a backup of an encrypted volume cannot be
+// restored to an unencrypted volume. The backup contains the LUKS2 header, so such a
+// restore would never complete and the volume would be stuck attached.
+func TestValidateRestoreEncryption(t *testing.T) {
+	encryptedBackup := &longhorn.Backup{
+		ObjectMeta: metav1.ObjectMeta{Name: mutatorTestBackupName, Namespace: mutatorTestNamespace},
+		Status: longhorn.BackupStatus{
+			Labels: map[string]string{types.LonghornLabelVolumeEncrypted: types.LonghornLabelValueEnabled},
+		},
+	}
+	unencryptedBackup := &longhorn.Backup{
+		ObjectMeta: metav1.ObjectMeta{Name: mutatorTestBackupName, Namespace: mutatorTestNamespace},
+	}
+
+	testCases := []struct {
+		name       string
+		backups    []*longhorn.Backup
+		fromBackup string
+		encrypted  bool
+		wantErr    bool
+	}{
+		{
+			name: "volume not restored from a backup is accepted",
+		},
+		{
+			name:       "encrypted backup restored to an unencrypted volume is rejected",
+			backups:    []*longhorn.Backup{encryptedBackup},
+			fromBackup: mutatorTestBackupURL,
+			wantErr:    true,
+		},
+		{
+			name:       "encrypted backup restored to an encrypted volume is accepted",
+			backups:    []*longhorn.Backup{encryptedBackup},
+			fromBackup: mutatorTestBackupURL,
+			encrypted:  true,
+		},
+		{
+			name:       "unencrypted backup restored to an unencrypted volume is accepted",
+			backups:    []*longhorn.Backup{unencryptedBackup},
+			fromBackup: mutatorTestBackupURL,
+		},
+		{
+			name:       "missing backup is rejected",
+			fromBackup: mutatorTestBackupURL,
+			wantErr:    true,
+		},
+		{
+			name:       "invalid backup URL is rejected",
+			fromBackup: "invalid-url",
+			wantErr:    true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &volumeValidator{ds: newMutatorTestDataStore(t, tc.backups...)}
+			err := v.validateRestoreEncryption(&longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: "restored-vol", Namespace: mutatorTestNamespace},
+				Spec: longhorn.VolumeSpec{
+					FromBackup: tc.fromBackup,
+					Encrypted:  tc.encrypted,
+				},
+			})
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
 		})
 	}
 }

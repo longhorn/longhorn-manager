@@ -722,7 +722,7 @@ func (c *VolumeController) EvictReplicas(v *longhorn.Volume,
 	// strict-local volumes must keep exactly one local replica. Trying to
 	// replenish a second replica during eviction creates an invalid
 	// intermediate state that later blocks VolumeAttachment updates.
-	if types.IsDataEngineV2(v.Spec.DataEngine) && v.Spec.DataLocality == longhorn.DataLocalityStrictLocal {
+	if types.IsDataEngineV2(v.Spec.DataEngine) && isDataLocalityStrictLocal(v) {
 		return nil
 	}
 
@@ -1388,6 +1388,13 @@ func (c *VolumeController) cleanupFailedToScheduleReplicas(v *longhorn.Volume, r
 
 	for _, r := range rs {
 		if r.Spec.HealthyAt == "" && r.Spec.NodeID == "" {
+			// It is pinned to the current node, so the generic rule below would keep it forever.
+			if isDataLocalityStrictLocal(v) {
+				if healthyCount >= v.Spec.NumberOfReplicas {
+					replicasToCleanUp = append(replicasToCleanUp, r)
+				}
+				continue
+			}
 			// If this unscheduled replica has HardNodeAffinity when DataLocality is disabled, we can delete it
 			// immediately. It is better to replenish a new replica without HardNodeAffinity so we can avoid corner
 			// cases like https://github.com/longhorn/longhorn/issues/8522.
@@ -2737,6 +2744,17 @@ func (c *VolumeController) reconcileVolumeCondition(v *longhorn.Volume, e *longh
 		if r.Spec.NodeID != "" {
 			continue
 		}
+		if types.IsVolumeAntiAffinityPending(v) {
+			// The terms are inherited from the pod once the PV is bound.
+			// Placing the replica before that would ignore them.
+			aggregatedScheduledErrs.Append(longhorn.ErrorReplicaScheduleVolumeAntiAffinityPending,
+				fmt.Errorf("volume %v waits for its volume anti-affinity terms", v.Name))
+			v.Status.Conditions = types.SetCondition(v.Status.Conditions,
+				longhorn.VolumeConditionTypeScheduled, longhorn.ConditionStatusFalse,
+				longhorn.VolumeConditionReasonWaitingForVolumeAntiAffinityFromPod, "")
+			scheduled = false
+			continue
+		}
 		switch v.Spec.DataLocality {
 		case longhorn.DataLocalityStrictLocal:
 			if v.Spec.NodeID == "" {
@@ -3780,6 +3798,10 @@ func isDataLocalityDisabled(v *longhorn.Volume) bool {
 	return string(v.Spec.DataLocality) == "" || v.Spec.DataLocality == longhorn.DataLocalityDisabled
 }
 
+func isDataLocalityStrictLocal(v *longhorn.Volume) bool {
+	return v.Spec.DataLocality == longhorn.DataLocalityStrictLocal
+}
+
 // hasLocalReplicaOnSameNodeAsEngine returns true if one of the following condition is satisfied:
 // 1. there exist a replica on the same node as engine
 // 2. there exist a replica with HardNodeAffinity set to engine's NodeID
@@ -4683,6 +4705,17 @@ func (c *VolumeController) getReplenishReplicasCount(v *longhorn.Volume, rs map[
 			// The node condition does not change when the tolerance expires, so check again.
 			c.enqueueVolumeAfter(v, 30*time.Second)
 			return 0, ""
+		}
+
+		// A strict-local replica can only be replaced on its own node, e.g. by moving it off a disk under
+		// pressure. Other targets, such as for a replica on a cordoned node that auto-balance does not
+		// count, would add a second replica that can never be scheduled.
+		if isDataLocalityStrictLocal(v) {
+			adjustCount, _, nCandidates := c.getReplicaCountForAutoBalanceBestEffort(v, e, rs, c.getReplicaCountForAutoBalanceNode)
+			if adjustCount == 0 || len(nCandidates) == 0 || nCandidates[0] != v.Spec.NodeID {
+				return 0, ""
+			}
+			return adjustCount, nCandidates[0]
 		}
 
 		if adjustCount := c.getReplicaCountForAutoBalanceLeastEffort(v, e, rs, c.getReplicaCountForAutoBalanceZone); adjustCount != 0 {

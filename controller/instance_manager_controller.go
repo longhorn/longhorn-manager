@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +44,7 @@ import (
 	imapi "github.com/longhorn/longhorn-instance-manager/pkg/api"
 	imtypes "github.com/longhorn/longhorn-instance-manager/pkg/types"
 
+	"github.com/longhorn/longhorn-manager/constant"
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/engineapi"
 	"github.com/longhorn/longhorn-manager/types"
@@ -203,6 +206,21 @@ func NewInstanceManagerController(
 	}
 	imc.cacheSyncs = append(imc.cacheSyncs, ds.KubeNodeInformer.HasSynced)
 
+	if _, err = ds.NodeInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+		AddFunc: imc.enqueueLonghornNode,
+		UpdateFunc: func(oldObj, cur any) {
+			oldNode, oldOK := oldObj.(*longhorn.Node)
+			curNode, curOK := cur.(*longhorn.Node)
+			if oldOK && curOK && oldNode.Spec.InstanceManagerCPURequest == curNode.Spec.InstanceManagerCPURequest {
+				return
+			}
+			imc.enqueueLonghornNode(cur)
+		},
+	}, 0); err != nil {
+		return nil, err
+	}
+	imc.cacheSyncs = append(imc.cacheSyncs, ds.NodeInformer.HasSynced)
+
 	if _, err = ds.OrphanInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
 		AddFunc: imc.enqueueInstanceManagerOrphan,
 	}, 0); err != nil {
@@ -246,6 +264,7 @@ func (imc *InstanceManagerController) isResponsibleForSetting(obj interface{}) b
 	return types.SettingName(setting.Name) == types.SettingNameKubernetesClusterAutoscalerEnabled ||
 		types.SettingName(setting.Name) == types.SettingNameAllowInstanceManagerAutomaticUpgrade ||
 		types.SettingName(setting.Name) == types.SettingNameInstanceManagerUpgradeStartTime ||
+		types.SettingName(setting.Name) == types.SettingNameGuaranteedInstanceManagerCPU ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineCPUMask ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineIobufLargePoolSize ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineIobufSmallPoolSize ||
@@ -253,7 +272,8 @@ func (imc *InstanceManagerController) isResponsibleForSetting(obj interface{}) b
 		types.SettingName(setting.Name) == types.SettingNameDataEngineHugepageEnabled ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineMemorySize ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineInterruptModeEnabled ||
-		types.SettingName(setting.Name) == types.SettingNameDataEngineCPUIsolationEnabled
+		types.SettingName(setting.Name) == types.SettingNameDataEngineCPUIsolationEnabled ||
+		types.SettingName(setting.Name) == types.SettingNameDataEngineDedicatedMainCoreEnabled
 }
 
 func isInstanceManagerPod(obj interface{}) bool {
@@ -811,6 +831,14 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 		return nil
 	}
 
+	cpuResizeRequested, err := imc.syncGuaranteedInstanceManagerCPU(im, pod)
+	if err != nil {
+		return err
+	}
+	if cpuResizeRequested {
+		return nil
+	}
+
 	err = imc.annotateCASafeToEvict(im)
 	if err != nil {
 		return err
@@ -1003,6 +1031,8 @@ func (imc *InstanceManagerController) areDangerZoneSettingsSyncedToIMPod(im *lon
 			isSettingSynced, err = imc.isSettingIobufSmallPoolSizeSynced(im, pod)
 		case types.SettingNameDataEngineCPUIsolationEnabled:
 			isSettingSynced, err = imc.isSettingCPUIsolationEnabledSynced(setting, im, pod)
+		case types.SettingNameDataEngineDedicatedMainCoreEnabled:
+			isSettingSynced, err = imc.isSettingDedicatedMainCoreEnabledSynced(im, pod)
 		}
 		if err != nil {
 			return false, nil, false, false, err
@@ -1063,6 +1093,88 @@ func (imc *InstanceManagerController) isSettingGuaranteedInstanceManagerCPUSynce
 	}
 	podResourceReq := pod.Spec.Containers[0].Resources
 	return IsSameGuaranteedCPURequirement(resourceReq, &podResourceReq), nil
+}
+
+// syncGuaranteedInstanceManagerCPU resizes the CPU request of a running v1 instance manager pod in
+// place. It returns true after requesting a resize, because the cached pod still has the previous
+// request and the rest of the pod handling would treat it as unsynced in this sync. The kubelet
+// applies the resize asynchronously and reports failures through pod events. It returns false
+// otherwise; if the pod cannot be resized in place, the regular danger zone setting handling recreates
+// it once no instances are running on it.
+func (imc *InstanceManagerController) syncGuaranteedInstanceManagerCPU(im *longhorn.InstanceManager, pod *corev1.Pod) (bool, error) {
+	if im.Spec.DataEngine != longhorn.DataEngineTypeV1 || pod == nil || len(pod.Spec.Containers) == 0 {
+		return false, nil
+	}
+	if im.Status.CurrentState != longhorn.InstanceManagerStateRunning || pod.Status.Phase != corev1.PodRunning {
+		return false, nil
+	}
+
+	lhNode, err := imc.ds.GetNodeRO(im.Spec.NodeID)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, errors.Wrapf(err, "failed to get node %v for instance manager %v", im.Spec.NodeID, im.Name)
+	}
+	if types.GetCondition(lhNode.Status.Conditions, longhorn.NodeConditionTypeReady).Status != longhorn.ConditionStatusTrue {
+		return false, nil
+	}
+
+	resourceReq, err := GetInstanceManagerCPURequirement(imc.ds, im.Name)
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to get CPU request for instance manager %v", im.Name)
+	}
+	currentResourceReq := &pod.Spec.Containers[0].Resources
+	if IsSameGuaranteedCPURequirement(resourceReq, currentResourceReq) {
+		return false, nil
+	}
+
+	if !canResizeInstanceManagerCPUInPlace(currentResourceReq, resourceReq) {
+		return false, nil
+	}
+	resizeSupported, err := isInPlacePodResizeSupportedForNode(imc.ds, pod.Spec.NodeName)
+	if err != nil {
+		return false, err
+	}
+	if !resizeSupported {
+		return false, nil
+	}
+
+	currentCPU := currentResourceReq.Requests[corev1.ResourceCPU]
+	desiredCPU := resourceReq.Requests[corev1.ResourceCPU]
+	resizedPod := pod.DeepCopy()
+	resizedPod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = desiredCPU
+
+	if _, err := imc.ds.UpdatePodResize(resizedPod); err != nil {
+		if isPodResizeRejectedError(err) {
+			imc.eventRecorder.Eventf(im, corev1.EventTypeWarning, constant.EventReasonFailedResizing,
+				"Failed to resize CPU request of instance manager pod %v in place, the pod will be recreated once no instances are running on it: %v", pod.Name, err)
+			return false, nil
+		}
+		return false, errors.Wrapf(err, "failed to resize CPU request for instance manager pod %v", pod.Name)
+	}
+
+	getLoggerForInstanceManager(imc.logger, im).Infof("Requested in-place CPU request resize of instance manager pod %v from %v to %v", pod.Name, currentCPU.String(), desiredCPU.String())
+	imc.eventRecorder.Eventf(im, corev1.EventTypeNormal, constant.EventReasonResizing,
+		"Requested in-place CPU request resize of instance manager pod %v from %v to %v", pod.Name, currentCPU.String(), desiredCPU.String())
+	return true, nil
+}
+
+// isPodResizeRejectedError returns true if the API server rejected the resize request, e.g. because of
+// missing RBAC permission for the pods/resize subresource, an admission webhook or policy denial, a
+// resource quota or validation. Conflicts, throttling, timeouts, server and connection errors are
+// transient and return false, so the resize is retried.
+func isPodResizeRejectedError(err error) bool {
+	var statusErr *apierrors.StatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch code := statusErr.Status().Code; code {
+	case http.StatusConflict, http.StatusTooManyRequests, http.StatusRequestTimeout:
+		return false
+	default:
+		return code >= http.StatusBadRequest && code < http.StatusInternalServerError
+	}
 }
 
 func (imc *InstanceManagerController) isSettingPriorityClassSynced(setting *longhorn.Setting, pod *corev1.Pod) (bool, error) {
@@ -1430,6 +1542,24 @@ func (imc *InstanceManagerController) isSettingIobufSmallPoolSizeSynced(im *long
 	return current == expected, nil
 }
 
+func (imc *InstanceManagerController) isSettingDedicatedMainCoreEnabledSynced(im *longhorn.InstanceManager, pod *corev1.Pod) (bool, error) {
+	if types.IsDataEngineV1(im.Spec.DataEngine) {
+		return true, nil
+	}
+
+	if len(pod.Spec.Containers) == 0 {
+		return false, nil
+	}
+
+	dedicatedMainCoreEnabled, err := imc.ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineDedicatedMainCoreEnabled, im.Spec.DataEngine)
+	if err != nil {
+		return false, err
+	}
+
+	hasFlag := slices.Contains(pod.Spec.Containers[0].Args, "--spdk-no-dedicated-main-core")
+	return hasFlag == !dedicatedMainCoreEnabled, nil
+}
+
 func (imc *InstanceManagerController) syncInstanceManagerAPIVersion(im *longhorn.InstanceManager) error {
 	// Avoid changing API versions when InstanceManagers are state Unknown.
 	// Then once required (in the future), the monitor could still talk with the pod and update processes in some corner cases. e.g., kubelet restart.
@@ -1505,7 +1635,7 @@ func (imc *InstanceManagerController) syncInstanceManagerPDB(im *longhorn.Instan
 			return nil
 		}
 
-		canDeletePDB, msg, err := imc.canDeleteInstanceManagerPDB(im)
+		canDeletePDB, msg, err := imc.canDeleteInstanceManagerPDB(im, unschedulable)
 		if err != nil {
 			return err
 		}
@@ -1516,7 +1646,11 @@ func (imc *InstanceManagerController) syncInstanceManagerPDB(im *longhorn.Instan
 		}
 
 		imc.logger.Infof("Removing %v PDB since Node %v is marked unschedulable", im.Name, imc.controllerID)
-		return imc.deleteInstanceManagerPDB(im)
+		if err := imc.deleteInstanceManagerPDB(im); err != nil {
+			return err
+		}
+		imc.recordStrictLocalEvictionSkipped(im)
+		return nil
 	}
 	im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeNodeReady,
 		longhorn.ConditionStatusTrue, "", "")
@@ -1536,7 +1670,7 @@ func (imc *InstanceManagerController) syncInstanceManagerPDB(im *longhorn.Instan
 	}
 
 	if clusterAutoscalerEnabled {
-		canDeletePDB, msg, err := imc.canDeleteInstanceManagerPDB(im)
+		canDeletePDB, msg, err := imc.canDeleteInstanceManagerPDB(im, unschedulable)
 		if err != nil {
 			return err
 		}
@@ -1672,7 +1806,61 @@ func formatReplicaMessage(rep []*longhorn.Replica) string {
 	return msg
 }
 
-func (imc *InstanceManagerController) canDeleteInstanceManagerPDB(im *longhorn.InstanceManager) (bool, string, error) {
+func (imc *InstanceManagerController) shouldSkipStrictLocalEviction(nodeDrainingPolicy string) (bool, error) {
+	if !isStrictLocalEvictionSkipPolicy(nodeDrainingPolicy) {
+		return false, nil
+	}
+	return imc.ds.GetSettingAsBool(types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain)
+}
+
+// Best effort: the PDB is already deleted, so failures are logged and not retried.
+func (imc *InstanceManagerController) recordStrictLocalEvictionSkipped(im *longhorn.InstanceManager) {
+	if im.Spec.Type != longhorn.InstanceManagerTypeReplica && im.Spec.Type != longhorn.InstanceManagerTypeAllInOne {
+		return
+	}
+
+	log := getLoggerForInstanceManager(imc.logger, im)
+
+	nodeDrainingPolicy, err := imc.ds.GetSettingValueExisted(types.SettingNameNodeDrainPolicy)
+	if err != nil {
+		log.WithError(err).Warnf("Failed to get %v setting", types.SettingNameNodeDrainPolicy)
+		return
+	}
+	skipStrictLocal, err := imc.shouldSkipStrictLocalEviction(nodeDrainingPolicy)
+	if err != nil {
+		log.WithError(err).Warnf("Failed to get %v setting", types.SettingNameSkipStrictLocalVolumeEvictionOnNodeDrain)
+		return
+	}
+	if !skipStrictLocal {
+		return
+	}
+
+	replicas, err := imc.ds.ListReplicasByNodeRO(im.Spec.NodeID)
+	if err != nil {
+		if !datastore.ErrorIsNotFound(err) {
+			log.WithError(err).Warn("Failed to list replicas on node")
+		}
+		return
+	}
+
+	for _, replica := range replicas {
+		volume, err := imc.ds.GetVolumeRO(replica.Spec.VolumeName)
+		if err != nil {
+			if !datastore.ErrorIsNotFound(err) {
+				log.WithError(err).Warnf("Failed to get volume %v of replica %v", replica.Spec.VolumeName, replica.Name)
+			}
+			continue
+		}
+		if !isDataLocalityStrictLocal(volume) {
+			continue
+		}
+		imc.eventRecorder.Eventf(volume, corev1.EventTypeWarning, constant.EventReasonEvictionSkipped,
+			"Replica %v of strict-local volume %v was not evicted from drained node %v, removing the node will lose the volume data",
+			replica.Name, volume.Name, im.Spec.NodeID)
+	}
+}
+
+func (imc *InstanceManagerController) canDeleteInstanceManagerPDB(im *longhorn.InstanceManager, nodeUnschedulable bool) (bool, string, error) {
 	// If there is no engine instance process inside the engine instance manager,
 	// it means that all volumes are detached.
 	// We can delete the PodDisruptionBudget for the engine instance manager.
@@ -1715,6 +1903,21 @@ func (imc *InstanceManagerController) canDeleteInstanceManagerPDB(im *longhorn.I
 		return false, "", err
 	}
 
+	// Only on a cordoned node: on a schedulable one the PDB is what stops Cluster Autoscaler
+	// from removing the node that holds the only copy.
+	if nodeUnschedulable {
+		skipStrictLocal, err := imc.shouldSkipStrictLocalEviction(nodeDrainingPolicy)
+		if err != nil {
+			return false, "", err
+		}
+		if skipStrictLocal {
+			replicasOnCurrentNode, err = removeStoppedStrictLocalReplicas(imc.ds, replicasOnCurrentNode)
+			if err != nil {
+				return false, "", err
+			}
+		}
+	}
+
 	if nodeDrainingPolicy == string(types.NodeDrainPolicyBlockForEviction) && len(replicasOnCurrentNode) > 0 {
 		// We must wait for ALL replicas to be evicted before removing the PDB.
 		return false, fmt.Sprintf("some replicas block eviction %v", formatReplicaMessage(replicasOnCurrentNode)), nil
@@ -1723,7 +1926,7 @@ func (imc *InstanceManagerController) canDeleteInstanceManagerPDB(im *longhorn.I
 	targetReplicas := []*longhorn.Replica{}
 	if nodeDrainingPolicy == string(types.NodeDrainPolicyAllowIfReplicaIsStopped) {
 		for _, replica := range replicasOnCurrentNode {
-			if replica.Spec.DesireState != longhorn.InstanceStateStopped || replica.Status.CurrentState != longhorn.InstanceStateStopped {
+			if !isReplicaStopped(replica) {
 				targetReplicas = append(targetReplicas, replica)
 			}
 		}
@@ -1881,6 +2084,14 @@ func (imc *InstanceManagerController) enqueueKubernetesNode(obj interface{}) {
 	}
 
 	imc.enqueueInstanceManagersForNode(kubernetesNode.Name)
+}
+
+func (imc *InstanceManagerController) enqueueLonghornNode(obj any) {
+	node, ok := obj.(*longhorn.Node)
+	if !ok {
+		return
+	}
+	imc.enqueueInstanceManagersForNode(node.Name)
 }
 
 func (imc *InstanceManagerController) enqueueInstanceManagerOrphan(obj interface{}) {
@@ -2215,6 +2426,11 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineIobufSmallPoolSize)
 		}
 
+		dedicatedMainCoreEnabled, err := imc.ds.GetSettingAsBoolByDataEngine(types.SettingNameDataEngineDedicatedMainCoreEnabled, dataEngine)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataEngineDedicatedMainCoreEnabled)
+		}
+
 		args := []string{
 			"start-spdk-tgt",
 			"--spdk-log", logFlags,
@@ -2228,6 +2444,9 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		}
 		if iobufSmallPoolSize > types.BuiltinIobufSmallPoolSize {
 			args = append(args, "--spdk-iobuf-small-pool-size", fmt.Sprintf("%d", iobufSmallPoolSize))
+		}
+		if !dedicatedMainCoreEnabled {
+			args = append(args, "--spdk-no-dedicated-main-core")
 		}
 		args = append(args,
 			"--longhorn-control-path", types.DefaultControlPath,
