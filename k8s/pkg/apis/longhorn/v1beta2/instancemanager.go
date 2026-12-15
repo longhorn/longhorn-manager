@@ -23,9 +23,10 @@ const (
 )
 
 const (
-	InstanceManagerConditionTypeNodeReady     = "NodeReady"
-	InstanceManagerConditionTypePodReady      = "PodReady"
-	InstanceManagerConditionTypeSettingSynced = "SettingSynced"
+	InstanceManagerConditionTypeNodeReady              = "NodeReady"
+	InstanceManagerConditionTypePodReady               = "PodReady"
+	InstanceManagerConditionTypeSettingSynced          = "SettingSynced"
+	InstanceManagerConditionTypeStorageNetworkAttached = "StorageNetworkAttached"
 
 	InstanceManagerConditionReasonNodeDown          = "Down"
 	InstanceManagerConditionReasonNodeUnschedulable = "Unschedulable"
@@ -38,6 +39,8 @@ const (
 	InstanceManagerConditionReasonPodUpgrading = "Upgrading"
 
 	InstanceManagerConditionReasonSettingNotSynced = "SettingNotSynced"
+
+	InstanceManagerConditionReasonNetworkAttachmentFailed = "NetworkAttachmentFailed"
 )
 
 // +kubebuilder:validation:Enum=aio;engine;replica
