@@ -63,7 +63,8 @@ func TestMutateDefaultDataPath(t *testing.T) {
 // Other data-engine-specific settings keep broadcasting a single value to every data engine.
 func TestMutateBroadcastsSingleValueForOtherSettings(t *testing.T) {
 	require.Equal(t, map[longhorn.DataEngineType]string{
-		longhorn.DataEngineTypeV1: "20",
-		longhorn.DataEngineTypeV2: "20",
+		longhorn.DataEngineTypeV1:    "20",
+		longhorn.DataEngineTypeV2:    "20",
+		longhorn.DataEngineTypeLocal: "20",
 	}, mutatedValue(t, types.SettingNameGuaranteedInstanceManagerCPU, "20"))
 }
