@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -849,6 +850,226 @@ func TestNodeStageMountVolumeFormatGuard(t *testing.T) {
 				if !slices.Equal(mkfsArgs, expectedArgs) {
 					t.Errorf("mkfs args = %v, want %v", mkfsArgs, expectedArgs)
 				}
+			}
+		})
+	}
+}
+
+// formatMountInfoLine returns a mountinfo line with the given mount ID, parent mount ID, root, and mount point.
+// The remaining fields are placeholders that satisfy the parser.
+func formatMountInfoLine(id, parentID int, root, mountPoint string) string {
+	return fmt.Sprintf("%d %d 0:40 %s %s rw,relatime - tmpfs tmpfs rw", id, parentID, root, mountPoint)
+}
+
+// fakeMountInfo makes the test read the given lines as mountinfo instead of /proc/self/mountinfo.
+// The real file is used again when the test ends.
+func fakeMountInfo(t *testing.T, lines []string) {
+	t.Helper()
+	fixturePath := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(fixturePath, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previous := procMountInfoPath
+	procMountInfoPath = fixturePath
+	t.Cleanup(func() { procMountInfoPath = previous })
+}
+
+func TestIsDeletedBindMount(t *testing.T) {
+	// mountinfo records resolved paths, and the temp directory may sit behind a symlink.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedPath := filepath.Join(dir, "staged")
+	if err := os.WriteFile(stagedPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link")
+	if err := os.Symlink(stagedPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	otherPath := filepath.Join(dir, "other")
+	spacedDir := filepath.Join(dir, "kubelet root")
+	if err := os.MkdirAll(spacedDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	spacedPath := filepath.Join(spacedDir, "staged")
+	if err := os.WriteFile(spacedPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		path        string
+		lines       []string
+		expected    bool
+		expectError bool
+	}{
+		{
+			name:  "healthy mount",
+			path:  stagedPath,
+			lines: []string{formatMountInfoLine(100, 50, "/node", stagedPath)},
+		},
+		{
+			name:     "deleted source",
+			path:     stagedPath,
+			lines:    []string{formatMountInfoLine(100, 50, "/node//deleted", stagedPath)},
+			expected: true,
+		},
+		{
+			name: "top of stacked mounts deleted",
+			path: stagedPath,
+			lines: []string{
+				formatMountInfoLine(100, 50, "/node", stagedPath),
+				formatMountInfoLine(200, 100, "/node//deleted", stagedPath),
+			},
+			expected: true,
+		},
+		{
+			name: "only hidden stacked mount deleted",
+			path: stagedPath,
+			lines: []string{
+				formatMountInfoLine(100, 50, "/node//deleted", stagedPath),
+				formatMountInfoLine(200, 100, "/node", stagedPath),
+			},
+		},
+		{
+			name: "top mount listed before the mount it sits on",
+			path: stagedPath,
+			lines: []string{
+				formatMountInfoLine(100, 200, "/node//deleted", stagedPath),
+				formatMountInfoLine(200, 50, "/node", stagedPath),
+			},
+			expected: true,
+		},
+		{
+			name: "mounts on path do not form one stack",
+			path: stagedPath,
+			lines: []string{
+				formatMountInfoLine(100, 50, "/node//deleted", stagedPath),
+				formatMountInfoLine(200, 50, "/node", stagedPath),
+			},
+			expectError: true,
+		},
+		{
+			name:     "path through symlink",
+			path:     linkPath,
+			lines:    []string{formatMountInfoLine(100, 50, "/node//deleted", stagedPath)},
+			expected: true,
+		},
+		{
+			name:     "path with a space",
+			path:     spacedPath,
+			lines:    []string{formatMountInfoLine(100, 50, "/node//deleted", strings.ReplaceAll(spacedPath, " ", `\040`))},
+			expected: true,
+		},
+		{
+			name:  "no entry for path",
+			path:  stagedPath,
+			lines: []string{formatMountInfoLine(100, 50, "/node//deleted", otherPath)},
+		},
+		{
+			name:        "missing path",
+			path:        otherPath,
+			lines:       []string{formatMountInfoLine(100, 50, "/node//deleted", otherPath)},
+			expectError: true,
+		},
+		{
+			name:        "unparsable mountinfo",
+			path:        stagedPath,
+			lines:       []string{"100 50 0:40"},
+			expectError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeMountInfo(t, tc.lines)
+
+			deleted, err := isDeletedBindMount(tc.path)
+
+			if (err != nil) != tc.expectError {
+				t.Fatalf("err = %v, want error %v", err, tc.expectError)
+			}
+			if deleted != tc.expected {
+				t.Errorf("deleted = %v, want %v", deleted, tc.expected)
+			}
+		})
+	}
+}
+
+func TestRestageRequiredForBlockVolume(t *testing.T) {
+	const volumeID = "vol"
+
+	for _, tc := range []struct {
+		name          string
+		staged        bool
+		mountInfoRoot string
+		expected      bool
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name:        "not staged",
+			expected:    true,
+			expectError: true,
+		},
+		{
+			name:          "staged and healthy",
+			staged:        true,
+			mountInfoRoot: "/node",
+		},
+		{
+			name:          "staged device removed",
+			staged:        true,
+			mountInfoRoot: "/node//deleted",
+			expected:      true,
+			expectError:   true,
+			errorContains: "was removed",
+		},
+		{
+			name:        "staged but mountinfo unparsable",
+			staged:      true,
+			expectError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stagingTargetPath := filepath.Join(dir, "staging")
+			if err := os.MkdirAll(stagingTargetPath, 0750); err != nil {
+				t.Fatal(err)
+			}
+			stagedPath := getStageBlockVolumePath(stagingTargetPath, volumeID)
+
+			var mountPoints []mount.MountPoint
+			if tc.staged {
+				if err := os.WriteFile(stagedPath, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				mountPoints = []mount.MountPoint{{Device: "/dev/longhorn/" + volumeID, Path: stagedPath}}
+			}
+			mounter := mount.NewFakeMounter(mountPoints)
+
+			lines := []string{"100 50 0:40"}
+			if tc.mountInfoRoot != "" {
+				lines = []string{formatMountInfoLine(100, 50, tc.mountInfoRoot, stagedPath)}
+			}
+			fakeMountInfo(t, lines)
+
+			required, err := restageRequired(&longhornclient.Volume{}, volumeID, stagingTargetPath, mounter, true, false)
+
+			if (err != nil) != tc.expectError {
+				t.Fatalf("err = %v, want error %v", err, tc.expectError)
+			}
+			if tc.errorContains != "" && !strings.Contains(err.Error(), tc.errorContains) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.errorContains)
+			}
+			if tc.errorContains != "" && !strings.Contains(err.Error(), stagedPath) {
+				t.Errorf("err = %v, want it to name %v", err, stagedPath)
+			}
+			if required != tc.expected {
+				t.Errorf("restageRequired = %v, want %v", required, tc.expected)
 			}
 		})
 	}
