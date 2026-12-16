@@ -1910,7 +1910,8 @@ var (
 	SettingDefinitionLocalDataEngine = SettingDefinition{
 		DisplayName: "Local Data Engine",
 		Description: "This setting allows users to activate the local data engine backed by LVM.\n\n" +
-			"  - DO NOT CHANGE THIS SETTING WITH ATTACHED VOLUMES. Longhorn blocks this setting update when local data engine volumes are attached. \n\n",
+			"  - DO NOT CHANGE THIS SETTING WITH ATTACHED VOLUMES. Longhorn blocks this setting update when local data engine volumes are attached. \n\n" +
+			"  - Enabling this setting does not start instance manager pods by itself. The local instance manager pod runs only on nodes with an LVM disk, because a local volume is always served on the node that holds its disk. \n\n",
 		Category:           SettingCategoryDangerZone,
 		Type:               SettingTypeBool,
 		Required:           true,
