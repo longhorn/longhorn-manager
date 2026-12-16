@@ -853,3 +853,33 @@ func TestNodeStageMountVolumeFormatGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestEnsureDeviceReleased(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	for _, tc := range []struct {
+		name         string
+		openErr      error
+		expectedCode codes.Code
+	}{
+		{name: "released device lets unstage succeed", openErr: nil, expectedCode: codes.OK},
+		{name: "removed device lets unstage succeed", openErr: unix.ENOENT, expectedCode: codes.OK},
+		{name: "claimed device fails unstage so the kubelet retries", openErr: unix.EBUSY, expectedCode: codes.FailedPrecondition},
+		{name: "unexpected check error keeps the previous behavior", openErr: unix.EACCES, expectedCode: codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ensureDeviceReleased(log, "vol", "/dev/longhorn/vol", "/staging", func(string) error { return tc.openErr })
+			if tc.expectedCode == codes.OK {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if status.Code(err) != tc.expectedCode {
+				t.Fatalf("expected code %v, got %v (%v)", tc.expectedCode, status.Code(err), err)
+			}
+			if !strings.Contains(err.Error(), "/dev/longhorn/vol") || !strings.Contains(err.Error(), "still in use") {
+				t.Fatalf("error does not name the device and the reason: %v", err)
+			}
+		})
+	}
+}

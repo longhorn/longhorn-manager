@@ -418,3 +418,110 @@ func TestAlignedBuffer(t *testing.T) {
 		}
 	}
 }
+
+func TestIsDeviceClaimed(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		openErr         error
+		expectedClaimed bool
+		expectedError   bool
+	}{
+		{name: "device released", openErr: nil, expectedClaimed: false},
+		{name: "filesystem still mounted somewhere", openErr: syscall.EBUSY, expectedClaimed: true},
+		{name: "wrapped EBUSY", openErr: errors.Wrap(syscall.EBUSY, "open"), expectedClaimed: true},
+		{name: "device already removed", openErr: syscall.ENOENT, expectedClaimed: false},
+		{name: "device node without device", openErr: syscall.ENXIO, expectedClaimed: false},
+		{name: "no such device", openErr: syscall.ENODEV, expectedClaimed: false},
+		{name: "unexpected error", openErr: syscall.EACCES, expectedError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opened string
+			claimed, err := isDeviceClaimed("/dev/longhorn/vol", func(path string) error {
+				opened = path
+				return tc.openErr
+			})
+			assert.Equal(t, "/dev/longhorn/vol", opened)
+			assert.Equal(t, tc.expectedClaimed, claimed)
+			if tc.expectedError {
+				assert.ErrorIs(t, err, syscall.EACCES)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestOpenDeviceExclusive(t *testing.T) {
+	// O_EXCL without O_CREAT only matters for block devices: a regular file
+	// opens fine, and a missing path reports ENOENT, which means not claimed.
+	path := filepath.Join(t.TempDir(), "dev")
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	assert.NoError(t, openDeviceExclusive(path))
+
+	claimed, err := isDeviceClaimed(filepath.Join(t.TempDir(), "missing"), openDeviceExclusive)
+	assert.NoError(t, err)
+	assert.False(t, claimed)
+}
+
+func TestGetVolumeDevicePath(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		volume   *longhornclient.Volume
+		expected string
+	}{
+		{
+			name:     "unknown volume",
+			expected: "/dev/longhorn/vol",
+		},
+		{
+			name: "v1 block device endpoint",
+			volume: &longhornclient.Volume{
+				DataEngine:  string(longhorn.DataEngineTypeV1),
+				Controllers: []longhornclient.Controller{{Endpoint: "/dev/longhorn/vol"}},
+			},
+			expected: "/dev/longhorn/vol",
+		},
+		{
+			name: "v1 without endpoint",
+			volume: &longhornclient.Volume{
+				DataEngine:  string(longhorn.DataEngineTypeV1),
+				Controllers: []longhornclient.Controller{{}},
+			},
+			expected: "/dev/longhorn/vol",
+		},
+		{
+			name: "v1 iSCSI endpoint is not a local path",
+			volume: &longhornclient.Volume{
+				DataEngine:  string(longhorn.DataEngineTypeV1),
+				Controllers: []longhornclient.Controller{{Endpoint: "iscsi://10.0.0.1:3260/iqn.2019-10.io.longhorn:vol/1"}},
+			},
+			expected: "/dev/longhorn/vol",
+		},
+		{
+			name: "v2 endpoint on this node",
+			volume: &longhornclient.Volume{
+				Name:       "vol",
+				DataEngine: string(longhorn.DataEngineTypeV2),
+				Migratable: true,
+				Controllers: []longhornclient.Controller{
+					{HostId: "other", Endpoint: "/dev/longhorn/other"},
+					{HostId: "node", Endpoint: "/dev/longhorn/vol-node"},
+				},
+			},
+			expected: "/dev/longhorn/vol-node",
+		},
+		{
+			name: "v2 without a ready controller",
+			volume: &longhornclient.Volume{
+				Name:        "vol",
+				DataEngine:  string(longhorn.DataEngineTypeV2),
+				Controllers: []longhornclient.Controller{{HostId: "node"}},
+			},
+			expected: "/dev/longhorn/vol",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, getVolumeDevicePath(tc.volume, "vol", "node"))
+		})
+	}
+}

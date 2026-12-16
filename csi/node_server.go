@@ -928,9 +928,21 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	cleanupCryptoDevice := !sharedAccess || (sharedAccess && volume.Migratable)
 	if cleanupCryptoDevice {
 		cryptoDevice := crypto.VolumeMapper(volumeID, dataEngine)
-		if isOpen, err := crypto.IsDeviceOpen(cryptoDevice); err != nil {
+		isOpen, err := crypto.IsDeviceOpen(cryptoDevice)
+		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
-		} else if isOpen {
+		}
+
+		// The filesystem is on the crypto device when it is open, else on the volume device.
+		fsDevicePath := cryptoDevice
+		if !isOpen {
+			fsDevicePath = getVolumeDevicePath(volume, volumeID, ns.nodeID)
+		}
+		if err := ensureDeviceReleased(log, volumeID, fsDevicePath, stagingTargetPath, openDeviceExclusive); err != nil {
+			return nil, err
+		}
+
+		if isOpen {
 			log.Infof("Volume %s closing active crypto device %s", volumeID, cryptoDevice)
 			if err := crypto.CloseVolume(volumeID, dataEngine); err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
@@ -940,6 +952,29 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 
 	log.Infof("Volume %s unmounted from node path %s", volumeID, stagingTargetPath)
 	return &csi.NodeUnstageVolumeResponse{}, nil
+}
+
+// ensureDeviceReleased fails while the filesystem device of a volume is still
+// claimed after the staging path was unmounted. The kubelet's unmount is then
+// not the last one: a copy of the mount survives in another mount namespace,
+// for example one held by a privileged pod that mounts the host's root or by a
+// process that keeps a mount namespace file open. Reporting the volume as
+// unstaged would let it detach under a mounted filesystem and lose the data
+// that is not written back yet. Returning an error makes the kubelet retry
+// until the last unmount, which writes the data back, has happened.
+func ensureDeviceReleased(log *logrus.Entry, volumeID, devicePath, stagingTargetPath string, openExclusive func(string) error) error {
+	claimed, err := isDeviceClaimed(devicePath, openExclusive)
+	if err != nil {
+		// Keep the previous behavior when the device cannot be checked.
+		log.WithError(err).Warnf("Failed to check whether device %v of volume %v is still in use", devicePath, volumeID)
+		return nil
+	}
+	if claimed {
+		return status.Errorf(codes.FailedPrecondition,
+			"device %v of volume %v is still in use after unmounting %v: its filesystem is probably still mounted in another mount namespace, and detaching it now could lose data",
+			devicePath, volumeID, stagingTargetPath)
+	}
+	return nil
 }
 
 func (ns *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
