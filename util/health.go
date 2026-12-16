@@ -87,7 +87,7 @@ func collectSmartDataForDevices(devices map[string]string, logger logrus.FieldLo
 	var errs []error
 	for _, devicePath := range devices {
 		if err := smartMgr.RefreshDevice(false, devicePath); err != nil {
-			log.WithError(err).Warnf("Failed to refresh SMART data of %v", devicePath)
+			log.WithError(err).Debugf("Failed to refresh SMART data of %v", devicePath)
 			errs = append(errs, err)
 			continue
 		}
