@@ -24,6 +24,8 @@ import (
 	lhclientset "github.com/longhorn/longhorn-manager/k8s/pkg/client/clientset/versioned"
 )
 
+const eventFlushDelay = 5 * time.Second
+
 // newAPIClient creates the longhorn-manager API client, retrying until
 // InitClientTimeout. A new pod may not be able to reach the manager API
 // immediately, for example while the CNI is still applying network policy
@@ -84,8 +86,9 @@ func NewJob(name string, logger *logrus.Logger, managerURL string, recurringJob 
 		api:      apiClient,
 		lhClient: lhClient,
 
-		eventRecorder: eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: "longhorn-recurring-job"}),
-		logger:        logger,
+		eventBroadcaster: eventBroadcaster,
+		eventRecorder:    eventBroadcaster.NewRecorder(scheme, corev1.EventSource{Component: "longhorn-recurring-job"}),
+		logger:           logger,
 
 		name:            name,
 		namespace:       namespace,
@@ -166,4 +169,13 @@ func (job *Job) ListSnapshotGroup() (*longhorn.SnapshotGroupList, error) {
 	return job.lhClient.LonghornV1beta2().SnapshotGroups(job.namespace).List(context.TODO(), metav1.ListOptions{
 		LabelSelector: label,
 	})
+}
+
+// FlushEvents gives queued events time to reach the API server before the process exits.
+func (job *Job) FlushEvents() {
+	if job.eventBroadcaster == nil {
+		return
+	}
+	job.eventBroadcaster.Shutdown()
+	time.Sleep(eventFlushDelay)
 }
