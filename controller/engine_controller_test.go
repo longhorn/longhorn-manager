@@ -5,6 +5,7 @@ import (
 	"io"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -957,4 +958,106 @@ func TestSyncLocalEngineExpansionClearsRecordedFailure(t *testing.T) {
 
 	require.Empty(t, engine.Status.LastExpansionError)
 	require.Empty(t, engine.Status.LastExpansionFailedAt)
+}
+
+func TestPollEngine(t *testing.T) {
+	ms := time.Millisecond
+	testCases := map[string]struct {
+		dataEngine    longhorn.DataEngineType
+		refreshedFrom int // first sync call that refreshes, 0 for never
+		stopAt        int // sync call that asks to stop
+		expectedCalls []time.Duration
+	}{
+		"first refresh succeeds": {
+			dataEngine:    longhorn.DataEngineTypeV1,
+			refreshedFrom: 1,
+			stopAt:        3,
+			expectedCalls: []time.Duration{500 * ms, 5500 * ms, 10500 * ms},
+		},
+		"running state is not stored yet on the first sync": {
+			dataEngine:    longhorn.DataEngineTypeV1,
+			refreshedFrom: 2,
+			stopAt:        3,
+			expectedCalls: []time.Duration{500 * ms, 1000 * ms, 6000 * ms},
+		},
+		"refresh keeps failing": {
+			dataEngine: longhorn.DataEngineTypeV1,
+			stopAt:     12,
+			expectedCalls: []time.Duration{
+				500 * ms, 1000 * ms, 1500 * ms, 2000 * ms, 2500 * ms, 3000 * ms, 3500 * ms, 4000 * ms, 4500 * ms, 5000 * ms,
+				10000 * ms, 15000 * ms,
+			},
+		},
+		"v2 engine": {
+			dataEngine:    longhorn.DataEngineTypeV2,
+			refreshedFrom: 1,
+			stopAt:        3,
+			expectedCalls: []time.Duration{5000 * ms, 10000 * ms, 15000 * ms},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				var calls []time.Duration
+				pollEngine(make(chan struct{}), getEngineMonitorStartPollInterval(tc.dataEngine), func() (needStop, refreshed bool) {
+					calls = append(calls, time.Since(start))
+					return len(calls) == tc.stopAt, tc.refreshedFrom != 0 && len(calls) >= tc.refreshedFrom
+				})
+				require.Equal(t, tc.expectedCalls, calls)
+			})
+		})
+	}
+}
+
+func TestPollEngineStopsOnStopCh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		stopCh := make(chan struct{})
+		time.AfterFunc(700*time.Millisecond, func() { close(stopCh) })
+
+		calls := 0
+		pollEngine(stopCh, engineMonitorStartPollInterval, func() (needStop, refreshed bool) {
+			calls++
+			return false, false
+		})
+		require.Equal(t, 1, calls)
+		require.Equal(t, 700*time.Millisecond, time.Since(start))
+	})
+}
+
+func TestEngineMonitorSyncWithoutRefresh(t *testing.T) {
+	const engineName = "test-engine"
+	newTestEngine := func(ownerID string, state longhorn.InstanceState) *longhorn.Engine {
+		engine := &longhorn.Engine{ObjectMeta: metav1.ObjectMeta{Name: engineName, Namespace: TestNamespace}}
+		engine.Status.OwnerID = ownerID
+		engine.Status.CurrentState = state
+		return engine
+	}
+	testCases := map[string]struct {
+		engine           *longhorn.Engine
+		expectedNeedStop bool
+	}{
+		"starting engine":              {engine: newTestEngine(TestNode1, longhorn.InstanceStateStarting)},
+		"engine owned by another node": {engine: newTestEngine(TestNode2, longhorn.InstanceStateRunning), expectedNeedStop: true},
+		"deleted engine":               {expectedNeedStop: true},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+			lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			if tc.engine != nil {
+				indexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
+				require.NoError(t, indexer.Add(tc.engine))
+			}
+
+			monitor := &EngineMonitor{logger: logrus.New(), Name: engineName, ds: ds, controllerID: TestNode1}
+			needStop, refreshed := monitor.sync()
+			require.Equal(t, tc.expectedNeedStop, needStop)
+			require.False(t, refreshed)
+		})
+	}
 }

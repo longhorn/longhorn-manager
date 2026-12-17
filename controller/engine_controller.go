@@ -63,6 +63,9 @@ var (
 	EnginePollInterval = 5 * time.Second
 	EnginePollTimeout  = 30 * time.Second
 
+	// engineMonitorStartPollInterval is used until the first successful refresh, which sets the endpoint.
+	engineMonitorStartPollInterval = 500 * time.Millisecond
+
 	EngineMonitorConflictRetryCount = 5
 
 	purgeWaitIntervalInSecond = 24 * 60 * 60
@@ -140,6 +143,8 @@ type EngineMonitor struct {
 	stopCh           chan struct{}
 	expansionBackoff *flowcontrol.Backoff
 	restoreBackoff   *flowcontrol.Backoff
+
+	startPollInterval time.Duration
 
 	expansionUpdateTime time.Time
 
@@ -1047,6 +1052,7 @@ func (ec *EngineController) startMonitoring(e *longhorn.Engine) {
 		monitorVoluntaryStopCh: monitorVoluntaryStopCh,
 		expansionBackoff:       flowcontrol.NewBackOff(time.Second*10, time.Minute*5),
 		restoreBackoff:         flowcontrol.NewBackOff(time.Second*10, restoreMaxInterval),
+		startPollInterval:      getEngineMonitorStartPollInterval(e.Spec.DataEngine),
 		controllerID:           ec.controllerID,
 		proxyConnCounter:       ec.proxyConnCounter,
 		restoringCounter:       ec.restoringCounter,
@@ -1112,55 +1118,81 @@ func (m *EngineMonitor) Run() {
 		close(m.monitorVoluntaryStopCh)
 	}()
 
-	ticker := time.NewTicker(EnginePollInterval)
+	pollEngine(m.stopCh, m.startPollInterval, m.sync)
+}
+
+func getEngineMonitorStartPollInterval(dataEngine longhorn.DataEngineType) time.Duration {
+	if types.IsDataEngineV1(dataEngine) {
+		return engineMonitorStartPollInterval
+	}
+	// v2 endpoints come from the EngineFrontendMonitor.
+	return EnginePollInterval
+}
+
+// pollEngine polls at startInterval until the first successful refresh, for at most EnginePollInterval.
+// One early sync is not enough, it can run before the engine controller has stored the running state.
+func pollEngine(stopCh <-chan struct{}, startInterval time.Duration, sync func() (needStop, refreshed bool)) {
+	startedAt := time.Now()
+	starting := true
+
+	ticker := time.NewTicker(startInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			if needStop := m.sync(); needStop {
+			needStop, refreshed := sync()
+			if needStop {
 				return
 			}
-		case <-m.stopCh:
+			if starting && (refreshed || time.Since(startedAt) >= EnginePollInterval) {
+				starting = false
+				ticker.Reset(EnginePollInterval)
+			}
+		case <-stopCh:
 			return
 		}
 	}
 }
 
-func (m *EngineMonitor) sync() bool {
+func (m *EngineMonitor) sync() (needStop, refreshed bool) {
 	for count := 0; count < EngineMonitorConflictRetryCount; count++ {
 		engine, err := m.ds.GetEngine(m.Name)
 		if err != nil {
 			if datastore.ErrorIsNotFound(err) {
 				m.logger.Warn("Stopping monitoring because the engine no longer exists")
-				return true
+				return true, false
 			}
 			utilruntime.HandleError(errors.Wrapf(err, "failed to get engine %v for monitoring", m.Name))
-			return false
+			return false, false
 		}
 
 		if engine.Status.OwnerID != m.controllerID {
 			m.logger.Warnf("Stopping monitoring the engine on this node (%v) because the engine has new ownerID %v", m.controllerID, engine.Status.OwnerID)
-			return true
+			return true, false
 		}
 
 		// engine is maybe starting
 		if engine.Status.CurrentState != longhorn.InstanceStateRunning {
-			return false
+			return false, false
 		}
 
 		// engine is upgrading
 		if isV1EngineUpgrading(engine) || len(engine.Spec.UpgradedReplicaAddressMap) != 0 {
-			return false
+			return false, false
 		}
 
-		if err := m.refresh(engine); err == nil || !apierrors.IsConflict(errors.Cause(err)) {
+		err = m.refresh(engine)
+		if err == nil {
+			return false, true
+		}
+		if !apierrors.IsConflict(errors.Cause(err)) {
 			utilruntime.HandleError(errors.Wrapf(err, "failed to update status for engine %v", m.Name))
 			break
 		}
 		// Retry if the error is due to conflict
 	}
 
-	return false
+	return false, false
 }
 
 func (m *EngineMonitor) refresh(engine *longhorn.Engine) error {
