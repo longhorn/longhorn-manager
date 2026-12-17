@@ -522,7 +522,7 @@ func createLonghornNode(t *testing.T, lhClient *lhfake.Clientset, name string) {
 	}
 }
 
-func TestCheckInstanceManagerCPURequest(t *testing.T) {
+func TestInstanceManagerResourcesApplied(t *testing.T) {
 	const (
 		v1IMName = "instance-manager-v1"
 		v2IMName = "instance-manager-v2"
@@ -533,8 +533,8 @@ func TestCheckInstanceManagerCPURequest(t *testing.T) {
 		nodeNotReady          bool
 		v1PodCPU              string
 		v1PodResizeDeferred   bool
+		v1PodWithoutContainer bool
 		v2PodCPU              string
-		v2PodWithoutContainer bool
 
 		expectedInvalidState bool
 		expectedErr          bool
@@ -552,21 +552,21 @@ func TestCheckInstanceManagerCPURequest(t *testing.T) {
 			v1PodCPU:             "200m",
 			v2PodCPU:             "100m",
 			expectedInvalidState: true,
-			expectedErrContains:  []string{v1IMName, v2IMName},
+			expectedErrContains:  []string{TestNode1},
 		},
 		"pod without CPU request is reported": {
 			expectedInvalidState: true,
-			expectedErrContains:  []string{v1IMName},
+			expectedErrContains:  []string{TestNode1},
 		},
 		"pods on a not ready node are skipped": {
 			nodeNotReady: true,
 			v1PodCPU:     "200m",
 		},
 		"real errors take precedence over outdated pod specs": {
-			v1PodCPU:              "200m",
-			v2PodWithoutContainer: true,
+			v1PodWithoutContainer: true,
+			v2PodCPU:              "200m",
 			expectedErr:           true,
-			expectedErrContains:   []string{v2IMName, "has no containers"},
+			expectedErrContains:   []string{v1IMName, "has no containers"},
 		},
 	}
 
@@ -630,13 +630,17 @@ func TestCheckInstanceManagerCPURequest(t *testing.T) {
 				}
 				mustAdd(podIndexer, pod)
 			}
-			addInstanceManager(v1IMName, longhorn.DataEngineTypeV1, tc.v1PodCPU, tc.v1PodResizeDeferred, false)
-			hasV2 := tc.v2PodCPU != "" || tc.v2PodWithoutContainer
-			if hasV2 {
-				addInstanceManager(v2IMName, longhorn.DataEngineTypeV2, tc.v2PodCPU, false, tc.v2PodWithoutContainer)
+			addInstanceManager(v1IMName, longhorn.DataEngineTypeV1, tc.v1PodCPU, tc.v1PodResizeDeferred, tc.v1PodWithoutContainer)
+			if tc.v2PodCPU != "" {
+				addInstanceManager(v2IMName, longhorn.DataEngineTypeV2, tc.v2PodCPU, false, false)
 			}
 
-			err := sc.checkInstanceManagerCPURequest()
+			var err error
+			for _, dataEngine := range []longhorn.DataEngineType{longhorn.DataEngineTypeV1, longhorn.DataEngineTypeV2} {
+				if err = sc.instanceManagerResourcesApplied(types.SettingNameGuaranteedInstanceManagerCPU, dataEngine); err != nil {
+					break
+				}
+			}
 			switch {
 			case tc.expectedInvalidState:
 				if !types.ErrorIsInvalidState(err) {
@@ -666,12 +670,12 @@ func TestCheckInstanceManagerCPURequest(t *testing.T) {
 	}
 }
 
-func TestHasInstanceManagerCPURequestChanged(t *testing.T) {
+func TestHasInstanceManagerResourcesChanged(t *testing.T) {
 	oldPod := newInstanceManagerPodWithCPURequest(TestInstanceManagerName, TestNode1, "200m", corev1.PodRunning, longhorn.DataEngineTypeV1)
 
 	specChanged := oldPod.DeepCopy()
 	specChanged.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("480m")
-	if !hasInstanceManagerCPURequestChanged(oldPod, specChanged) {
+	if !hasInstanceManagerResourcesChanged(oldPod, specChanged) {
 		t.Errorf("expected a CPU request change in the pod spec to be detected")
 	}
 
@@ -681,7 +685,7 @@ func TestHasInstanceManagerCPURequestChanged(t *testing.T) {
 		Name:      statusChanged.Spec.Containers[0].Name,
 		Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("480m")}},
 	}}
-	if hasInstanceManagerCPURequestChanged(oldPod, statusChanged) {
+	if hasInstanceManagerResourcesChanged(oldPod, statusChanged) {
 		t.Errorf("expected pod status changes to be ignored")
 	}
 }

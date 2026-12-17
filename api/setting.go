@@ -60,6 +60,10 @@ func (s *Server) SettingSet(w http.ResponseWriter, req *http.Request) error {
 	}
 
 	si.Value = strings.TrimSpace(setting.Value)
+	// An absent nodeGroupOverrides field keeps the stored overrides; an empty map clears them.
+	if setting.NodeGroupOverrides != nil {
+		si.NodeGroupOverrides = setting.NodeGroupOverrides
+	}
 	si, err = s.m.CreateOrUpdateSetting(si)
 	if err != nil {
 		return err

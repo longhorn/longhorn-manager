@@ -21,6 +21,16 @@ type Setting struct {
 	// - It can be a JSON formatted string that contains values for applicable data engines listed in the setting definition's Default.
 	Value string `json:"value"`
 
+	// Per-node-group overrides of the value, keyed by the node group name.
+	// A Kubernetes Node declares its group with the label node.longhorn.io/setting-group=<name>.
+	// Overrides are accepted only for settings whose definition is node specific.
+	// - For a non-data-engine-specific setting, the override replaces the value on the nodes of that group.
+	// - For a JSON value (a data engine map or a per-component object), the override is applied as a JSON
+	//   merge patch (RFC 7386): objects merge recursively, so a partial override keeps what it does not name,
+	//   and null removes a key.
+	// +optional
+	NodeGroupOverrides map[string]string `json:"nodeGroupOverrides,omitempty"`
+
 	// The status of the setting.
 	Status SettingStatus `json:"status,omitempty"`
 }

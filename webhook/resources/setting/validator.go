@@ -84,6 +84,9 @@ func (v *settingValidator) validateSetting(newObj runtime.Object) error {
 
 	err := v.ds.ValidateSetting(setting.Name, setting.Value)
 	if err == nil {
+		if _, err := v.ds.ValidateSettingNodeGroupOverrides(setting.Name, setting.Value, setting.NodeGroupOverrides); err != nil {
+			return werror.NewInvalidError(err.Error(), "nodeGroupOverrides")
+		}
 		return nil
 	}
 

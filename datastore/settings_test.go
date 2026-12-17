@@ -96,7 +96,7 @@ func TestCreateOrUpdateSettingRetriesConflict(t *testing.T) {
 				return true, updated, nil
 			})
 
-			require.NoError(t, ds.createOrUpdateSetting(name, desiredValue, configMapResourceVersion))
+			require.NoError(t, ds.createOrUpdateSetting(name, desiredValue, nil, configMapResourceVersion))
 			setting, err := lhClient.LonghornV1beta2().Settings(ds.namespace).Get(context.TODO(), string(name), metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, desiredValue, setting.Value)
@@ -152,7 +152,7 @@ func TestCreateOrUpdateSettingPropagatesErrors(t *testing.T) {
 				return true, nil, tc.err
 			})
 
-			err := ds.createOrUpdateSetting(name, "true", "10")
+			err := ds.createOrUpdateSetting(name, "true", nil, "10")
 			require.ErrorIs(t, err, tc.err)
 			assert.Equal(t, tc.expectedAttempts, attempts)
 		})
@@ -189,7 +189,7 @@ func TestCreateOrUpdateSettingCreatesOrSkips(t *testing.T) {
 				}
 			}
 			ds, lhClient, _ := newSettingTestDataStore(t, initial)
-			require.NoError(t, ds.createOrUpdateSetting(name, "true", "10"))
+			require.NoError(t, ds.createOrUpdateSetting(name, "true", nil, "10"))
 			updates := 0
 			for _, action := range lhClient.Actions() {
 				if action.GetVerb() == "update" {
@@ -202,6 +202,35 @@ func TestCreateOrUpdateSettingCreatesOrSkips(t *testing.T) {
 			assert.Equal(t, "true", setting.Value)
 			assert.Equal(t, "10", setting.Annotations[annotationKey])
 			assert.NotContains(t, setting.Annotations, types.GetLonghornLabelKey(types.UpdateSettingFromLonghorn))
+		})
+	}
+}
+
+func TestCreateOrUpdateSettingNodeGroupOverrides(t *testing.T) {
+	name := types.SettingNameGuaranteedInstanceManagerCPU
+	stored := map[string]string{"storage": `{"v1":"20","v2":"20"}`}
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]string
+		expected  map[string]string
+	}{
+		{name: "nil keeps the stored overrides", overrides: nil, expected: stored},
+		{name: "an empty map clears them", overrides: map[string]string{}, expected: nil},
+		{name: "a map replaces them", overrides: map[string]string{"compute": `{"v2":"5"}`}, expected: map[string]string{"compute": `{"v2":"5"}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, lhClient, _ := newSettingTestDataStore(t, &longhorn.Setting{
+				ObjectMeta:         metav1.ObjectMeta{Name: string(name), Namespace: "longhorn-system"},
+				Value:              `{"v1":"12","v2":"12"}`,
+				NodeGroupOverrides: stored,
+			})
+			require.NoError(t, ds.createOrUpdateSetting(name, `{"v1":"12","v2":"12"}`, tc.overrides, "10"))
+			setting, err := lhClient.LonghornV1beta2().Settings(ds.namespace).Get(context.TODO(), string(name), metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, len(tc.expected), len(setting.NodeGroupOverrides))
+			for group, value := range tc.expected {
+				assert.Equal(t, value, setting.NodeGroupOverrides[group])
+			}
 		})
 	}
 }
