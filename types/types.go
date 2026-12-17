@@ -322,6 +322,11 @@ const (
 	// the annotation records an outcome the phase does not show, the
 	// controller restores the annotated phase instead of taking new snapshots.
 	SnapshotGroupAnnotationTerminalPhase = "longhorn.io/snapshot-group-terminal-phase"
+	// SnapshotGroupAnnotationTerminalError records why a SnapshotGroup
+	// failed. It is written in the same update as the terminal-phase
+	// annotation, so the reason survives whenever the phase does: a status
+	// write lost to a conflict or a crash, and a restore that strips status.
+	SnapshotGroupAnnotationTerminalError = "longhorn.io/snapshot-group-terminal-error"
 
 	// SnapshotGroupAnnotationBackupsCompleted freezes the outcome of a
 	// bak-type CSI volume group snapshot. The CSI handler stamps it the first
