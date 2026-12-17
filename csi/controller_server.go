@@ -146,7 +146,10 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	topologyConsidered := false
 	strictTopology := false
 
-	if volumeParameters["dataLocality"] == string(longhorn.DataLocalityStrictLocal) {
+	// A local data engine volume is strict-local even when the StorageClass
+	// does not spell the data locality out; the volume mutator defaults it.
+	if volumeParameters["dataLocality"] == string(longhorn.DataLocalityStrictLocal) ||
+		volumeParameters["dataEngine"] == string(longhorn.DataEngineTypeLocal) {
 		log.Infof(
 			"CreateVolume for %s ignores AccessibilityRequirements because dataLocality is strict-local; the volume will be created only on the requested node",
 			volumeID,

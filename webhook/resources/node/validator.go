@@ -85,8 +85,8 @@ func (n *nodeValidator) Create(request *admission.Request, newObj runtime.Object
 			}
 		}
 
-		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick {
-			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be thick provisioned; only lvm disks choose a provisioning mode", name, disk.Type), "")
+		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode != "" {
+			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be %v provisioned; only lvm disks choose a provisioning mode", name, disk.Type, disk.ProvisioningMode), "")
 		}
 
 		// A local replica is its volume's only copy, so there is nothing to
@@ -131,8 +131,15 @@ func validateLVMDiskDevices(disks map[string]longhorn.DiskSpec) error {
 		if disk.Type != longhorn.DiskTypeLVM {
 			continue
 		}
-		for _, device := range types.SplitLVMDiskPath(disk.Path) {
+		devices := types.SplitLVMDiskPath(disk.Path)
+		if len(devices) == 0 {
+			return fmt.Errorf("LVM disk %v lists no block device in its path %q", name, disk.Path)
+		}
+		for _, device := range devices {
 			if owner, listed := owners[device]; listed {
+				if owner == name {
+					return fmt.Errorf("LVM disk %v lists device %v twice", name, device)
+				}
 				if disks[owner].Type != longhorn.DiskTypeLVM {
 					return fmt.Errorf("device %v of LVM disk %v is already the path of %v disk %v", device, name, disks[owner].Type, owner)
 				}
@@ -291,8 +298,8 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 			}
 		}
 
-		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode == longhorn.ProvisioningModeThick {
-			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be thick provisioned; only lvm disks choose a provisioning mode", name, disk.Type), "")
+		if disk.Type != longhorn.DiskTypeLVM && disk.ProvisioningMode != "" {
+			return werror.NewInvalidError(fmt.Sprintf("disk %v type %v cannot be %v provisioned; only lvm disks choose a provisioning mode", name, disk.Type, disk.ProvisioningMode), "")
 		}
 
 		// A local replica is its volume's only copy, so there is nothing to
