@@ -1239,7 +1239,7 @@ func (s *DataStore) getSettingValueByDataEngineFromValue(settingName types.Setti
 		return "", err
 	}
 
-	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, validValue)
+	values, err := types.ParseDataEngineSpecificSetting(definition, validValue)
 	if err != nil {
 		return "", err
 	}
@@ -1277,7 +1277,7 @@ func (s *DataStore) GetSettingValueExistedByDataEngine(settingName types.Setting
 		return "", err
 	}
 
-	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
 	if err != nil {
 		return "", err
 	}
@@ -4809,7 +4809,7 @@ func (s *DataStore) GetSettingAsFloatByDataEngine(settingName types.SettingName,
 	}
 
 	// Parse the setting value as a map of floats map[dataEngine]float64]{...}
-	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
 	if err != nil {
 		return -1, err
 	}
@@ -4882,7 +4882,7 @@ func (s *DataStore) GetSettingAsIntByDataEngine(settingName types.SettingName, d
 		return -1, err
 	}
 
-	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
 	if err != nil {
 		return -1, err
 	}
@@ -4955,7 +4955,7 @@ func (s *DataStore) GetSettingAsBoolByDataEngine(settingName types.SettingName, 
 		return false, err
 	}
 
-	values, err := types.ParseDataEngineSpecificSettingWithDefaults(definition, setting.Value)
+	values, err := types.ParseDataEngineSpecificSetting(definition, setting.Value)
 	if err != nil {
 		return false, err
 	}

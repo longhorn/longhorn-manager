@@ -776,6 +776,13 @@ func (c *SystemBackupController) backupVolumesAlways(systemBackup *longhorn.Syst
 			continue
 		}
 
+		// The local data engine does not support snapshots or backups yet,
+		// and the snapshot webhook rejects them.
+		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
+			c.logger.Infof("Skip backup for local data engine volume %v", volume.Name)
+			continue
+		}
+
 		volumeBackupName := bsutil.GenerateName("system-backup")
 
 		snapshot, err := c.createVolumeSnapshot(ctx, volume, volumeBackupName)
@@ -836,6 +843,13 @@ func (c *SystemBackupController) backupVolumesIfNotPresent(systemBackup *longhor
 
 		if volume.Spec.CloneMode == longhorn.CloneModeLinkedClone {
 			c.logger.Infof("Skip backup for linked-clone volume %v", volume.Name)
+			continue
+		}
+
+		// The local data engine does not support snapshots or backups yet,
+		// and the snapshot webhook rejects them.
+		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
+			c.logger.Infof("Skip backup for local data engine volume %v", volume.Name)
 			continue
 		}
 

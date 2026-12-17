@@ -2755,8 +2755,7 @@ func validateSettingBool(definition SettingDefinition, value string) (err error)
 // absent, so validation can reject a partial value, while a missing local key
 // is filled from the definition default, because values stored or templated
 // before the local data engine existed carry only the v1 and v2 keys and must
-// stay valid. Reading a stored value belongs to
-// ParseDataEngineSpecificSettingWithDefaults.
+// stay valid.
 func ParseDataEngineSpecificSetting(definition SettingDefinition, value string) (map[longhorn.DataEngineType]any, error) {
 	if !definition.DataEngineSpecific {
 		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value is not supported for non-data-engine-specific setting")
@@ -2792,39 +2791,6 @@ func fillMissingLocalDataEngineValue(definition SettingDefinition, jsonValues ma
 		jsonValues[longhorn.DataEngineTypeLocal] = defaultValue
 	}
 	return nil
-}
-
-// ParseDataEngineSpecificSettingWithDefaults parses a stored value, filling
-// data engine keys it does not carry with the definition defaults: a value
-// persisted before a data engine was added to the definition (e.g. across an
-// upgrade) lacks the new key, and an absent key means "not customized", not
-// "not applicable".
-func ParseDataEngineSpecificSettingWithDefaults(definition SettingDefinition, value string) (map[longhorn.DataEngineType]any, error) {
-	if !definition.DataEngineSpecific {
-		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value is not supported for non-data-engine-specific setting")
-	}
-
-	var jsonValues map[longhorn.DataEngineType]string
-	if err := json.Unmarshal([]byte(value), &jsonValues); err != nil {
-		return map[longhorn.DataEngineType]any{}, errors.Wrapf(err, "failed to parse JSON-formatted value %v", value)
-	}
-	// "null" unmarshals into a nil map, which must not reach the default fill
-	// below as an assignable map.
-	if jsonValues == nil {
-		return map[longhorn.DataEngineType]any{}, fmt.Errorf("JSON-formatted value %v is empty", value)
-	}
-
-	var defaultValues map[longhorn.DataEngineType]string
-	if err := json.Unmarshal([]byte(definition.Default), &defaultValues); err != nil {
-		return map[longhorn.DataEngineType]any{}, errors.Wrapf(err, "failed to parse JSON-formatted default value %v", definition.Default)
-	}
-	for dataEngine, defaultValue := range defaultValues {
-		if _, ok := jsonValues[dataEngine]; !ok {
-			jsonValues[dataEngine] = defaultValue
-		}
-	}
-
-	return parseDataEngineSpecificValues(definition, jsonValues)
 }
 
 func parseDataEngineSpecificValues(definition SettingDefinition, jsonValues map[longhorn.DataEngineType]string) (map[longhorn.DataEngineType]any, error) {
