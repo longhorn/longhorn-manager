@@ -324,7 +324,8 @@ func GetInstanceManagerCPURequirement(ds *datastore.DataStore, imName string) (*
 			cpuRequest = int(math.Round(allocatableMilliCPU * guaranteedCPUPercentage / 100.0))
 			cpuRequestVal = fmt.Sprintf("%dm", cpuRequest)
 		}
-		if types.IsDataEngineV2(im.Spec.DataEngine) {
+		// An initiator-only instance manager runs no spdk_tgt, so it needs no whole cores to pin.
+		if types.IsDataEngineV2(im.Spec.DataEngine) && !im.Spec.DataEngineSpec.V2.InitiatorOnly {
 			spdkCoreNumber, err := ds.GetSettingAsIntByDataEngine(types.SettingNameDataEngineNumberOfCPUCores, im.Spec.DataEngine)
 			if err != nil {
 				return nil, err
