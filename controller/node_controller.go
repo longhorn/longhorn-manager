@@ -549,7 +549,15 @@ func (nc *NodeController) syncNode(key string) (err error) {
 		}
 	}
 
+	if err := nc.syncV2InitiatorOnlyCondition(node, kubeNode); err != nil {
+		return err
+	}
+
 	if err := nc.syncInstanceManagers(node); err != nil {
+		return err
+	}
+
+	if err := nc.syncV2InstanceManagerInitiatorOnly(node, kubeNode); err != nil {
 		return err
 	}
 
@@ -574,6 +582,208 @@ func (nc *NodeController) syncNode(key string) (err error) {
 	}
 
 	return nil
+}
+
+// syncV2InitiatorOnlyCondition reports the v2 targets placed on the node before it was labeled. The
+// label only stops new placements.
+func (nc *NodeController) syncV2InitiatorOnlyCondition(node *longhorn.Node, kubeNode *corev1.Node) error {
+	if !types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels) {
+		node.Status.Conditions = types.RemoveCondition(node.Status.Conditions, longhorn.NodeConditionTypeV2InitiatorOnly)
+		return nil
+	}
+
+	var blockDisks []string
+	for name, disk := range node.Spec.Disks {
+		if disk.Type == longhorn.DiskTypeBlock {
+			blockDisks = append(blockDisks, name)
+		}
+	}
+	sort.Strings(blockDisks)
+
+	replicas, err := nc.ds.ListReplicasByNodeRO(node.Name)
+	if err != nil {
+		return errors.Wrapf(err, "failed to list replicas on node %v", node.Name)
+	}
+	v2Replicas := 0
+	for _, r := range replicas {
+		if types.IsDataEngineV2(r.Spec.DataEngine) {
+			v2Replicas++
+		}
+	}
+	engines, err := nc.ds.ListEnginesByNodeRO(node.Name)
+	if err != nil {
+		return errors.Wrapf(err, "failed to list engines on node %v", node.Name)
+	}
+	v2Engines := 0
+	for _, e := range engines {
+		if types.IsDataEngineV2(e.Spec.DataEngine) {
+			v2Engines++
+		}
+	}
+
+	if len(blockDisks)+v2Replicas+v2Engines == 0 {
+		node.Status.Conditions = types.SetCondition(node.Status.Conditions, longhorn.NodeConditionTypeV2InitiatorOnly,
+			longhorn.ConditionStatusTrue, "", "")
+		return nil
+	}
+	node.Status.Conditions = types.SetConditionAndRecord(node.Status.Conditions, longhorn.NodeConditionTypeV2InitiatorOnly,
+		longhorn.ConditionStatusFalse, string(longhorn.NodeConditionReasonV2TargetsRemaining),
+		fmt.Sprintf("Node %v is labeled %v but still holds v2 targets (block disks %v, %d v2 replicas, %d v2 engines). Evict the replicas and remove the block disks",
+			node.Name, types.NodeV2DataEngineInitiatorOnlyLabelKey, blockDisks, v2Replicas, v2Engines),
+		nc.eventRecorder, node, corev1.EventTypeWarning)
+	return nil
+}
+
+// syncV2InstanceManagerInitiatorOnly carries the node label over to the v2 instance managers. A
+// running one switches only without instances: the network namespace that the connections of its engine
+// frontends live in depends on the mode.
+func (nc *NodeController) syncV2InstanceManagerInitiatorOnly(node *longhorn.Node, kubeNode *corev1.Node) error {
+	initiatorOnly := isV2InstanceManagerInitiatorOnly(node, types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels))
+
+	ims, err := nc.ds.ListInstanceManagersByNodeRO(node.Name, longhorn.InstanceManagerTypeAllInOne, longhorn.DataEngineTypeV2)
+	if err != nil {
+		return err
+	}
+	for _, im := range ims {
+		if im.DeletionTimestamp != nil || im.Spec.DataEngineSpec.V2.InitiatorOnly == initiatorOnly {
+			continue
+		}
+		// The engines that an upgrade moved off need a full instance manager to return to.
+		upgrading, err := nc.isInstanceManagerUpgradeInProgressOnNode(node.Name)
+		if err != nil {
+			return err
+		}
+		if upgrading {
+			continue
+		}
+		hasInstance, err := nc.v2InstanceManagerHasInstance(im)
+		if err != nil {
+			return err
+		}
+		if hasInstance {
+			continue
+		}
+		// An attachment places its instances before any instance manager reports them. A frontend created in
+		// the pod network namespace would lose its path when the pod is recreated in the other mode.
+		if initiatorOnly {
+			planned, err := nc.hasV2AttachmentPlannedOnNode(node.Name)
+			if err != nil {
+				return err
+			}
+			if planned {
+				continue
+			}
+		}
+
+		im = im.DeepCopy()
+		im.Spec.DataEngineSpec.V2.InitiatorOnly = initiatorOnly
+		getLoggerForNode(nc.logger, node).Infof("Switching instance manager %v to initiator-only mode %v", im.Name, initiatorOnly)
+		if _, err := nc.ds.UpdateInstanceManager(im); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// isV2InstanceManagerInitiatorOnly returns whether the v2 instance manager of a node should run
+// without spdk_tgt, which any block disk left on the node still needs.
+func isV2InstanceManagerInitiatorOnly(node *longhorn.Node, labeled bool) bool {
+	if !labeled {
+		return false
+	}
+	for _, disk := range node.Spec.Disks {
+		if disk.Type == longhorn.DiskTypeBlock {
+			return false
+		}
+	}
+	return true
+}
+
+// v2InstanceManagerHasInstance also counts an instance that only refers to the instance manager, such
+// as an engine frontend held while the instance manager restarts.
+func (nc *NodeController) v2InstanceManagerHasInstance(im *longhorn.InstanceManager) (bool, error) {
+	if im.Status.CurrentState != longhorn.InstanceManagerStateRunning ||
+		len(im.Status.InstanceEngines) > 0 || len(im.Status.InstanceEngineFrontends) > 0 || len(im.Status.InstanceReplicas) > 0 {
+		return true, nil
+	}
+
+	hasEngineFrontend, err := nc.hasEngineFrontendOnInstanceManager(im)
+	if err != nil || hasEngineFrontend {
+		return hasEngineFrontend, err
+	}
+	engines, err := nc.ds.ListEnginesByNodeRO(im.Spec.NodeID)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range engines {
+		if e.Status.InstanceManagerName == im.Name && e.Status.CurrentState != longhorn.InstanceStateStopped {
+			return true, nil
+		}
+	}
+	replicas, err := nc.ds.ListReplicasByNodeRO(im.Spec.NodeID)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range replicas {
+		if r.Status.InstanceManagerName == im.Name && r.Status.CurrentState != longhorn.InstanceStateStopped {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// hasV2AttachmentPlannedOnNode returns true if an attachment places a v2 engine frontend or engine on
+// the node, whether or not it has created them yet.
+func (nc *NodeController) hasV2AttachmentPlannedOnNode(nodeName string) (bool, error) {
+	volumes, err := nc.ds.ListVolumesRO()
+	if err != nil {
+		return false, err
+	}
+	for _, v := range volumes {
+		if !types.IsDataEngineV2(v.Spec.DataEngine) || v.Spec.NodeID == "" {
+			continue
+		}
+		if v.Spec.NodeID == nodeName || v.Spec.MigrationNodeID == nodeName || v.Spec.EngineNodeID == nodeName {
+			return true, nil
+		}
+	}
+	engines, err := nc.ds.ListEnginesByNodeRO(nodeName)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range engines {
+		if types.IsDataEngineV2(e.Spec.DataEngine) && e.Spec.DesireState == longhorn.InstanceStateRunning {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (nc *NodeController) isInstanceManagerUpgradeInProgressOnNode(nodeName string) (bool, error) {
+	imus, err := nc.ds.ListInstanceManagerUpgradesRO()
+	if err != nil {
+		return false, err
+	}
+	for _, imu := range imus {
+		if imu.Spec.NodeID == nodeName &&
+			(imu.Status.State == longhorn.InstanceManagerUpgradeStatePending || types.IsActiveInstanceManagerUpgradeState(imu.Status.State)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (nc *NodeController) hasEngineFrontendOnInstanceManager(im *longhorn.InstanceManager) (bool, error) {
+	efs, err := nc.ds.ListEngineFrontends()
+	if err != nil {
+		return false, err
+	}
+	for _, ef := range efs {
+		if ef.Status.InstanceManagerName == im.Name && ef.Status.CurrentState != longhorn.InstanceStateStopped {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (nc *NodeController) enqueueNode(obj interface{}) {
@@ -1294,6 +1504,14 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 						}
 					}
 				}
+				// An initiator-only instance manager that is away or recovering still serves its engine
+				// frontends, although it lists no running instance.
+				if !runningOrStartingInstanceFound && im.DeletionTimestamp == nil && im.Status.DataEngineStatus.V2.InitiatorOnly {
+					runningOrStartingInstanceFound, err = nc.hasEngineFrontendOnInstanceManager(im)
+					if err != nil {
+						return err
+					}
+				}
 
 				cleanupRequired := true
 
@@ -1356,6 +1574,11 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 						defaultInstanceManagerCreated = true
 						log.Infof("Keeping V2 instance manager %v during offline upgrade because it still has running/starting instances or its state is unknown", im.Name)
 					}
+				}
+				if !cleanupRequired && runningOrStartingInstanceFound && im.DeletionTimestamp == nil && im.Status.DataEngineStatus.V2.InitiatorOnly {
+					// V2 supports only one active instance manager per node, and this one still serves the
+					// engine frontends. An upgrade replaces its image later.
+					defaultInstanceManagerCreated = true
 				}
 				if cleanupRequired {
 					log.Infof("Cleaning up the redundant instance manager %v when there is no running/starting instance", im.Name)
@@ -1442,6 +1665,13 @@ func (nc *NodeController) createInstanceManager(node *longhorn.Node, imName, imI
 			Type:       imType,
 			DataEngine: dataEngine,
 		},
+	}
+	if types.IsDataEngineV2(dataEngine) {
+		kubeNode, err := nc.ds.GetKubernetesNodeRO(node.Name)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to check if node %v is v2 initiator-only", node.Name)
+		}
+		instanceManager.Spec.DataEngineSpec.V2.InitiatorOnly = isV2InstanceManagerInitiatorOnly(node, types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels))
 	}
 
 	return nc.ds.CreateInstanceManager(instanceManager)
