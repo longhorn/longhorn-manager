@@ -187,6 +187,8 @@ const (
 	NodeCreateDefaultDiskLabelValueConfig     = "config"
 	NodeDisableV2DataEngineLabelKey           = "node.longhorn.io/disable-v2-data-engine"
 	NodeDisableV2DataEngineLabelKeyTrue       = "true"
+	NodeV2DataEngineInitiatorOnlyLabelKey     = "node.longhorn.io/v2-data-engine-initiator-only"
+	NodeV2DataEngineInitiatorOnlyLabelTrue    = "true"
 	KubeNodeDefaultDiskConfigAnnotationKey    = "node.longhorn.io/default-disks-config"
 	KubeNodeDefaultNodeTagConfigAnnotationKey = "node.longhorn.io/default-node-tags"
 
@@ -1897,6 +1899,35 @@ const DefaultLocalDataEngineProvisioningMode = longhorn.ProvisioningModeThick
 // exposed directly as a kernel block device, so no frontend process runs
 // behind it and the endpoint is the device path the instance manager reports.
 const FrontendLocal = "local-blockdev"
+
+func IsV2DataEngineInitiatorOnlyNode(nodeLabels map[string]string) bool {
+	return nodeLabels[NodeV2DataEngineInitiatorOnlyLabelKey] == NodeV2DataEngineInitiatorOnlyLabelTrue
+}
+
+// V2InitiatorOnlyUnsupportedReason returns why a v2 volume can never attach to an initiator-only node,
+// or "": an EC volume has no replica node for the engine, and ublk needs spdk_tgt on the attach node.
+func V2InitiatorOnlyUnsupportedReason(vol *longhorn.Volume, frontendDisabled bool) string {
+	if vol.Spec.DataLayout.Type == longhorn.VolumeDataLayoutTypeSharded {
+		return fmt.Sprintf("a %v volume has no replica node to run the engine on", vol.Spec.DataLayout.Type)
+	}
+	if !frontendDisabled && vol.Spec.Frontend == longhorn.VolumeFrontendUblk {
+		return fmt.Sprintf("frontend %v needs spdk_tgt on the attach node", vol.Spec.Frontend)
+	}
+	return ""
+}
+
+// AttachmentDisablesFrontend returns whether an attachment with the ticket parameters runs without a
+// frontend. A ticket that accepts any frontend keeps the frontend state of the volume.
+func AttachmentDisablesFrontend(vol *longhorn.Volume, parameters map[string]string) bool {
+	disableFrontend, ok := parameters[longhorn.AttachmentParameterDisableFrontend]
+	if !ok || disableFrontend == longhorn.FalseValue {
+		return false
+	}
+	if disableFrontend == longhorn.TrueValue {
+		return true
+	}
+	return vol.Spec.DisableFrontend
+}
 
 func MergeStringMaps(baseMap, overwriteMap map[string]string) map[string]string {
 	result := map[string]string{}

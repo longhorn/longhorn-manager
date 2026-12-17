@@ -2011,6 +2011,13 @@ spec:
                         type: string
                       cpuMask:
                         type: string
+                      initiatorOnly:
+                        description: |-
+                          InitiatorOnly runs the instance manager as the v2 initiator of an initiator-only node: its
+                          engine frontends connect to engines on other nodes from the host network namespace.
+                          The node controller sets it from the node label node.longhorn.io/v2-data-engine-initiator-only
+                          while the instance manager has no instance, and the instance manager pod is then recreated.
+                        type: boolean
                     type: object
                 type: object
               image:
@@ -2095,6 +2102,11 @@ spec:
                         type: integer
                       cpuMask:
                         type: string
+                      initiatorOnly:
+                        description: |-
+                          InitiatorOnly is the mode the instance manager pod runs in. It differs from
+                          spec.dataEngineSpec.v2.initiatorOnly until the pod is recreated.
+                        type: boolean
                       interruptModeEnabled:
                         description: |-
                           InterruptModeEnabled indicates whether the V2 data engine is running in

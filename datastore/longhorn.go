@@ -999,6 +999,10 @@ func (s *DataStore) ValidateV2DataEngineEnabled(dataEngineEnabled bool) (ims []*
 			continue
 		}
 
+		if types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels) {
+			continue
+		}
+
 		if dataEngineEnabled && hugepageEnabled {
 			capacity, ok := kubeNode.Status.Capacity["hugepages-2Mi"]
 			if !ok {
@@ -3725,7 +3729,8 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 
 // CreateDefaultDisks builds the default disk specs for a node from default-data-path:
 // a filesystem-type disk when the V1 Data Engine is enabled, and a block-type disk
-// when the V2 Data Engine is enabled, a V2 path is set and V2 is not disabled on the node.
+// when the V2 Data Engine is enabled, a V2 path is set and the node is neither V2 disabled
+// nor v2 initiator-only.
 func (s *DataStore) CreateDefaultDisks(nodeName string) (map[string]longhorn.DiskSpec, error) {
 	disks := make(map[string]longhorn.DiskSpec)
 
@@ -3757,8 +3762,15 @@ func (s *DataStore) CreateDefaultDisks(nodeName string) (map[string]longhorn.Dis
 			return nil, errors.Wrapf(err, "failed to check whether the V2 Data Engine is disabled on node %v", nodeName)
 		}
 		if !v2DisabledForNode {
-			name, disk := types.CreateDefaultBlockDisk(v2Path)
-			disks[name] = disk
+			kubeNode, err := s.GetKubernetesNodeRO(nodeName)
+			if err != nil {
+				return nil, errors.Wrapf(err, "failed to check whether node %v is v2 initiator-only", nodeName)
+			}
+			// The node webhook would reject the whole node.
+			if !types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels) {
+				name, disk := types.CreateDefaultBlockDisk(v2Path)
+				disks[name] = disk
+			}
 		}
 	}
 
@@ -7929,6 +7941,83 @@ func (s *DataStore) IsV2DataEngineDisabledForNode(nodeName string) (bool, error)
 		return true, nil
 	}
 	return false, nil
+}
+
+// IsV2DataEngineInitiatorOnlyForNode returns true if the node only consumes v2 volumes. A node whose
+// label is removed stays so until its instance manager pod leaves initiator-only mode.
+func (s *DataStore) IsV2DataEngineInitiatorOnlyForNode(nodeName string) (bool, error) {
+	kubeNode, err := s.GetKubernetesNodeRO(nodeName)
+	if err != nil {
+		return false, err
+	}
+	if types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels) {
+		return true, nil
+	}
+	return s.IsV2InstanceManagerInitiatorOnlyForNode(nodeName)
+}
+
+// IsV2InstanceManagerInitiatorOnlyForNode returns true if a v2 instance manager of the node runs
+// without spdk_tgt, or will once its pod is recreated, whatever the node label says.
+func (s *DataStore) IsV2InstanceManagerInitiatorOnlyForNode(nodeName string) (bool, error) {
+	ims, err := s.ListInstanceManagersByNodeRO(nodeName, longhorn.InstanceManagerTypeAllInOne, longhorn.DataEngineTypeV2)
+	if err != nil {
+		return false, err
+	}
+	for _, im := range ims {
+		if im.DeletionTimestamp == nil && (im.Status.DataEngineStatus.V2.InitiatorOnly || im.Spec.DataEngineSpec.V2.InitiatorOnly) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CanHostV2Target returns true if v2 engines, replicas and v2 disks may be placed on the node.
+func (s *DataStore) CanHostV2Target(nodeName string) (bool, error) {
+	kubeNode, err := s.GetKubernetesNodeRO(nodeName)
+	if err != nil {
+		return false, err
+	}
+	if kubeNode.Labels[types.NodeDisableV2DataEngineLabelKey] == types.NodeDisableV2DataEngineLabelKeyTrue {
+		return false, nil
+	}
+	initiatorOnly, err := s.IsV2DataEngineInitiatorOnlyForNode(nodeName)
+	if err != nil {
+		return false, err
+	}
+	return !initiatorOnly, nil
+}
+
+// HasVolumeReplicaOnV2TargetNode returns whether a replica of the volume is scheduled to a node that v2
+// engines may be placed on. It ignores what passes by itself, such as a node that is down.
+func (s *DataStore) HasVolumeReplicaOnV2TargetNode(volumeName string) (bool, error) {
+	replicas, err := s.ListVolumeReplicasRO(volumeName)
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to list replicas for volume %v", volumeName)
+	}
+	for _, r := range replicas {
+		if r.Spec.NodeID == "" {
+			continue
+		}
+		canHost, err := s.CanHostV2Target(r.Spec.NodeID)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		if canHost {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// NeedsV2TargetNodeToAttach returns whether the volume can only start an attachment on a node that v2
+// engines may be placed on: with data locality, the first replica is scheduled to the attach node.
+func (s *DataStore) NeedsV2TargetNodeToAttach(v *longhorn.Volume) (bool, error) {
+	if !types.IsDataEngineV2(v.Spec.DataEngine) || v.Spec.NodeID != "" ||
+		(v.Spec.DataLocality != longhorn.DataLocalityBestEffort && v.Spec.DataLocality != longhorn.DataLocalityStrictLocal) {
+		return false, nil
+	}
+	placed, err := s.HasVolumeReplicaOnV2TargetNode(v.Name)
+	return !placed, err
 }
 
 // IsNodeSupportingDataEngine returns true if the node supports the volume's data engine.

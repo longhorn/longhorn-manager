@@ -27,6 +27,9 @@ type V2DataEngineStatusApplyConfiguration struct {
 	// interrupt mode (true) or polling mode (false). Set by Longhorn manager;
 	// read-only to users.
 	InterruptModeEnabled *string `json:"interruptModeEnabled,omitempty"`
+	// InitiatorOnly is the mode the instance manager pod runs in. It differs from
+	// spec.dataEngineSpec.v2.initiatorOnly until the pod is recreated.
+	InitiatorOnly *bool `json:"initiatorOnly,omitempty"`
 }
 
 // V2DataEngineStatusApplyConfiguration constructs a declarative configuration of the V2DataEngineStatus type for use with
@@ -56,5 +59,13 @@ func (b *V2DataEngineStatusApplyConfiguration) WithCPUCoreNumber(value int64) *V
 // If called multiple times, the InterruptModeEnabled field is set to the value of the last call.
 func (b *V2DataEngineStatusApplyConfiguration) WithInterruptModeEnabled(value string) *V2DataEngineStatusApplyConfiguration {
 	b.InterruptModeEnabled = &value
+	return b
+}
+
+// WithInitiatorOnly sets the InitiatorOnly field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the InitiatorOnly field is set to the value of the last call.
+func (b *V2DataEngineStatusApplyConfiguration) WithInitiatorOnly(value bool) *V2DataEngineStatusApplyConfiguration {
+	b.InitiatorOnly = &value
 	return b
 }
