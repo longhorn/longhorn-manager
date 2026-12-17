@@ -310,10 +310,13 @@ func (ctrl *SnapshotGroupController) restoreTerminalPhaseFromAnnotation(snapshot
 	}
 	snapshotGroup.Status.Phase = annotatedPhase
 	snapshotGroup.Status.ReadyToUse = annotatedPhase == longhorn.SnapshotGroupPhaseReady
-	// The annotation records only the phase; a restored Failed group must
-	// still say why it shows no failure reason.
+	// The reason was recorded next to the phase. Only a group that failed
+	// before that annotation existed, or was restored without it, has none.
 	if annotatedPhase == longhorn.SnapshotGroupPhaseFailed && snapshotGroup.Status.Error == "" {
-		snapshotGroup.Status.Error = "original failure reason was not preserved across the restore"
+		snapshotGroup.Status.Error = snapshotGroup.Annotations[types.SnapshotGroupAnnotationTerminalError]
+		if snapshotGroup.Status.Error == "" {
+			snapshotGroup.Status.Error = "original failure reason was not recorded"
+		}
 	}
 	ctrl.initializeMemberStatuses(snapshotGroup)
 }
@@ -768,13 +771,13 @@ func (ctrl *SnapshotGroupController) transitionToFailed(snapshotGroup *longhorn.
 	return nil
 }
 
-// ensureTerminalPhaseAnnotation records the outcome into the
-// longhorn.io/snapshot-group-terminal-phase annotation - the restore guard:
-// a restored or crash-interrupted group regains the recorded outcome instead
-// of taking snapshots again.
+// ensureTerminalPhaseAnnotation records the group's outcome in its
+// annotations: the phase, and the error when it failed. The annotations
+// are the restore guard. A group that is restored from backup, or whose
+// status write was interrupted, gets its recorded outcome back instead of
+// taking snapshots again.
 func (ctrl *SnapshotGroupController) ensureTerminalPhaseAnnotation(snapshotGroup *longhorn.SnapshotGroup) error {
-	phase := string(snapshotGroup.Status.Phase)
-	if snapshotGroup.Annotations[types.SnapshotGroupAnnotationTerminalPhase] == phase {
+	if terminalAnnotationsMatch(snapshotGroup) {
 		return nil
 	}
 	updated, err := ctrl.ds.GetSnapshotGroup(snapshotGroup.Name)
@@ -784,24 +787,17 @@ func (ctrl *SnapshotGroupController) ensureTerminalPhaseAnnotation(snapshotGroup
 	return ctrl.stampTerminalPhaseAnnotationOn(snapshotGroup, updated)
 }
 
-// stampTerminalPhaseAnnotationOn writes snapshotGroup's phase as the
-// terminal-phase annotation onto updated, a fresh copy of the same group,
-// then carries the new resourceVersion and the executor-owned status back
-// into snapshotGroup.
+// stampTerminalPhaseAnnotationOn writes snapshotGroup's outcome as the
+// terminal annotations onto updated, a fresh copy of the same group, then
+// carries the new resourceVersion and the executor-owned status back into
+// snapshotGroup.
 func (ctrl *SnapshotGroupController) stampTerminalPhaseAnnotationOn(snapshotGroup, updated *longhorn.SnapshotGroup) error {
-	phase := string(snapshotGroup.Status.Phase)
-	if updated.Annotations == nil {
-		updated.Annotations = map[string]string{}
-	}
-	updated.Annotations[types.SnapshotGroupAnnotationTerminalPhase] = phase
+	setTerminalAnnotations(updated, &snapshotGroup.Status)
 	result, err := ctrl.ds.UpdateSnapshotGroup(updated)
 	if err != nil {
 		return errors.Wrapf(err, "failed to stamp terminal phase annotation on snapshot group %v", snapshotGroup.Name)
 	}
-	if snapshotGroup.Annotations == nil {
-		snapshotGroup.Annotations = map[string]string{}
-	}
-	snapshotGroup.Annotations[types.SnapshotGroupAnnotationTerminalPhase] = phase
+	setTerminalAnnotations(snapshotGroup, &snapshotGroup.Status)
 	// Adopt the new resourceVersion so the caller's pending status update
 	// does not conflict with the annotation write above. That update writes
 	// the whole status object, so carry over the executor-owned fields too;
@@ -811,6 +807,33 @@ func (ctrl *SnapshotGroupController) stampTerminalPhaseAnnotationOn(snapshotGrou
 	snapshothook.AdoptExecutorStatus(&snapshotGroup.Status, &result.Status)
 	snapshotGroup.ResourceVersion = result.ResourceVersion
 	return nil
+}
+
+// setTerminalAnnotations records the outcome in status on the group's
+// annotations: the phase, plus the error of a Failed group. A Ready group
+// carries no error annotation.
+func setTerminalAnnotations(snapshotGroup *longhorn.SnapshotGroup, status *longhorn.SnapshotGroupStatus) {
+	if snapshotGroup.Annotations == nil {
+		snapshotGroup.Annotations = map[string]string{}
+	}
+	snapshotGroup.Annotations[types.SnapshotGroupAnnotationTerminalPhase] = string(status.Phase)
+	if status.Phase == longhorn.SnapshotGroupPhaseFailed && status.Error != "" {
+		snapshotGroup.Annotations[types.SnapshotGroupAnnotationTerminalError] = status.Error
+	} else {
+		delete(snapshotGroup.Annotations, types.SnapshotGroupAnnotationTerminalError)
+	}
+}
+
+// terminalAnnotationsMatch reports whether the annotations already record
+// the outcome in status, so no stamp is needed.
+func terminalAnnotationsMatch(snapshotGroup *longhorn.SnapshotGroup) bool {
+	if snapshotGroup.Annotations[types.SnapshotGroupAnnotationTerminalPhase] != string(snapshotGroup.Status.Phase) {
+		return false
+	}
+	if snapshotGroup.Status.Phase != longhorn.SnapshotGroupPhaseFailed {
+		return true
+	}
+	return snapshotGroup.Annotations[types.SnapshotGroupAnnotationTerminalError] == snapshotGroup.Status.Error
 }
 
 // reconcileTerminal handles a group after Ready or Failed: it re-stamps the

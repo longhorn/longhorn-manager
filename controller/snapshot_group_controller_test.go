@@ -254,6 +254,13 @@ func annotateTerminalPhase(group *longhorn.SnapshotGroup, phase longhorn.Snapsho
 	}
 }
 
+// annotateTerminalFailure stamps both terminal annotations, as the
+// controller records them when a group fails.
+func annotateTerminalFailure(group *longhorn.SnapshotGroup, reason string) {
+	annotateTerminalPhase(group, longhorn.SnapshotGroupPhaseFailed)
+	group.Annotations[types.SnapshotGroupAnnotationTerminalError] = reason
+}
+
 // registerSnapshotGroup persists the group in the fake clientset and the
 // lister indexer, as if the informer had already delivered it.
 func (f *snapshotGroupControllerFixture) registerSnapshotGroup(c *C, snapshotGroup *longhorn.SnapshotGroup) {
@@ -474,6 +481,7 @@ func (s *SnapshotGroupControllerSuite) TestFailedWhenMemberNotReadyByDeadline(c 
 	c.Assert(updated.Status.ReadyToUse, Equals, false)
 	c.Assert(updated.Status.Error, Matches, ".*deadline exceeded.*vol-2.*")
 	c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalPhase], Equals, string(longhorn.SnapshotGroupPhaseFailed))
+	c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalError], Equals, updated.Status.Error)
 	for _, event := range f.recordedEvents() {
 		c.Assert(event, Not(Matches), ".*HookDeadlineExceeded.*")
 	}
@@ -760,10 +768,11 @@ func (s *SnapshotGroupControllerSuite) TestRestoredReadyGroupWithIntactMembersIs
 // deadline stays Failed. The restored phase is empty for a restored copy, or
 // InProgress for a crash between the annotation write and the status persist.
 func (s *SnapshotGroupControllerSuite) TestRestoredFailedGroupStaysFailed(c *C) {
+	const reason = "member snapshot for volume vol-1 was not ready by the deadline"
 	for _, restoredPhase := range []longhorn.SnapshotGroupPhase{"", longhorn.SnapshotGroupPhaseInProgress} {
 		f := newSnapshotGroupControllerFixture(c)
 		group := newTestSnapshotGroup("vol-1")
-		annotateTerminalPhase(group, longhorn.SnapshotGroupPhaseFailed)
+		annotateTerminalFailure(group, reason)
 		group.Status.Phase = restoredPhase
 		f.registerSnapshotGroup(c, group)
 		f.registerMemberSnapshot(c, group.Spec.Members[0], true, creationTimeAt(10*time.Second))
@@ -775,9 +784,53 @@ func (s *SnapshotGroupControllerSuite) TestRestoredFailedGroupStaysFailed(c *C) 
 		updated := f.getGroup(c)
 		c.Assert(updated.Status.Phase, Equals, longhorn.SnapshotGroupPhaseFailed)
 		c.Assert(updated.Status.ReadyToUse, Equals, false)
-		// The original failure reason is not restorable; the group must still
-		// say why it has none.
-		c.Assert(updated.Status.Error, Not(Equals), "")
+		c.Assert(updated.Status.Error, Equals, reason)
+	}
+}
+
+// TestRestoredFailedGroupWithoutReasonSaysSo verifies that a Failed group
+// restored with only the phase annotation still says why it shows no
+// failure reason.
+func (s *SnapshotGroupControllerSuite) TestRestoredFailedGroupWithoutReasonSaysSo(c *C) {
+	f := newSnapshotGroupControllerFixture(c)
+	group := newTestSnapshotGroup("vol-1")
+	annotateTerminalPhase(group, longhorn.SnapshotGroupPhaseFailed)
+	f.registerSnapshotGroup(c, group)
+
+	c.Assert(f.controller.reconcile(testSnapshotGroupName), IsNil)
+
+	updated := f.getGroup(c)
+	c.Assert(updated.Status.Phase, Equals, longhorn.SnapshotGroupPhaseFailed)
+	c.Assert(updated.Status.Error, Equals, "original failure reason was not recorded")
+}
+
+// TestHookedGroupKeepsReasonAfterLostStatusWrite covers the state a failed
+// status write leaves behind: the terminal annotations are stamped, but the
+// phase is still RunningPreHooks and status.error is empty. The hook
+// executor writes status throughout that phase, so the controller's write
+// losing a conflict is ordinary. The next reconcile must restore the
+// recorded reason, not a placeholder, and must not fail the group twice.
+func (s *SnapshotGroupControllerSuite) TestHookedGroupKeepsReasonAfterLostStatusWrite(c *C) {
+	const reason = "pre-hook failed on member snap-1 (app/policy) in pod app/mongo-0: ExitNonZero (exit 1)"
+	f := newSnapshotGroupControllerFixture(c)
+	group := newTestHookedSnapshotGroup("vol-1")
+	annotateTerminalFailure(group, reason)
+	group.Status = longhorn.SnapshotGroupStatus{
+		OwnerID: TestOwnerID1,
+		Phase:   longhorn.SnapshotGroupPhaseRunningPreHooks,
+		Members: initializedMemberStatuses(group),
+	}
+	f.registerSnapshotGroup(c, group)
+
+	c.Assert(f.controller.reconcile(testSnapshotGroupName), IsNil)
+
+	updated := f.getGroup(c)
+	c.Assert(updated.Status.Phase, Equals, longhorn.SnapshotGroupPhaseFailed)
+	c.Assert(updated.Status.ReadyToUse, Equals, false)
+	c.Assert(updated.Status.Error, Equals, reason)
+	f.assertSnapshotCount(c, 0)
+	for _, event := range f.recordedEvents() {
+		c.Assert(event, Not(Matches), ".*Failed.*")
 	}
 }
 
@@ -1020,6 +1073,7 @@ func (s *SnapshotGroupControllerSuite) TestHookedGroupFailsOnPreHookFailure(c *C
 		c.Assert(updated.Status.Phase, Equals, longhorn.SnapshotGroupPhaseFailed)
 		c.Assert(updated.Status.Error, Matches, tc.expectedError)
 		c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalPhase], Equals, string(longhorn.SnapshotGroupPhaseFailed))
+		c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalError], Equals, updated.Status.Error)
 		f.assertSnapshotCount(c, 0)
 	}
 }
@@ -1094,6 +1148,7 @@ func (s *SnapshotGroupControllerSuite) TestHookedGroupInProgressWithoutPreHooksD
 	c.Assert(updated.Status.Error, Matches, ".*before the pre-hooks were done.*")
 	c.Assert(strings.HasSuffix(updated.Status.Error, snapshothook.PreHooksSkippedMarker), Equals, true)
 	c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalPhase], Equals, string(longhorn.SnapshotGroupPhaseFailed))
+	c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalError], Equals, updated.Status.Error)
 	f.assertSnapshotCount(c, 0)
 }
 
@@ -1532,6 +1587,7 @@ func (s *SnapshotGroupControllerSuite) TestPausedGroupFailsWhenReleaseStartsBefo
 	c.Assert(updated.Status.Phase, Equals, longhorn.SnapshotGroupPhaseFailed)
 	c.Assert(updated.Status.Error, Matches, ".* "+regexp.QuoteMeta(snapshothook.ReleasedBeforeReadyMarker))
 	c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalPhase], Equals, string(longhorn.SnapshotGroupPhaseFailed))
+	c.Assert(updated.Annotations[types.SnapshotGroupAnnotationTerminalError], Equals, updated.Status.Error)
 }
 
 // TestPausedGroupWarnsWhenDeadlineNearlyExceeded verifies that a Ready
