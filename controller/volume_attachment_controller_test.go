@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 
@@ -12,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -27,7 +29,9 @@ type volumeAttachmentTestCase struct {
 	volAttachment *longhorn.VolumeAttachment
 	vol           *longhorn.Volume
 	nodes         []*longhorn.Node
+	kubeNodes     []*corev1.Node
 	engines       []*longhorn.Engine
+	replicas      []*longhorn.Replica
 
 	expectedVolAttachment *longhorn.VolumeAttachment
 	expectedVol           *longhorn.Volume
@@ -67,6 +71,57 @@ func (s *TestSuite) TestVolumeAttachmentLifeCycle(c *C) {
 	}
 	tc.expectedVol.Spec.NodeID = TestNode1
 	testCases["test case 1: attach: basic"] = tc
+	///////////////////////////////////////////////////////////////////
+
+	///////////////////////////////////////////////////////////////////
+	newV2AttachTestCase := func(attachNode string, replicaNodes ...string) *volumeAttachmentTestCase {
+		tc := generateVolumeAttachmentTestCaseTemplate(TestVolumeName)
+		tc.vol.Spec.DataEngine = longhorn.DataEngineTypeV2
+		tc.vol.Status.OwnerID = TestNode1
+		tc.vol.Status.State = longhorn.VolumeStateDetached
+		tc.volAttachment.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			"attachment-01": {ID: "attachment-01", Type: longhorn.AttacherTypeCSIAttacher, NodeID: attachNode, Parameters: map[string]string{}},
+		}
+		tc.nodes = []*longhorn.Node{
+			newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+			newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+		}
+		tc.kubeNodes = []*corev1.Node{
+			newV2EngineNodeTestKubeNode(TestNode1, map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}),
+			newV2EngineNodeTestKubeNode(TestNode2, nil),
+		}
+		for _, nodeID := range replicaNodes {
+			tc.replicas = append(tc.replicas, newV2EngineNodeTestReplica(tc.vol, nodeID, true))
+		}
+		return tc
+	}
+	unsatisfied := map[string]*longhorn.AttachmentTicketStatus{
+		"attachment-01": {
+			ID: "attachment-01",
+			Conditions: types.SetConditionWithoutTimestamp([]longhorn.Condition{},
+				longhorn.AttachmentStatusConditionTypeSatisfied, longhorn.ConditionStatusFalse, "", ""),
+		},
+	}
+
+	tc = newV2AttachTestCase(TestNode1, TestNode2)
+	tc.copyCurrentToExpect()
+	tc.expectedVolAttachment.Status.AttachmentTicketStatuses = unsatisfied
+	tc.expectedVol.Spec.NodeID = TestNode1
+	tc.expectedVol.Spec.EngineNodeID = TestNode2
+	testCases["attach v2 to initiator-only node: engine goes to the replica node"] = tc
+
+	tc = newV2AttachTestCase(TestNode1)
+	tc.copyCurrentToExpect()
+	tc.expectedVolAttachment.Status.AttachmentTicketStatuses = unsatisfied
+	testCases["attach v2 to initiator-only node: wait for a replica"] = tc
+
+	tc = newV2AttachTestCase(TestNode2, TestNode2)
+	tc.vol.Spec.EngineNodeID = TestNode1
+	tc.copyCurrentToExpect()
+	tc.expectedVolAttachment.Status.AttachmentTicketStatuses = unsatisfied
+	tc.expectedVol.Spec.NodeID = TestNode2
+	tc.expectedVol.Spec.EngineNodeID = ""
+	testCases["attach v2 to full node: clear engine node left by an earlier attachment"] = tc
 	///////////////////////////////////////////////////////////////////
 
 	///////////////////////////////////////////////////////////////////
@@ -555,6 +610,8 @@ func (s *TestSuite) runVolumeAttachmentTestCase(c *C, tc *volumeAttachmentTestCa
 		c.Assert(err, IsNil)
 	}
 
+	seedV2EngineNodeObjects(c, informerFactories, tc.kubeNodes, tc.replicas)
+
 	////////////////////////////////////
 	// main test func
 	err = vac.syncHandler(getKey(volAttachment, c))
@@ -856,6 +913,40 @@ func (s *TestSuite) TestVolumeMigrationBlockedByActiveEngine(c *C) {
 	}
 	testCases["in progress: target not ready keeps waiting-for-migration message"] = tc
 
+	// An engine of the volume is on the migration destination, or on its way to or from it -> deferred
+	for name, setEngines := range map[string]func(tc *volumeAttachmentTestCase){
+		"running there": func(tc *volumeAttachmentTestCase) {
+			tc.vol.Spec.EngineNodeID = TestNode2
+			tc.vol.Status.CurrentEngineNodeID = TestNode2
+			tc.engines[0].Spec.NodeID = TestNode2
+		},
+		"switching over to it": func(tc *volumeAttachmentTestCase) {
+			tc.vol.Spec.EngineNodeID = TestNode2
+			tc.vol.Status.CurrentEngineNodeID = TestNode1
+		},
+		"being deleted there": func(tc *volumeAttachmentTestCase) {
+			old := tc.engines[0].DeepCopy()
+			old.Name += "-old"
+			old.Spec.NodeID = TestNode2
+			old.Spec.Active = false
+			now := metav1.Now()
+			old.DeletionTimestamp = &now
+			tc.engines = append(tc.engines, old)
+		},
+	} {
+		tc = newMigrationTestCase(allRWReplicaModes(), false)
+		tc.vol.Spec.DataEngine = longhorn.DataEngineTypeV2
+		tc.engines[0].Spec.DataEngine = longhorn.DataEngineTypeV2
+		setEngines(tc)
+		tc.copyCurrentToExpect()
+		tc.expectedVolAttachment.Status.AttachmentTicketStatuses = map[string]*longhorn.AttachmentTicketStatus{
+			"csi-node1": sourceTicketSatisfied(),
+			"csi-node2": migrationTicketStatus("csi-node2", false, longhorn.AttachmentStatusConditionReasonMigrationPending,
+				fmt.Sprintf("waiting to migrate the volume to node %v: an engine of the volume is on the node, so migrate to another node or move the engine first with spec.engineNodeID", TestNode2)),
+		}
+		testCases["deferred: engine on the migration destination, "+name] = tc
+	}
+
 	for name, tc := range testCases {
 		fmt.Printf("testing %v\n", name)
 		s.runVolumeAttachmentTestCase(c, tc)
@@ -886,4 +977,301 @@ func generateVolumeAttachmentTestCaseTemplate(name string) *volumeAttachmentTest
 		volAttachment: newVolumeAttachment(name),
 		vol:           newVolume(name, 1),
 	}
+}
+
+func seedV2EngineNodeObjects(c *C, informerFactories *util.InformerFactories, kubeNodes []*corev1.Node, replicas []*longhorn.Replica) {
+	kubeNodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+	for _, n := range kubeNodes {
+		c.Assert(kubeNodeIndexer.Add(n), IsNil)
+	}
+	replicaIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Replicas().Informer().GetIndexer()
+	for _, r := range replicas {
+		c.Assert(replicaIndexer.Add(r), IsNil)
+	}
+}
+
+func newV2EngineNodeTestKubeNode(name string, labels map[string]string) *corev1.Node {
+	n := newKubernetesNode(name, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+	n.Labels = labels
+	return n
+}
+
+func newV2EngineNodeTestReplica(v *longhorn.Volume, nodeID string, healthy bool) *longhorn.Replica {
+	r := newReplicaForVolume(v, &longhorn.Engine{ObjectMeta: metav1.ObjectMeta{Name: v.Name + "-e-0"}}, nodeID, TestDiskID1)
+	r.Namespace = TestNamespace
+	r.Spec.DataEngine = longhorn.DataEngineTypeV2
+	if healthy {
+		r.Spec.HealthyAt = "2026-12-03T00:00:00Z"
+	}
+	return r
+}
+
+func (s *TestSuite) TestSelectV2EngineNode(c *C) {
+	const (
+		compute  = "compute"
+		storage1 = "storage-1"
+		storage2 = "storage-2"
+	)
+	initiatorOnly := map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
+	v2Disabled := map[string]string{types.NodeDisableV2DataEngineLabelKey: types.NodeDisableV2DataEngineLabelKeyTrue}
+
+	vol := newVolume(TestVolumeName, 2)
+	vol.Spec.DataEngine = longhorn.DataEngineTypeV2
+	failed := newV2EngineNodeTestReplica(vol, storage2, true)
+	failed.Spec.FailedAt = "2026-12-03T00:00:00Z"
+	deleting := newV2EngineNodeTestReplica(vol, storage2, true)
+	deleting.DeletionTimestamp = &metav1.Time{}
+	deleting.Finalizers = []string{longhorn.SchemeGroupVersion.Group}
+
+	testCases := map[string]struct {
+		attachNode     string
+		storage2Labels map[string]string
+		storage2Down   bool
+		replicas       []*longhorn.Replica
+		engines        []*longhorn.Engine
+		runningIMNodes []string
+		frontend       longhorn.VolumeFrontend
+		sharded        bool
+		ticketParams   map[string]string
+		engineNodeID   string
+		upgradeState   longhorn.InstanceManagerUpgradeState
+		expectedNode   string
+		expectedFound  bool
+		expectedWait   string
+	}{
+		"full attach node keeps the engine on the attach node": {
+			attachNode: storage1, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage2, true)},
+			expectedFound: true,
+		},
+		"attach node without a Kubernetes node keeps the engine on the attach node": {
+			attachNode: "missing", expectedFound: true,
+		},
+		"initiator-only attach node uses the healthy replica node": {
+			attachNode: compute, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage2, true)},
+			expectedNode: storage2, expectedFound: true,
+		},
+		"healthy replicas are preferred over scheduled ones": {
+			attachNode:   compute,
+			replicas:     []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage1, false), newV2EngineNodeTestReplica(vol, storage2, true)},
+			expectedNode: storage2, expectedFound: true,
+		},
+		"first attach uses a scheduled replica": {
+			attachNode: compute, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage1, false)},
+			expectedNode: storage1, expectedFound: true,
+		},
+		"node with fewer engines wins among healthy replicas": {
+			attachNode: compute,
+			replicas:   []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage1, true), newV2EngineNodeTestReplica(vol, storage2, true)},
+			engines: []*longhorn.Engine{
+				newEngine("other-e-1", TestEngineImage, "", storage1, "", 0, true, longhorn.InstanceStateRunning, longhorn.InstanceStateRunning),
+			},
+			expectedNode: storage2, expectedFound: true,
+		},
+		"no scheduled replica waits": {
+			attachNode: compute, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, "", false)},
+		},
+		"failed and deleting replicas are skipped": {
+			attachNode: compute, replicas: []*longhorn.Replica{failed, deleting},
+		},
+		"replica on a node that cannot host targets is skipped": {
+			attachNode: compute, storage2Labels: v2Disabled, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage2, true)},
+			expectedWait: "the replicas are on nodes [" + storage2 + "] that cannot run the engine",
+		},
+		"replica left on an initiator-only node is not used": {
+			attachNode: compute, storage2Labels: initiatorOnly, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage2, true)},
+			expectedWait: "the replicas are on nodes [" + storage2 + "] that cannot run the engine",
+		},
+		"node with a running instance manager wins over one with fewer engines": {
+			attachNode:     compute,
+			replicas:       []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage1, true), newV2EngineNodeTestReplica(vol, storage2, true)},
+			runningIMNodes: []string{storage2},
+			engines: []*longhorn.Engine{
+				newEngine("other-e-1", TestEngineImage, "", storage2, "", 0, true, longhorn.InstanceStateRunning, longhorn.InstanceStateRunning),
+			},
+			expectedNode: storage2, expectedFound: true,
+		},
+		"ublk volume waits on an initiator-only node": {
+			attachNode: compute, frontend: longhorn.VolumeFrontendUblk, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage2, true)},
+			expectedWait: "frontend ublk needs spdk_tgt",
+		},
+		"ublk volume attached with the frontend disabled uses the replica node": {
+			attachNode: compute, frontend: longhorn.VolumeFrontendUblk, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage2, true)},
+			ticketParams: map[string]string{longhorn.AttachmentParameterDisableFrontend: longhorn.TrueValue},
+			expectedNode: storage2, expectedFound: true,
+		},
+		"ublk volume on a full node keeps the engine on the attach node": {
+			attachNode: storage1, frontend: longhorn.VolumeFrontendUblk, expectedFound: true,
+		},
+		"sharded volume waits on an initiator-only node": {
+			attachNode: compute, sharded: true, expectedWait: "has no replica node to run the engine on",
+		},
+		"replica on a down node is skipped": {
+			attachNode: compute, storage2Down: true, replicas: []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage2, true)},
+			expectedWait: "the replica nodes [" + storage2 + "] are down",
+		},
+		"value left by an earlier attachment is cleared on a full node": {
+			attachNode: storage1, engineNodeID: storage2, expectedFound: true,
+		},
+		"running live upgrade keeps the temporary node on a full node": {
+			attachNode: storage1, engineNodeID: storage2, upgradeState: longhorn.InstanceManagerUpgradeStateWaitingForSourceIM,
+			runningIMNodes: []string{storage2},
+			expectedNode:   storage2, expectedFound: true,
+		},
+		"running live upgrade keeps the temporary node on an initiator-only node": {
+			attachNode: compute, engineNodeID: storage2, upgradeState: longhorn.InstanceManagerUpgradeStateRelocatingEngines,
+			replicas:       []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage1, true)},
+			runningIMNodes: []string{storage2},
+			expectedNode:   storage2, expectedFound: true,
+		},
+		"temporary node that is down is not kept, and the node being upgraded is not chosen": {
+			attachNode: compute, engineNodeID: storage2, upgradeState: longhorn.InstanceManagerUpgradeStateRelocatingEngines, storage2Down: true,
+			replicas:       []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage1, true), newV2EngineNodeTestReplica(vol, storage2, true)},
+			runningIMNodes: []string{storage1, storage2},
+			expectedWait:   "the replica nodes [" + storage1 + "] are being upgraded",
+		},
+		"node being upgraded is not chosen for a volume outside the upgrade": {
+			attachNode: compute, upgradeState: longhorn.InstanceManagerUpgradeStateRelocatingEngines,
+			replicas:       []*longhorn.Replica{newV2EngineNodeTestReplica(vol, storage1, true), newV2EngineNodeTestReplica(vol, storage2, true)},
+			runningIMNodes: []string{storage1, storage2},
+			engines: []*longhorn.Engine{
+				newEngine("other-e-1", TestEngineImage, "", storage2, "", 0, true, longhorn.InstanceStateRunning, longhorn.InstanceStateRunning),
+			},
+			expectedNode: storage2, expectedFound: true,
+		},
+		"temporary node without a running instance manager is not kept": {
+			attachNode: storage1, engineNodeID: storage2, upgradeState: longhorn.InstanceManagerUpgradeStateRelocatingEngines, expectedFound: true,
+		},
+		"live upgrade that did not move the engine yet does not keep the value": {
+			attachNode: storage1, engineNodeID: storage1, upgradeState: longhorn.InstanceManagerUpgradeStateRelocatingEngines, expectedFound: true,
+		},
+		"finished live upgrade does not keep the value": {
+			attachNode: storage1, engineNodeID: storage2, upgradeState: longhorn.InstanceManagerUpgradeStateFailed, expectedFound: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+		ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+		vac, err := NewLonghornVolumeAttachmentController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, TestOwnerID1, TestNamespace)
+		c.Assert(err, IsNil)
+
+		storage2Status, storage2Reason := longhorn.ConditionStatusTrue, ""
+		if tc.storage2Down {
+			storage2Status, storage2Reason = longhorn.ConditionStatusFalse, string(longhorn.NodeConditionReasonKubernetesNodeNotReady)
+		}
+		nodeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+		for _, n := range []*longhorn.Node{
+			newNode(compute, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+			newNode(storage1, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+			newNode(storage2, TestNamespace, true, storage2Status, storage2Reason),
+		} {
+			c.Assert(nodeIndexer.Add(n), IsNil)
+		}
+		engineIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
+		for _, e := range tc.engines {
+			e.Labels = types.MergeStringMaps(e.Labels, map[string]string{types.LonghornNodeKey: e.Spec.NodeID})
+			c.Assert(engineIndexer.Add(e), IsNil)
+		}
+		seedV2EngineNodeObjects(c, informerFactories, []*corev1.Node{
+			newV2EngineNodeTestKubeNode(compute, initiatorOnly),
+			newV2EngineNodeTestKubeNode(storage1, nil),
+			newV2EngineNodeTestKubeNode(storage2, tc.storage2Labels),
+		}, tc.replicas)
+		imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+		for _, nodeID := range tc.runningIMNodes {
+			im := newInstanceManager("im-"+nodeID, longhorn.InstanceManagerStateRunning, TestOwnerID1, nodeID, "", nil, nil, nil,
+				longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+			c.Assert(imIndexer.Add(im), IsNil)
+		}
+
+		if tc.upgradeState != "" {
+			imu := newInstanceManagerUpgrade("imu-test", storage1, TestExtraInstanceManagerImage, tc.upgradeState)
+			imu.Status.Engines = map[string]longhorn.EngineRelocation{vol.Name: {OriginalNodeID: storage1, TemporaryNodeID: storage2}}
+			c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer().Add(imu), IsNil)
+		}
+
+		v := vol.DeepCopy()
+		v.Spec.Frontend = tc.frontend
+		v.Spec.EngineNodeID = tc.engineNodeID
+		if tc.sharded {
+			v.Spec.DataLayout.Type = longhorn.VolumeDataLayoutTypeSharded
+		}
+		ticket := &longhorn.AttachmentTicket{ID: "t1", Type: longhorn.AttacherTypeCSIAttacher, NodeID: tc.attachNode, Parameters: tc.ticketParams}
+		engineNodeID, found, waitReason, err := vac.selectV2EngineNode(v, ticket)
+		c.Assert(err, IsNil)
+		c.Assert(found, Equals, tc.expectedFound)
+		c.Assert(engineNodeID, Equals, tc.expectedNode)
+		if tc.expectedWait == "" {
+			c.Assert(waitReason, Equals, "")
+		} else {
+			c.Assert(strings.Contains(waitReason, tc.expectedWait), Equals, true, Commentf("wait reason %q", waitReason))
+		}
+	}
+}
+
+func (s *TestSuite) TestV2MigrationConfirmationClearsEngineNode(c *C) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+	vac, err := NewLonghornVolumeAttachmentController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, TestOwnerID1, TestNamespace)
+	c.Assert(err, IsNil)
+
+	// Kubernetes has already dropped the ticket of the old node.
+	vol := newVolume(TestVolumeName, 1)
+	vol.Namespace = TestNamespace
+	vol.Spec.DataEngine = longhorn.DataEngineTypeV2
+	vol.Spec.Migratable = true
+	vol.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+	vol.Spec.NodeID = TestNode1
+	vol.Spec.EngineNodeID = "storage"
+	vol.Spec.MigrationNodeID = TestNode2
+	vol.Status.CurrentNodeID = TestNode1
+	vol.Status.CurrentMigrationNodeID = TestNode2
+	vol.Status.State = longhorn.VolumeStateAttached
+	c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Add(vol), IsNil)
+
+	c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(
+		newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusTrue, "")), IsNil)
+
+	engineIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
+	oldEngine := newEngineForVolume(vol)
+	oldEngine.Name = TestVolumeName + "-e-old"
+	oldEngine.Spec.NodeID = "storage"
+	oldEngine.Spec.Active = true
+	c.Assert(engineIndexer.Add(oldEngine), IsNil)
+	migrationEngine := newEngineForVolume(vol)
+	migrationEngine.Name = TestVolumeName + "-e-new"
+	migrationEngine.Spec.NodeID = TestNode2
+	migrationEngine.Spec.Active = false
+	migrationEngine.Spec.DesireState = longhorn.InstanceStateRunning
+	migrationEngine.Status.CurrentState = longhorn.InstanceStateRunning
+	migrationEngine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{"replica-1": longhorn.ReplicaModeRW}
+	c.Assert(engineIndexer.Add(migrationEngine), IsNil)
+
+	ef := newEngineFrontendForVolume(vol, migrationEngine.Name, TestNode2, "")
+	ef.Spec.DesireState = longhorn.InstanceStateRunning
+	ef.Status.CurrentState = longhorn.InstanceStateRunning
+	ef.Status.Endpoint = "/dev/longhorn/" + vol.Name
+	c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineFrontends().Informer().GetIndexer().Add(ef), IsNil)
+
+	va := newVolumeAttachment(TestVolumeName)
+	va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+		"csi-node2": {ID: "csi-node2", Type: longhorn.AttacherTypeCSIAttacher, NodeID: TestNode2, Parameters: map[string]string{}},
+	}
+
+	c.Assert(vac.isVolumeAvailableOnNode(vol.Name, TestNode2), Equals, true)
+	synced, err := vac.checkMigratingEngineSyncSnapshots(va, vol)
+	c.Assert(err, IsNil)
+	c.Assert(synced, Equals, true)
+
+	vac.handleVolumeMigrationConfirmation(va, vol)
+	c.Assert(vol.Spec.NodeID, Equals, TestNode2)
+	c.Assert(vol.Spec.MigrationNodeID, Equals, "")
+	c.Assert(vol.Spec.EngineNodeID, Equals, "")
 }

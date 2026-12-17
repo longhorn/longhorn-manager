@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"reflect"
+	"sort"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -370,7 +371,9 @@ func (vac *VolumeAttachmentController) reconcile(vaName string) (err error) {
 
 	vac.handleVolumeDetachment(va, vol)
 
-	vac.handleVolumeAttachment(va, vol)
+	if err := vac.handleVolumeAttachment(va, vol); err != nil {
+		return err
+	}
 
 	vac.handleVolumeMigration(va, vol)
 
@@ -479,7 +482,7 @@ func (vac *VolumeAttachmentController) handleVolumeMigrationStart(va *longhorn.V
 		}
 
 		// Do not start migration while the current engine is rebuilding replicas or purging snapshots.
-		blocked, reason, err := vac.isMigrationBlockedByActiveEngine(vol)
+		blocked, reason, err := vac.isMigrationBlockedByActiveEngine(vol, attachmentTicket.NodeID)
 		if err != nil {
 			log.WithError(err).Warn("Failed to check the current engine before starting migration")
 			vac.enqueueVolumeAttachmentAfter(va, 10*time.Second)
@@ -544,6 +547,11 @@ func (vac *VolumeAttachmentController) handleVolumeMigrationConfirmation(va *lon
 
 	vol.Spec.NodeID = vol.Status.CurrentMigrationNodeID
 	vol.Spec.MigrationNodeID = ""
+	if types.IsDataEngineV2(vol.Spec.DataEngine) {
+		// The migration engine runs on the new node, so keep it there instead of on the engine node chosen for
+		// the old one.
+		vol.Spec.EngineNodeID = ""
+	}
 	log = getLoggerForMigratingLHVolumeAttachment(vac.logger, va, vol)
 	log.Info("Confirming migration")
 }
@@ -716,29 +724,237 @@ func hasWorkloadTicket(attachmentTickets map[string]*longhorn.AttachmentTicket, 
 	return false
 }
 
-func (vac *VolumeAttachmentController) handleVolumeAttachment(va *longhorn.VolumeAttachment, vol *longhorn.Volume) {
+func (vac *VolumeAttachmentController) handleVolumeAttachment(va *longhorn.VolumeAttachment, vol *longhorn.Volume) error {
 	log := getLoggerForLHVolumeAttachment(vac.logger, va)
 
 	// Wait for volume to be fully detached
 	if !isVolumeFullyDetached(vol) {
-		return
+		return nil
 	}
 
 	// For auto salvage logic
 	// TODO: create Auto Salvage controller to handle this logic instead of AD controller
 	if vol.Status.Robustness == longhorn.VolumeRobustnessFaulted {
-		return
+		return nil
 	}
 
 	attachmentTicket := vac.selectAttachmentTicketToAttach(va, vol)
 	if attachmentTicket == nil {
-		return
+		return nil
+	}
+
+	engineNodeID := ""
+	if types.IsDataEngineV2(vol.Spec.DataEngine) {
+		var found bool
+		var waitReason string
+		var err error
+		engineNodeID, found, waitReason, err = vac.selectV2EngineNode(vol, attachmentTicket)
+		if err != nil {
+			return errors.Wrapf(err, "failed to select the engine node for volume %v attaching to node %v", vol.Name, attachmentTicket.NodeID)
+		}
+		if !found {
+			if waitReason != "" {
+				vac.eventRecorder.Eventf(vol, corev1.EventTypeWarning, constant.EventReasonWaitForEngineNode,
+					"Cannot attach to v2 initiator-only node %v: %v", attachmentTicket.NodeID, waitReason)
+			}
+			log.Debugf("Waiting for a node that can run the engine of volume %v before attaching it to initiator-only node %v", vol.Name, attachmentTicket.NodeID)
+			vac.enqueueVolumeAttachmentAfter(va, 10*time.Second)
+			return nil
+		}
 	}
 
 	log.Infof("Volume %v is selected to attach to node %v, ticket %+v", vol.Name, attachmentTicket.NodeID, attachmentTicket)
 
 	vol.Spec.NodeID = attachmentTicket.NodeID
+	if types.IsDataEngineV2(vol.Spec.DataEngine) {
+		vol.Spec.EngineNodeID = engineNodeID
+	}
 	setAttachmentParameter(attachmentTicket.Parameters, vol)
+	return nil
+}
+
+// selectV2EngineNode picks where the engine of a v2 volume runs for an attachment with the given
+// ticket: an empty result means the attach node, and found is false while no replica is usable yet.
+// waitReason tells what has to change first. A node being upgraded is not chosen, since it looks idle
+// only because the upgrade moved its engines away.
+func (vac *VolumeAttachmentController) selectV2EngineNode(vol *longhorn.Volume, ticket *longhorn.AttachmentTicket) (engineNodeID string, found bool, waitReason string, err error) {
+	initiatorOnly, err := vac.ds.IsV2DataEngineInitiatorOnlyForNode(ticket.NodeID)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", false, "", err
+	}
+	temporaryNodeID, err := vac.getLiveUpgradeTemporaryNode(vol)
+	if err != nil {
+		return "", false, "", err
+	}
+	if !initiatorOnly {
+		return temporaryNodeID, true, "", nil
+	}
+	// The webhook does not catch a ticket created before the node became initiator-only.
+	if reason := types.V2InitiatorOnlyUnsupportedReason(vol, types.AttachmentDisablesFrontend(vol, ticket.Parameters)); reason != "" {
+		return "", false, reason, nil
+	}
+	if temporaryNodeID != "" {
+		return temporaryNodeID, true, "", nil
+	}
+
+	replicas, err := vac.ds.ListVolumeReplicasRO(vol.Name)
+	if err != nil {
+		return "", false, "", err
+	}
+	upgradingNodes, err := vac.getNodesInLiveUpgrade()
+	if err != nil {
+		return "", false, "", err
+	}
+	var healthyNodes, scheduledNodes, nonTargetReplicaNodes, unavailableReplicaNodes, upgradingReplicaNodes []string
+	for _, r := range replicas {
+		if r.DeletionTimestamp != nil || r.Spec.NodeID == "" || r.Spec.FailedAt != "" {
+			continue
+		}
+		canHost, err := vac.ds.CanHostV2Target(r.Spec.NodeID)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return "", false, "", err
+		}
+		if !canHost {
+			nonTargetReplicaNodes = append(nonTargetReplicaNodes, r.Spec.NodeID)
+			continue
+		}
+		unavailable, err := vac.ds.IsNodeDownOrDeletedOrMissingManager(r.Spec.NodeID)
+		if err != nil {
+			return "", false, "", err
+		}
+		if unavailable {
+			unavailableReplicaNodes = append(unavailableReplicaNodes, r.Spec.NodeID)
+			continue
+		}
+		if upgradingNodes[r.Spec.NodeID] {
+			upgradingReplicaNodes = append(upgradingReplicaNodes, r.Spec.NodeID)
+			continue
+		}
+		if r.Spec.HealthyAt != "" {
+			healthyNodes = append(healthyNodes, r.Spec.NodeID)
+		} else {
+			scheduledNodes = append(scheduledNodes, r.Spec.NodeID)
+		}
+	}
+	candidates := healthyNodes
+	if len(candidates) == 0 {
+		candidates = scheduledNodes
+	}
+	if len(candidates) == 0 {
+		if len(upgradingReplicaNodes) > 0 {
+			sort.Strings(upgradingReplicaNodes)
+			return "", false, fmt.Sprintf("the instance managers of the replica nodes %v are being upgraded", upgradingReplicaNodes), nil
+		}
+		if len(nonTargetReplicaNodes) > 0 {
+			sort.Strings(nonTargetReplicaNodes)
+			return "", false, fmt.Sprintf("the replicas are on nodes %v that cannot run the engine. Move the replicas to nodes that can run v2 targets", nonTargetReplicaNodes), nil
+		}
+		if len(unavailableReplicaNodes) > 0 {
+			sort.Strings(unavailableReplicaNodes)
+			return "", false, fmt.Sprintf("the replica nodes %v are down", unavailableReplicaNodes), nil
+		}
+		return "", false, "", nil
+	}
+
+	// The engine stays there for the whole attachment, and an instance manager can stay away for a while,
+	// for example on a cordoned node.
+	var running []string
+	for _, nodeID := range candidates {
+		if _, err := vac.ds.GetRunningInstanceManagerByNodeRO(nodeID, longhorn.DataEngineTypeV2); err != nil {
+			if types.ErrorIsNotFound(err) {
+				continue
+			}
+			return "", false, "", err
+		}
+		running = append(running, nodeID)
+	}
+	if len(running) > 0 {
+		candidates = running
+	}
+
+	sort.Strings(candidates)
+	chosen, minEngines := "", 0
+	for _, nodeID := range candidates {
+		engines, err := vac.ds.ListEnginesByNodeRO(nodeID)
+		if err != nil {
+			return "", false, "", err
+		}
+		if chosen == "" || len(engines) < minEngines {
+			chosen, minEngines = nodeID, len(engines)
+		}
+	}
+	return chosen, true, "", nil
+}
+
+// getLiveUpgradeTemporaryNode returns the node a running live upgrade moved the engine to, or an empty
+// string if there is none or that node cannot run the engine now.
+func (vac *VolumeAttachmentController) getLiveUpgradeTemporaryNode(vol *longhorn.Volume) (string, error) {
+	if vol.Spec.EngineNodeID == "" {
+		return "", nil
+	}
+	imus, err := vac.ds.ListInstanceManagerUpgradesRO()
+	if err != nil {
+		return "", err
+	}
+	for _, imu := range imus {
+		switch imu.Status.State {
+		case longhorn.InstanceManagerUpgradeStateRelocatingEngines,
+			longhorn.InstanceManagerUpgradeStateWaitingForSourceIM,
+			longhorn.InstanceManagerUpgradeStateRestoringEngines:
+		default:
+			continue
+		}
+		if reloc, ok := imu.Status.Engines[vol.Name]; ok && reloc.TemporaryNodeID == vol.Spec.EngineNodeID {
+			usable, err := vac.canRunV2EngineNow(reloc.TemporaryNodeID)
+			if err != nil || !usable {
+				return "", err
+			}
+			return reloc.TemporaryNodeID, nil
+		}
+	}
+	return "", nil
+}
+
+func (vac *VolumeAttachmentController) getNodesInLiveUpgrade() (map[string]bool, error) {
+	imus, err := vac.ds.ListInstanceManagerUpgradesRO()
+	if err != nil {
+		return nil, err
+	}
+	nodes := map[string]bool{}
+	for _, imu := range imus {
+		if imu.Status.State == longhorn.InstanceManagerUpgradeStateRelocatingEngines ||
+			imu.Status.State == longhorn.InstanceManagerUpgradeStateWaitingForSourceIM {
+			nodes[imu.Spec.NodeID] = true
+		}
+	}
+	return nodes, nil
+}
+
+func (vac *VolumeAttachmentController) canRunV2EngineNow(nodeID string) (bool, error) {
+	canHost, err := vac.ds.CanHostV2Target(nodeID)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !canHost {
+		return false, nil
+	}
+	unavailable, err := vac.ds.IsNodeDownOrDeletedOrMissingManager(nodeID)
+	if err != nil || unavailable {
+		return false, err
+	}
+	if _, err := vac.ds.GetRunningInstanceManagerByNodeRO(nodeID, longhorn.DataEngineTypeV2); err != nil {
+		if types.ErrorIsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (vac *VolumeAttachmentController) selectAttachmentTicketToAttach(va *longhorn.VolumeAttachment,
@@ -1106,10 +1322,14 @@ func getCSIAttachmentTicketNotRequestingNode(nodeID string, va *longhorn.VolumeA
 // isMigrationBlockedByActiveEngine checks whether a live migration of the volume is blocked by its active engine, and
 // returns the reason. The migration engine is never active before the migration is confirmed, so only the source
 // engine is checked.
-func (vac *VolumeAttachmentController) isMigrationBlockedByActiveEngine(vol *longhorn.Volume) (blocked bool, reason string, err error) {
+func (vac *VolumeAttachmentController) isMigrationBlockedByActiveEngine(vol *longhorn.Volume, migrationNodeID string) (blocked bool, reason string, err error) {
 	es, err := vac.ds.ListVolumeEnginesRO(vol.Name)
 	if err != nil {
 		return false, "", err
+	}
+
+	if types.IsDataEngineV2(vol.Spec.DataEngine) && isV2EngineOnNode(vol, es, migrationNodeID) {
+		return true, "an engine of the volume is on the node, so migrate to another node or move the engine first with spec.engineNodeID", nil
 	}
 
 	currentEngine, _, err := datastore.GetCurrentEngineAndExtras(vol, es)
@@ -1119,6 +1339,21 @@ func (vac *VolumeAttachmentController) isMigrationBlockedByActiveEngine(vol *lon
 
 	blocked, reason = isMigrationBlockedByEngine(currentEngine)
 	return blocked, reason, nil
+}
+
+// isV2EngineOnNode returns whether an engine of the volume is on the node, is being deleted there, or is to move there.
+// The engines of a volume use the same replica connections and target name, so a second one on the node would cut the
+// I/O of the first.
+func isV2EngineOnNode(vol *longhorn.Volume, es map[string]*longhorn.Engine, nodeID string) bool {
+	if vol.Spec.EngineNodeID == nodeID {
+		return true
+	}
+	for _, e := range es {
+		if e.Spec.NodeID == nodeID {
+			return true
+		}
+	}
+	return false
 }
 
 // migrationWaitCondition returns the MigrationPending reason and message for a CSI ticket of a migratable volume that
@@ -1132,7 +1367,7 @@ func (vac *VolumeAttachmentController) migrationWaitCondition(attachmentTicket *
 		return "", "", nil
 	}
 
-	blocked, blockingReason, err := vac.isMigrationBlockedByActiveEngine(vol)
+	blocked, blockingReason, err := vac.isMigrationBlockedByActiveEngine(vol, attachmentTicket.NodeID)
 	if err != nil || !blocked {
 		return "", "", err
 	}

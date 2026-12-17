@@ -59,6 +59,7 @@ const (
 	EventReasonEvictionSkipped       = "EvictionSkipped"
 
 	EventReasonDetachedUnexpectedly = "DetachedUnexpectedly"
+	EventReasonWaitForEngineNode    = "WaitForEngineNode"
 	EventReasonRemount              = "Remount"
 	EventReasonAutoSalvaged         = "AutoSalvaged"
 

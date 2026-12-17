@@ -3140,9 +3140,10 @@ func (c *VolumeController) openVolumeDependentResources(v *longhorn.Volume, e *l
 			continue
 		}
 		if _, ok := e.Spec.ReplicaAddressMap[r.Name]; !ok && util.IsVolumeMigrating(v) &&
-			e.Spec.NodeID == v.Spec.NodeID {
-			// The volume is migrating from this engine. Don't allow new replicas to be added until migration is
-			// complete per https://github.com/longhorn/longhorn/issues/6961.
+			(e.Spec.NodeID == v.Spec.NodeID || (v.Spec.EngineNodeID != "" && e.Spec.NodeID == v.Spec.EngineNodeID)) {
+			// The volume is migrating from this engine, which runs on the attach node or, for a v2 volume
+			// attached to an initiator-only node, on its engine node. Don't allow new replicas to be added
+			// until migration is complete per https://github.com/longhorn/longhorn/issues/6961.
 			log.WithField("replica", r.Name).Warn("Replica is running, but can't be added while migration is ongoing")
 			continue
 		}
