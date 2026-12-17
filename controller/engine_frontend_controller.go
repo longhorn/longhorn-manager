@@ -738,6 +738,15 @@ func (efc *EngineFrontendController) CreateInstance(obj interface{}) (*longhorn.
 		return nil, err
 	}
 
+	remoteEngine := false
+	if ef.Spec.TargetPort == 0 && ef.Spec.EngineName != "" {
+		engine, err := efc.ds.GetEngineRO(ef.Spec.EngineName)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get engine %v for engine frontend %v", ef.Spec.EngineName, ef.Name)
+		}
+		remoteEngine = engine.Spec.NodeID != ef.Spec.NodeID
+	}
+
 	// Create initiator instance via Instance Manager
 	// Note: This requires Instance Manager to have EngineFrontendInstanceCreate method
 	return c.EngineFrontendInstanceCreate(&engineapi.EngineFrontendInstanceCreateRequest{
@@ -748,6 +757,7 @@ func (efc *EngineFrontendController) CreateInstance(obj interface{}) (*longhorn.
 		NvmeTcpNrIoQueues:             nvmeTcpNrIoQueues,
 		TargetIP:                      ef.Spec.TargetIP,
 		TargetPort:                    ef.Spec.TargetPort,
+		RemoteEngine:                  remoteEngine,
 		EngineName:                    ef.Spec.EngineName,
 		Encrypted:                     volume.Spec.Encrypted,
 		ExtraLUKS2HeaderSpaceRequired: types.IsVolumeV2EncryptedVolumeWithLuksHeaderLabelTrue(volume),
