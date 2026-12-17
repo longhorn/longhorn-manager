@@ -366,6 +366,10 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 		return werror.NewInvalidError(err.Error(), "spec.replicaZoneSoftAntiAffinity")
 	}
 
+	if err := v.validateEngineNodeUpdate(oldVolume, newVolume); err != nil {
+		return err
+	}
+
 	if err := types.ValidateReplicaDiskSoftAntiAffinity(newVolume.Spec.ReplicaDiskSoftAntiAffinity); err != nil {
 		return werror.NewInvalidError(err.Error(), "spec.replicaDiskSoftAntiAffinity")
 	}
@@ -1442,4 +1446,32 @@ func (v *volumeValidator) Delete(request *admission.Request, oldObj runtime.Obje
 				oldVolume.Name, cloneNames))
 	}
 	return nil
+}
+
+// validateEngineNodeUpdate rejects moving the engine of a v2 volume to a node whose instance manager is
+// initiator-only. It does not read the label: a labeled node keeps a full instance manager while it has
+// a block disk or an instance, and a live upgrade or a migration may still place an engine there.
+func (v *volumeValidator) validateEngineNodeUpdate(oldVolume, newVolume *longhorn.Volume) error {
+	if !types.IsDataEngineV2(newVolume.Spec.DataEngine) {
+		return nil
+	}
+	engineNodeID := desiredEngineNodeID(newVolume)
+	if engineNodeID == "" || engineNodeID == desiredEngineNodeID(oldVolume) {
+		return nil
+	}
+	initiatorOnly, err := v.ds.IsV2InstanceManagerInitiatorOnlyForNode(engineNodeID)
+	if err != nil {
+		return werror.NewInternalError(err.Error())
+	}
+	if initiatorOnly {
+		return werror.NewInvalidError(fmt.Sprintf("cannot run the engine of volume %v on node %v: its instance manager is v2 initiator-only", newVolume.Name, engineNodeID), "spec.engineNodeID")
+	}
+	return nil
+}
+
+func desiredEngineNodeID(vol *longhorn.Volume) string {
+	if vol.Spec.EngineNodeID != "" {
+		return vol.Spec.EngineNodeID
+	}
+	return vol.Spec.NodeID
 }

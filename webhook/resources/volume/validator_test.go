@@ -9,6 +9,7 @@ import (
 
 	"k8s.io/client-go/kubernetes/fake"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -913,6 +914,77 @@ func TestValidateEncryptedVolMigrationEngineImage(t *testing.T) {
 			}
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.errMatch)
+		})
+	}
+}
+
+func TestValidateEngineNodeUpdate(t *testing.T) {
+	const (
+		compute = "compute"
+		storage = "storage"
+		// labeled nodes still run a full instance manager.
+		labeled = "labeled"
+		// switching nodes still run spdk_tgt, until their pod is recreated.
+		switching = "switching"
+	)
+	volume := func(dataEngine longhorn.DataEngineType, nodeID, engineNodeID string) *longhorn.Volume {
+		return &longhorn.Volume{
+			ObjectMeta: metav1.ObjectMeta{Name: "vol"},
+			Spec:       longhorn.VolumeSpec{DataEngine: dataEngine, NodeID: nodeID, EngineNodeID: engineNodeID},
+		}
+	}
+	v2 := longhorn.DataEngineTypeV2
+	testCases := []struct {
+		name        string
+		old, new    *longhorn.Volume
+		expectError bool
+	}{
+		{name: "attach to an initiator-only node with the engine on a storage node", old: volume(v2, "", ""), new: volume(v2, compute, storage)},
+		{name: "attach to an initiator-only node with the engine on it", old: volume(v2, "", ""), new: volume(v2, compute, ""), expectError: true},
+		{name: "move the engine to an initiator-only node", old: volume(v2, compute, storage), new: volume(v2, compute, compute), expectError: true},
+		{name: "clear the engine node while attached to an initiator-only node", old: volume(v2, compute, storage), new: volume(v2, compute, ""), expectError: true},
+		{name: "move the engine to another storage node", old: volume(v2, compute, storage), new: volume(v2, compute, "storage-2")},
+		{name: "live upgrade moves the engine back to a labeled node with a full instance manager", old: volume(v2, labeled, storage), new: volume(v2, labeled, labeled)},
+		{name: "migration completes on a node labeled during the migration", old: volume(v2, storage, ""), new: volume(v2, labeled, "")},
+		{name: "move the engine to a node switching to initiator-only mode", old: volume(v2, compute, storage), new: volume(v2, compute, switching), expectError: true},
+		{name: "detach keeps the engine node", old: volume(v2, compute, compute), new: volume(v2, "", compute)},
+		{name: "unchanged engine node", old: volume(v2, compute, ""), new: volume(v2, compute, "")},
+		{name: "v1 volume", old: volume(longhorn.DataEngineTypeV1, "", ""), new: volume(longhorn.DataEngineTypeV1, compute, "")},
+		{name: "engine node without an instance manager", old: volume(v2, "", ""), new: volume(v2, "missing", "")},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+			lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+			informerFactories := util.NewInformerFactories(linkedCloneTestNamespace, kubeClient, lhClient, 0)
+			ds := datastore.NewDataStoreForGlobal(linkedCloneTestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			nodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+			initiatorOnlyLabel := map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
+			for _, nodeID := range []string{compute, labeled, switching} {
+				require.NoError(t, nodeIndexer.Add(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeID, Labels: initiatorOnlyLabel}}))
+			}
+			imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+			for nodeID, mode := range map[string]struct{ spec, status bool }{
+				compute: {true, true}, storage: {}, "storage-2": {}, labeled: {}, switching: {spec: true},
+			} {
+				im := &longhorn.InstanceManager{
+					ObjectMeta: metav1.ObjectMeta{Name: "im-" + nodeID, Namespace: linkedCloneTestNamespace,
+						Labels: types.GetInstanceManagerLabels(nodeID, "im-image", longhorn.InstanceManagerTypeAllInOne, v2)},
+					Spec: longhorn.InstanceManagerSpec{NodeID: nodeID, Type: longhorn.InstanceManagerTypeAllInOne, DataEngine: v2},
+				}
+				im.Spec.DataEngineSpec.V2.InitiatorOnly = mode.spec
+				im.Status.DataEngineStatus.V2.InitiatorOnly = mode.status
+				require.NoError(t, imIndexer.Add(im))
+			}
+
+			err := (&volumeValidator{ds: ds}).validateEngineNodeUpdate(tc.old, tc.new)
+			if tc.expectError {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "initiator-only")
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

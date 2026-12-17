@@ -14,3 +14,7 @@ func IsVolumeMigrating(v *longhorn.Volume) bool {
 func IsMigratableVolume(v *longhorn.Volume) bool {
 	return v.Spec.Migratable && v.Spec.AccessMode == longhorn.AccessModeReadWriteMany
 }
+
+func IsRegularRWXVolume(v *longhorn.Volume) bool {
+	return v != nil && v.Spec.AccessMode == longhorn.AccessModeReadWriteMany && !v.Spec.Migratable
+}

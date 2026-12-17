@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	lhtypes "github.com/longhorn/go-common-libs/types"
 
@@ -100,7 +101,96 @@ func (v *volumeAttachmentValidator) Update(request *admission.Request, oldObj ru
 		return err
 	}
 
+	if err := v.verifyAttachmentOnInitiatorOnlyNode(oldVA, newVA, volume); err != nil {
+		return err
+	}
+
 	return verifyAttachmentTicketIDConsistency(newVA.Spec.AttachmentTickets)
+}
+
+// verifyAttachmentOnInitiatorOnlyNode rejects new tickets that an initiator-only node cannot serve. A
+// ticket that the running attachment already serves passes, so the snapshots and backups of a volume
+// whose node was labeled later keep working.
+func (v *volumeAttachmentValidator) verifyAttachmentOnInitiatorOnlyNode(oldVA, newVA *longhorn.VolumeAttachment, vol *longhorn.Volume) error {
+	if !types.IsDataEngineV2(vol.Spec.DataEngine) {
+		return nil
+	}
+	placementReason := ""
+	if vol.Spec.DataLayout.Type != longhorn.VolumeDataLayoutTypeSharded &&
+		(vol.Spec.DataLocality == longhorn.DataLocalityBestEffort || vol.Spec.DataLocality == longhorn.DataLocalityStrictLocal) {
+		// The first replica and the attach node wait for each other, so not even a ticket with the frontend
+		// disabled gets through.
+		scheduled, err := v.ds.HasVolumeReplicaOnV2TargetNode(vol.Name)
+		if err != nil {
+			return werror.NewInternalError(err.Error())
+		}
+		if !scheduled {
+			placementReason = fmt.Sprintf("data locality %v keeps a replica on the attach node", vol.Spec.DataLocality)
+		}
+	}
+
+	for id, ticket := range newVA.Spec.AttachmentTickets {
+		disableFrontend := ticket.Parameters[longhorn.AttachmentParameterDisableFrontend]
+		if oldTicket, ok := oldVA.Spec.AttachmentTickets[id]; ok && oldTicket.NodeID == ticket.NodeID &&
+			oldTicket.Parameters[longhorn.AttachmentParameterDisableFrontend] == disableFrontend {
+			continue
+		}
+		if ticket.NodeID == "" {
+			continue
+		}
+		// The share manager attaches a regular RWX volume; a CSI ticket only mounts it over NFS.
+		if util.IsRegularRWXVolume(vol) && ticket.Type == longhorn.AttacherTypeCSIAttacher {
+			continue
+		}
+		if ridesOnAttachment(vol, ticket) {
+			continue
+		}
+		reason := types.V2InitiatorOnlyUnsupportedReason(vol, types.AttachmentDisablesFrontend(vol, ticket.Parameters))
+		if reason == "" {
+			reason = placementReason
+		}
+		if reason == "" {
+			if !util.IsMigratableVolume(vol) || ticket.Type != longhorn.AttacherTypeCSIAttacher || !hasCSITicketOnOtherNode(newVA, ticket.NodeID) {
+				continue
+			}
+			reason = "a live migration destination runs the migration engine"
+		}
+		initiatorOnly, err := v.ds.IsV2DataEngineInitiatorOnlyForNode(ticket.NodeID)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return werror.NewInternalError(err.Error())
+		}
+		if initiatorOnly {
+			return werror.NewInvalidError(fmt.Sprintf("cannot attach volume %v to node %v: the node is v2 initiator-only and %v", vol.Name, ticket.NodeID, reason), "spec.attachmentTickets")
+		}
+	}
+	return nil
+}
+
+// ridesOnAttachment returns whether the volume already runs the attachment the ticket asks for, by the
+// same rules as the volume attachment controller (shouldDoDetach, verifyAttachmentParameters).
+func ridesOnAttachment(vol *longhorn.Volume, ticket *longhorn.AttachmentTicket) bool {
+	if vol.Status.State != longhorn.VolumeStateAttached || vol.Status.CurrentNodeID != ticket.NodeID || vol.Spec.NodeID != ticket.NodeID {
+		return false
+	}
+	switch ticket.Parameters[longhorn.AttachmentParameterDisableFrontend] {
+	case "", longhorn.FalseValue:
+		return !vol.Spec.DisableFrontend
+	case longhorn.TrueValue:
+		return vol.Spec.DisableFrontend
+	}
+	return true
+}
+
+func hasCSITicketOnOtherNode(va *longhorn.VolumeAttachment, nodeID string) bool {
+	for _, ticket := range va.Spec.AttachmentTickets {
+		if ticket.Type == longhorn.AttacherTypeCSIAttacher && ticket.NodeID != "" && ticket.NodeID != nodeID {
+			return true
+		}
+	}
+	return false
 }
 
 func verifyAttachmentTicketIDConsistency(attachmentTickets map[string]*longhorn.AttachmentTicket) error {
