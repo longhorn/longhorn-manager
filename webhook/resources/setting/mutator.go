@@ -58,7 +58,12 @@ func (s *settingMutator) mutate(newObj runtime.Object) (admission.PatchOps, erro
 		return nil, werror.NewInvalidError(fmt.Sprintf("setting %s does not exist", setting.Name), "metadata.name")
 	}
 
-	value, err := datastore.GetSettingValidValue(definition, setting.Value)
+	preparedValue, err := types.PrepareSettingValue(types.SettingName(setting.Name), setting.Value)
+	if err != nil {
+		return nil, werror.NewInvalidError(fmt.Sprintf("failed to convert legacy value for setting %s: %v", setting.Name, err), "value")
+	}
+
+	value, err := datastore.GetSettingValidValue(definition, preparedValue)
 	if err != nil {
 		return nil, werror.NewInvalidError(fmt.Sprintf("failed to get valid value for setting %s: %v", setting.Name, err), "value")
 	}

@@ -36,6 +36,7 @@ import (
 	lhutils "github.com/longhorn/go-common-libs/utils"
 
 	"github.com/longhorn/longhorn-manager/csi/crypto"
+	"github.com/longhorn/longhorn-manager/hookexecutor/snapshothook"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -410,7 +411,11 @@ func (s *DataStore) applyCustomizedDefaultSettingsToDefinitions(customizedDefaul
 		}
 
 		if raw, ok := customizedDefaultSettings[string(sName)]; ok {
-			value, err := GetSettingValidValue(definition, raw)
+			preparedValue, err := types.PrepareSettingValue(sName, raw)
+			if err != nil {
+				return err
+			}
+			value, err := GetSettingValidValue(definition, preparedValue)
 			if err != nil {
 				return err
 			}
@@ -3584,9 +3589,9 @@ func (s *DataStore) CreateNode(node *longhorn.Node) (*longhorn.Node, error) {
 	return ret.DeepCopy(), nil
 }
 
-// CreateDefaultNode will create the default Disk at the value of the
+// CreateDefaultNode will create the default disks from the per-data-engine
 // DefaultDataPath Setting only if Create Default Disk on Labeled Nodes has
-// been disabled.
+// been disabled. See CreateDefaultDisks.
 func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 	requireLabel, err := s.GetSettingAsBool(types.SettingNameCreateDefaultDiskLabeledNodes)
 	if err != nil {
@@ -3611,20 +3616,11 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 		// this will be done only once.
 		// If user remove all the disks on the node, the default disk
 		// will not be recreated automatically
-		dataPath, err := s.GetSettingValueExisted(types.SettingNameDefaultDataPath)
+		disks, err := s.CreateDefaultDisks(name)
 		if err != nil {
 			return nil, err
 		}
-		storageReservedPercentageForDefaultDisk, err := s.GetSettingAsInt(types.SettingNameStorageReservedPercentageForDefaultDisk)
-		if err != nil {
-			return nil, err
-		}
-
-		if s.needDefaultDiskCreation(dataPath) {
-			disks, err := types.CreateDefaultDisk(dataPath, storageReservedPercentageForDefaultDisk)
-			if err != nil {
-				return nil, err
-			}
+		if len(disks) > 0 {
 			node.Spec.Disks = disks
 		}
 	}
@@ -3632,19 +3628,69 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 	return s.CreateNode(node)
 }
 
-func (s *DataStore) needDefaultDiskCreation(dataPath string) bool {
-	v2DataEngineEnabled, err := s.GetSettingAsBool(types.SettingNameV2DataEngine)
+// CreateDefaultDisks builds the default disk specs for a node from default-data-path:
+// a filesystem-type disk when the V1 Data Engine is enabled, and a block-type disk
+// when the V2 Data Engine is enabled, a V2 path is set and V2 is not disabled on the node.
+func (s *DataStore) CreateDefaultDisks(nodeName string) (map[string]longhorn.DiskSpec, error) {
+	disks := make(map[string]longhorn.DiskSpec)
+
+	v1Path, err := s.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV1)
 	if err != nil {
-		logrus.WithError(err).Errorf("Failed to get setting %v", types.SettingNameV2DataEngine)
-		return false
+		return nil, errors.Wrapf(err, "failed to get default-data-path for %v", longhorn.DataEngineTypeV1)
 	}
 
-	if v2DataEngineEnabled {
-		return true
+	if v1Path != "" {
+		reservedPercentage, err := s.GetSettingAsInt(types.SettingNameStorageReservedPercentageForDefaultDisk)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get %v for %v", types.SettingNameStorageReservedPercentageForDefaultDisk, longhorn.DataEngineTypeV1)
+		}
+		name, disk, err := types.CreateDefaultFilesystemDisk(v1Path, reservedPercentage)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to create default %v disk for path %v", longhorn.DataEngineTypeV1, v1Path)
+		}
+		disks[name] = disk
 	}
 
-	// Do not create default block-type disk if v2 data engine is disabled
-	return !types.IsPotentialBlockDisk(dataPath)
+	v2Path, err := s.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV2)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to get default-data-path for %v", longhorn.DataEngineTypeV2)
+	}
+
+	if v2Path != "" {
+		v2DisabledForNode, err := s.IsV2DataEngineDisabledForNode(nodeName)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to check whether the V2 Data Engine is disabled on node %v", nodeName)
+		}
+		if !v2DisabledForNode {
+			name, disk := types.CreateDefaultBlockDisk(v2Path)
+			disks[name] = disk
+		}
+	}
+
+	return disks, nil
+}
+
+// getDefaultDataPathIfEnabled returns the default-data-path of dataEngine, or "" if that data engine is disabled.
+// An empty V1 path means DefaultDiskDataPathV1; an empty V2 path means no block-type disk.
+func (s *DataStore) getDefaultDataPathIfEnabled(dataEngine longhorn.DataEngineType) (string, error) {
+	enabled, err := s.IsDataEngineEnabled(dataEngine)
+	if err != nil {
+		return "", err
+	}
+	if !enabled {
+		return "", nil
+	}
+
+	path, err := s.GetSettingValueExistedByDataEngine(types.SettingNameDefaultDataPath, dataEngine)
+	if err != nil {
+		return "", err
+	}
+	path = strings.TrimSpace(path)
+	if dataEngine == longhorn.DataEngineTypeV1 && path == "" {
+		return types.DefaultDiskDataPathV1, nil
+	}
+
+	return path, nil
 }
 
 func (s *DataStore) GetNodeRO(name string) (*longhorn.Node, error) {
@@ -4037,7 +4083,7 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 		}
 	}
 
-	return nil, "", fmt.Errorf("unable to get a ready node disk")
+	return nil, "", ErrNoReadyNodeDisk
 }
 
 // RemoveFinalizerForNode will result in deletion if DeletionTimestamp was set
@@ -6615,6 +6661,114 @@ func snapshotGroupMemberValidationFailure(volume *longhorn.Volume) string {
 		return fmt.Sprintf("volume %v is a legacy linked-clone volume and cannot be a member", volume.Name)
 	}
 	return ""
+}
+
+// VolumeHookPolicy is namespaced to the application, not to longhorn-system.
+// The accessors below therefore take an explicit namespace instead of
+// defaulting to s.namespace.
+
+// GetVolumeHookPolicyRO gets the VolumeHookPolicy in the given namespace.
+// The returned object MUST NOT be modified.
+func (s *DataStore) GetVolumeHookPolicyRO(namespace, name string) (*longhorn.VolumeHookPolicy, error) {
+	if namespace == "" {
+		return nil, fmt.Errorf("namespace is required to get volume hook policy %v", name)
+	}
+	return s.volumeHookPolicyLister.VolumeHookPolicies(namespace).Get(name)
+}
+
+// ListVolumeHookPoliciesRO lists the VolumeHookPolicies in one namespace.
+// The returned objects MUST NOT be modified.
+func (s *DataStore) ListVolumeHookPoliciesRO(namespace string) ([]*longhorn.VolumeHookPolicy, error) {
+	if namespace == "" {
+		return nil, fmt.Errorf("namespace is required to list volume hook policies")
+	}
+	return s.volumeHookPolicyLister.VolumeHookPolicies(namespace).List(labels.Everything())
+}
+
+// ListAllVolumeHookPoliciesRO lists the VolumeHookPolicies of every
+// namespace. The returned objects MUST NOT be modified.
+func (s *DataStore) ListAllVolumeHookPoliciesRO() ([]*longhorn.VolumeHookPolicy, error) {
+	return s.volumeHookPolicyLister.List(labels.Everything())
+}
+
+// ResolveVolumeHookPolicyForVolume finds the one VolumeHookPolicy that
+// covers the volume's bound PVC, matched by pvcNames or pvcSelector, reading
+// only from cache. Both the admission webhook and the preview action call
+// it, so the two always agree.
+//
+// Longhorn must always know exactly which command to run for a volume, so
+// the lookup fails unless exactly one policy matches the PVC; a policy
+// matching by name and another matching by selector count as two. A volume
+// whose PVC does not exist also fails, because the pods to pause are found
+// through the PVC. A PVC in the Longhorn namespace also fails, because
+// hooks do not run there.
+//
+// Each of these failures is returned as a
+// *snapshothook.PolicyResolutionError that records the reason, the volume,
+// its PVC, and the policies involved. A failed cache read is returned as an
+// ordinary error.
+// The returned object MUST NOT be modified.
+func (s *DataStore) ResolveVolumeHookPolicyForVolume(volume *longhorn.Volume) (*longhorn.VolumeHookPolicy, error) {
+	namespace, pvcName, bound := snapshothook.BoundPVC(volume)
+	if !bound {
+		return nil, &snapshothook.PolicyResolutionError{
+			Reason:  snapshothook.AdmissionFailureNoPVC,
+			Message: fmt.Sprintf("volume %v has no bound PVC, so no volume hook policy can apply to it", volume.Name),
+		}
+	}
+	if namespace == s.namespace {
+		return nil, &snapshothook.PolicyResolutionError{
+			Reason:  snapshothook.AdmissionFailureLonghornNamespace,
+			Message: snapshothook.LonghornNamespaceMessage(s.namespace),
+		}
+	}
+	pvcRef := namespace + "/" + pvcName
+
+	pvc, err := s.GetPersistentVolumeClaimRO(namespace, pvcName)
+	if err != nil {
+		if ErrorIsNotFound(err) {
+			return nil, &snapshothook.PolicyResolutionError{
+				Reason:  snapshothook.AdmissionFailureNoPVC,
+				Message: fmt.Sprintf("PVC %v of volume %v does not exist", pvcRef, volume.Name),
+			}
+		}
+		return nil, errors.Wrapf(err, "failed to get PVC %v of volume %v", pvcRef, volume.Name)
+	}
+
+	policies, err := s.ListVolumeHookPoliciesRO(namespace)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to list volume hook policies in namespace %v", namespace)
+	}
+
+	var matched []*longhorn.VolumeHookPolicy
+	for _, policy := range policies {
+		covers, err := snapshothook.PolicyCoversPVC(policy, pvc)
+		if err != nil {
+			return nil, err
+		}
+		if covers {
+			matched = append(matched, policy)
+		}
+	}
+
+	switch len(matched) {
+	case 0:
+		return nil, &snapshothook.PolicyResolutionError{
+			Reason:  snapshothook.AdmissionFailureNoPolicy,
+			Message: fmt.Sprintf("no volume hook policy in namespace %v matches PVC %v of volume %v", namespace, pvcRef, volume.Name),
+		}
+	case 1:
+		return matched[0], nil
+	}
+	keys := make([]string, 0, len(matched))
+	for _, policy := range matched {
+		keys = append(keys, snapshothook.PolicyNamespacedName(policy))
+	}
+	sort.Strings(keys)
+	return nil, &snapshothook.PolicyResolutionError{
+		Reason:  snapshothook.AdmissionFailureMultiplePolicies,
+		Message: fmt.Sprintf("volume hook policies %v all match PVC %v of volume %v; exactly one must", strings.Join(keys, ", "), pvcRef, volume.Name),
+	}
 }
 
 // CreateRecurringJob creates a Longhorn RecurringJob resource and verifies

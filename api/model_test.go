@@ -185,6 +185,29 @@ func TestRecurringJobSchemaAllowsSettingRetainAge(t *testing.T) {
 	}
 }
 
+// TestHookStatusSchemaPublishesPVCRef guards the hand-restored pointer field:
+// the schema reflector drops pointer fields, so without the explicit entry
+// hookStatuses[].pvcRef would be in every response but absent from the
+// published schema, and a schema-generated client could not represent it.
+func TestHookStatusSchemaPublishesPVCRef(t *testing.T) {
+	schemas := NewSchema()
+	hook, ok := schemas.CheckSchema("hookStatus")
+	if !ok {
+		t.Fatalf("expected hookStatus schema to be registered")
+	}
+
+	pvcRef, ok := hook.CheckField("pvcRef")
+	if !ok {
+		t.Fatalf("expected hookStatus schema to have a pvcRef field")
+	}
+	if pvcRef.Type != "pvcRef" {
+		t.Fatalf("expected pvcRef schema type to be pvcRef, got %q", pvcRef.Type)
+	}
+	if !pvcRef.Nullable {
+		t.Fatalf("expected pvcRef to be nullable: a member has no PVC recorded until its claim")
+	}
+}
+
 // Clients that build requests from the schema drop the fields that are not creatable.
 func TestVolumeSchemaAllowsSettingVolumeAntiAffinity(t *testing.T) {
 	schemas := NewSchema()
@@ -364,5 +387,44 @@ func TestToRecurringJobResourceIncludesRetentionPolicy(t *testing.T) {
 	resource := toRecurringJobResource(recurringJob, nil)
 	if resource.RetentionPolicy != longhorn.RecurringJobRetentionPolicyAgeBased {
 		t.Fatalf("expected retentionPolicy %v, got %v", longhorn.RecurringJobRetentionPolicyAgeBased, resource.RetentionPolicy)
+	}
+}
+
+func TestToBackingImageResourceExposesConditions(t *testing.T) {
+	schemas := NewSchema()
+	backingImage, ok := schemas.CheckSchema("backingImage")
+	if !ok {
+		t.Fatalf("expected backingImage schema to be registered")
+	}
+	conditions, ok := backingImage.CheckField("conditions")
+	if !ok {
+		t.Fatalf("expected backingImage schema to have a conditions field")
+	}
+	if conditions.Type != "map[longhornCondition]" {
+		t.Fatalf("expected conditions schema type map[longhornCondition], got %q", conditions.Type)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/v1/backingimages/bi", nil)
+	urlBuilder, err := rancherapi.NewUrlBuilder(req, &client.Schemas{})
+	if err != nil {
+		t.Fatalf("failed to create API url builder: %v", err)
+	}
+
+	bi := &longhorn.BackingImage{}
+	bi.Name = "bi"
+	bi.Status.Conditions = []longhorn.Condition{{
+		Type:    longhorn.BackingImageConditionTypeFailed,
+		Status:  longhorn.ConditionStatusTrue,
+		Reason:  longhorn.BackingImageConditionReasonDataSource,
+		Message: "download failed",
+	}}
+
+	resource := toBackingImageResource(bi, &rancherapi.ApiContext{UrlBuilder: urlBuilder})
+	failed, ok := resource.Conditions[longhorn.BackingImageConditionTypeFailed]
+	if !ok {
+		t.Fatalf("expected the Failed condition to be exposed, got %v", resource.Conditions)
+	}
+	if failed.Status != longhorn.ConditionStatusTrue || failed.Message != "download failed" {
+		t.Fatalf("unexpected Failed condition %+v", failed)
 	}
 }

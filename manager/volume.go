@@ -10,6 +10,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/client-go/tools/record"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -29,16 +30,18 @@ type VolumeManager struct {
 	ds                        *datastore.DataStore
 	scheduler                 *scheduler.ReplicaScheduler
 	snapshotConcurrentLimiter *controller.SnapshotConcurrentLimiter
+	eventRecorder             record.EventRecorder
 
 	currentNodeID string
 
 	proxyConnCounter util.Counter
 }
 
-func NewVolumeManager(currentNodeID string, ds *datastore.DataStore, proxyConnCounter util.Counter, snapshotConcurrentLimiter *controller.SnapshotConcurrentLimiter) *VolumeManager {
+func NewVolumeManager(currentNodeID string, ds *datastore.DataStore, proxyConnCounter util.Counter, snapshotConcurrentLimiter *controller.SnapshotConcurrentLimiter, eventRecorder record.EventRecorder) *VolumeManager {
 	return &VolumeManager{
-		ds:        ds,
-		scheduler: scheduler.NewReplicaScheduler(ds),
+		ds:            ds,
+		scheduler:     scheduler.NewReplicaScheduler(ds),
+		eventRecorder: eventRecorder,
 
 		currentNodeID: currentNodeID,
 

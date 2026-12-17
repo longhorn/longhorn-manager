@@ -37,6 +37,8 @@ const (
 
 	defaultForceUmountTimeout = 30 * time.Second
 
+	nsmounterPath = "/usr/local/sbin/nsmounter"
+
 	tempTestMountPointValidStatusFile = ".longhorn-volume-mount-point-test.tmp"
 )
 

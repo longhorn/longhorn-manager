@@ -234,6 +234,7 @@ const (
 	LonghornLabelManagedBy                       = "managed-by"
 	LonghornLabelSnapshotForCloningVolume        = "for-cloning-volume"
 	LonghornLabelSnapshotGroup                   = "snapshot-group"
+	LonghornLabelSnapshotGroupHooked             = "snapshot-group-hooked"
 	LonghornLabelSnapshotGroupCSIType            = "snapshot-group-csi-type"
 	LonghornLabelSnapshotGroupUID                = "snapshot-group-uid"
 	LonghornLabelBackingImageDataSource          = "backing-image-data-source"
@@ -322,6 +323,11 @@ const (
 	// the annotation records an outcome the phase does not show, the
 	// controller restores the annotated phase instead of taking new snapshots.
 	SnapshotGroupAnnotationTerminalPhase = "longhorn.io/snapshot-group-terminal-phase"
+	// SnapshotGroupAnnotationTerminalError records why a SnapshotGroup
+	// failed. It is written in the same update as the terminal-phase
+	// annotation, so the reason survives whenever the phase does: a status
+	// write lost to a conflict or a crash, and a restore that strips status.
+	SnapshotGroupAnnotationTerminalError = "longhorn.io/snapshot-group-terminal-error"
 
 	// SnapshotGroupAnnotationBackupsCompleted freezes the outcome of a
 	// bak-type CSI volume group snapshot. The CSI handler stamps it the first
@@ -349,18 +355,46 @@ const (
 	// SystemBackupAnnotationPendingSnapshots lists system-backup snapshots whose
 	// Backup was already released and whose deletion still has to succeed.
 	SystemBackupAnnotationPendingSnapshots = "longhorn.io/system-backup-pending-snapshots"
+	// SnapshotGroupCSITypeBackup is the LonghornLabelSnapshotGroupCSIType
+	// value the CSI driver stamps on a group it backs up after the snapshots;
+	// it matches the CSI driver's "bak" snapshot type.
+	SnapshotGroupCSITypeBackup = "bak"
+
+	// SnapshotGroupCSIParameterHooks and SnapshotGroupCSIParameterDeadlineSeconds
+	// are the VolumeGroupSnapshotClass parameter keys the CSI plugin maps to
+	// spec.hooks and spec.deadlineSeconds.
+	SnapshotGroupCSIParameterHooks           = "hooks"
+	SnapshotGroupCSIParameterDeadlineSeconds = "deadlineSeconds"
 
 	// SnapshotGroupMaxMemberCount caps the members of one SnapshotGroup, which
 	// also keeps the auto-attach of detached member volumes bounded.
 	SnapshotGroupMaxMemberCount = 64
 
-	// SnapshotGroupDefaultDeadlineSeconds is stamped by the mutating webhook
-	// when spec.deadlineSeconds is unset.
+	// SnapshotGroupDefaultDeadlineSeconds is set by the mutating webhook when
+	// spec.deadlineSeconds is omitted or 0. The CRD schema declares no default
+	// because the default depends on whether the group has hooks; this is the
+	// value for groups without hooks.
 	SnapshotGroupDefaultDeadlineSeconds = 300
+	// SnapshotGroupHookedDefaultDeadlineSeconds is the default for a hooked
+	// group. It is shorter than SnapshotGroupDefaultDeadlineSeconds because a
+	// hooked group never waits for auto-attach (admission requires running
+	// pods, so member volumes are already attached), and the deadline also
+	// bounds how long the application stays paused, so failing fast is
+	// preferable to a long freeze.
+	SnapshotGroupHookedDefaultDeadlineSeconds = 60
 	// SnapshotGroupMinDeadlineSeconds and SnapshotGroupMaxDeadlineSeconds
 	// mirror the CRD schema bounds on spec.deadlineSeconds.
 	SnapshotGroupMinDeadlineSeconds = 10
 	SnapshotGroupMaxDeadlineSeconds = 3600
+
+	// Longhorn ships the hook executor's ClusterRole but never binds it. A
+	// namespace admin grants exec access by applying a RoleBinding in the
+	// application namespace that binds the ClusterRole to the executor's
+	// ServiceAccount in the Longhorn namespace. SnapshotGroup admission
+	// checks the grant and prints the manifest when it is missing.
+	HookExecutorClusterRoleName    = "longhorn-hook-executor"
+	HookExecutorRoleBindingName    = "longhorn-hook-executor"
+	HookExecutorServiceAccountName = "longhorn-hook-executor"
 
 	CniNetworkNone           = ""
 	StorageNetworkInterface  = "lhnet1" // Data plane network
@@ -1181,6 +1215,22 @@ func ValidateDataLocalityAndReplicaCount(mode longhorn.DataLocality, count int) 
 	return nil
 }
 
+func ValidateDefaultDataPath(dataEngine longhorn.DataEngineType, path string) error {
+	path = strings.TrimSpace(path)
+	switch dataEngine {
+	case longhorn.DataEngineTypeV1:
+		if IsBlockDevicePathFormat(path) {
+			return fmt.Errorf("path %q for data engine %v must be a directory, not a block device", path, dataEngine)
+		}
+
+	case longhorn.DataEngineTypeV2:
+		if path != "" && !IsBlockDevicePathFormat(path) {
+			return fmt.Errorf("path %q for data engine %v must be empty or a block device (/dev/... or PCI BDF)", path, dataEngine)
+		}
+	}
+	return nil
+}
+
 func ValidateDataLocalityAndAccessMode(locality longhorn.DataLocality, migratable bool, mode longhorn.AccessMode) error {
 	if mode == longhorn.AccessModeReadWriteMany && !migratable && locality == longhorn.DataLocalityStrictLocal {
 		return fmt.Errorf("access mode %v (migratable: %v) is incompatible with data locality %v mode", mode, migratable, longhorn.DataLocalityStrictLocal)
@@ -1545,60 +1595,46 @@ func IsBDF(addr string) bool {
 	return bdfPattern.MatchString(addr)
 }
 
-func IsPotentialBlockDisk(path string) bool {
-	if IsBDF(path) {
-		return true
-	}
-
-	fileInfo, err := os.Stat(path)
-	if err != nil {
-		logrus.WithError(err).Warnf("Failed to get file info for %v", path)
-		return strings.HasPrefix(path, "/dev/")
-	}
-
-	if fileInfo != nil && (fileInfo.Mode()&os.ModeDevice) == os.ModeDevice {
-		return true
-	}
-
-	return false
+func IsBlockDevicePathFormat(path string) bool {
+	return IsBDF(path) || strings.HasPrefix(filepath.Clean(path), "/dev/")
 }
 
-func CreateDefaultDisk(dataPath string, storageReservedPercentage int64) (map[string]longhorn.DiskSpec, error) {
-	if IsPotentialBlockDisk(dataPath) {
-		return map[string]longhorn.DiskSpec{
-			DefaultDiskPrefix + util.RandomID(): {
-				Type:              longhorn.DiskTypeBlock,
-				Path:              dataPath,
-				DiskDriver:        longhorn.DiskDriverAuto,
-				AllowScheduling:   true,
-				EvictionRequested: false,
-				StorageReserved:   0,
-				Tags:              []string{},
-			},
-		}, nil
-	}
-
-	// Currently, we create a filesystem-type disk for any disk path except for that in /dev/
+// CreateDefaultFilesystemDisk prepares a filesystem-type disk at dataPath and returns its name and diskSpec.
+func CreateDefaultFilesystemDisk(dataPath string, storageReservedPercentage int64) (string, longhorn.DiskSpec, error) {
 	if _, err := lhns.CreateDirectory(filepath.Join(dataPath, util.ReplicaDirectory), time.Now()); err != nil {
-		return nil, errors.Wrapf(err, "failed to create filesystem-type disk %v", dataPath)
+		return "", longhorn.DiskSpec{}, errors.Wrapf(err, "failed to create filesystem-type disk %v", dataPath)
 	}
 
 	diskStat, err := lhns.GetDiskStat(dataPath)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to get disk stat for creating default disk %v", dataPath)
+		return "", longhorn.DiskSpec{}, errors.Wrapf(err, "failed to get disk stat for creating default disk %v", dataPath)
 	}
 
-	return map[string]longhorn.DiskSpec{
-		DefaultDiskPrefix + diskStat.DiskID: {
-			Type:              longhorn.DiskTypeFilesystem,
-			Path:              diskStat.Path,
-			DiskDriver:        longhorn.DiskDriverNone,
-			AllowScheduling:   true,
-			EvictionRequested: false,
-			StorageReserved:   diskStat.StorageMaximum * storageReservedPercentage / 100,
-			Tags:              []string{},
-		},
+	diskName := DefaultDiskPrefix + diskStat.DiskID
+	return diskName, longhorn.DiskSpec{
+		Type:              longhorn.DiskTypeFilesystem,
+		Path:              diskStat.Path,
+		DiskDriver:        longhorn.DiskDriverNone,
+		AllowScheduling:   true,
+		EvictionRequested: false,
+		StorageReserved:   diskStat.StorageMaximum * storageReservedPercentage / 100,
+		Tags:              []string{},
 	}, nil
+}
+
+// CreateDefaultBlockDisk returns the name and spec of a block-type disk at
+// dataPath, which is expected to be a block device path (e.g. under /dev/).
+func CreateDefaultBlockDisk(dataPath string) (string, longhorn.DiskSpec) {
+	diskName := DefaultDiskPrefix + util.RandomID()
+	return diskName, longhorn.DiskSpec{
+		Type:              longhorn.DiskTypeBlock,
+		Path:              dataPath,
+		DiskDriver:        longhorn.DiskDriverAuto,
+		AllowScheduling:   true,
+		EvictionRequested: false,
+		StorageReserved:   0,
+		Tags:              []string{},
+	}
 }
 
 type CniNetwork struct {
@@ -1638,6 +1674,51 @@ func CreateCniAnnotationFromSetting(setting *longhorn.Setting, interfaceName str
 		Interface: interfaceName,
 	}
 	return CreateCniAnnotation(endpointNetworks)
+}
+
+// PrepareSettingValue converts legacy single values that cannot be broadcast
+// to every data engine. Call it before GetSettingValidValue.
+func PrepareSettingValue(name SettingName, value string) (string, error) {
+	if name == SettingNameDefaultDataPath {
+		return ConvertDefaultDataPathSingleValue(value)
+	}
+	return value, nil
+}
+
+// ConvertDefaultDataPathSingleValue converts a pre-data-engine-specific
+// default-data-path value into its JSON form. A block device path becomes the
+// V2 path; any other non-empty path becomes the V1 path. Empty paths are kept
+// empty: an empty V1 path means DefaultDiskDataPathV1 when default disks are
+// created, and an empty V2 path means no block-type disk. JSON values are
+// returned as is.
+func ConvertDefaultDataPathSingleValue(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if IsJSONFormat(value) {
+		return value, nil
+	}
+
+	if strings.HasPrefix(value, "{") {
+		return "", fmt.Errorf("invalid JSON value %q for default-data-path", value)
+	}
+
+	v1Path, v2Path := "", ""
+	switch {
+	case value == "":
+	case IsBlockDevicePathFormat(value):
+		v2Path = value
+	default:
+		v1Path = value
+	}
+
+	jsonBytes, err := json.Marshal(map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1: v1Path,
+		longhorn.DataEngineTypeV2: v2Path,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return string(jsonBytes), nil
 }
 
 func BackupStoreRequireCredential(backupType string) bool {
