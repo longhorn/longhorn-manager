@@ -169,8 +169,10 @@ func TestUnmarshalNodeComponentResourceRequirements(t *testing.T) {
 	assert.Equal(t, "4Gi", requirements[NodeComponentInstanceManagerV2].Limits.Memory().String())
 	assert.Nil(t, requirements[NodeComponentInstanceManagerV1])
 
-	// JSON null is not an object.
+	// JSON null is not an object, and trailing tokens are rejected.
 	_, err = UnmarshalNodeComponentResourceRequirements(`null`)
+	require.Error(t, err)
+	_, err = UnmarshalNodeComponentResourceRequirements(`{}{}`)
 	require.Error(t, err)
 
 	// Unknown component.
@@ -208,6 +210,15 @@ func TestUnmarshalNodeComponentResourceRequirements(t *testing.T) {
 	assert.Equal(t, "4", mergedRequirements[NodeComponentInstanceManagerV2].Requests.Cpu().String())
 	assert.Equal(t, "1Gi", mergedRequirements[NodeComponentInstanceManagerV2].Requests.Memory().String())
 	assert.Equal(t, "50m", mergedRequirements[NodeComponentShareManager].Requests.Cpu().String())
+
+	// Null removes keys even when the global value is empty.
+	merged, err = MergeNodeGroupOverride("", `{"instance-manager-v2": {"requests": {"cpu": "2", "memory": null}}}`)
+	require.NoError(t, err)
+	mergedRequirements, err = UnmarshalNodeComponentResourceRequirements(merged)
+	require.NoError(t, err)
+	assert.Equal(t, "2", mergedRequirements[NodeComponentInstanceManagerV2].Requests.Cpu().String())
+	_, hasMemory := mergedRequirements[NodeComponentInstanceManagerV2].Requests[corev1.ResourceMemory]
+	assert.False(t, hasMemory)
 
 	assert.Equal(t, NodeComponentInstanceManagerV1, NodeComponentInstanceManagerKey(longhorn.DataEngineTypeV1))
 	assert.Equal(t, NodeComponentInstanceManagerV2, NodeComponentInstanceManagerKey(longhorn.DataEngineTypeV2))

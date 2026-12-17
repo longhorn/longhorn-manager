@@ -388,9 +388,11 @@ func (s *DataStore) createOrUpdateSetting(name types.SettingName, value string, 
 			}
 
 			setting = &longhorn.Setting{
-				Name:        string(name),
-				Annotations: map[string]string{types.GetLonghornLabelKey(types.ConfigMapResourceVersionKey): defaultSettingCMResourceVersion},
-				Value:       value,
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        string(name),
+					Annotations: map[string]string{types.GetLonghornLabelKey(types.ConfigMapResourceVersionKey): defaultSettingCMResourceVersion},
+				},
+				Value: value,
 			}
 			if nodeGroupOverrides != nil {
 				setting.NodeGroupOverrides = nodeGroupOverrides
@@ -816,27 +818,6 @@ func (s *DataStore) ValidateSetting(name, value string) (err error) {
 				(imu.Status.State == longhorn.InstanceManagerUpgradeStatePending && imu.Status.StartedAt != "") {
 				return errors.Errorf("cannot update %v setting while upgrade is actively in progress for node %v (IMU %v)", name, imu.Spec.NodeID, imu.Name)
 			}
-		}
-	}
-	return nil
-}
-
-// validateDataEngineCoreNumber checks a core number against the nodes it applies to and the CPU
-// mask in effect for them: a positive core number needs the CPU manager static policy on every
-// node, and zero is rejected while the CPU mask is zero.
-func validateDataEngineCoreNumber(coreNum int, dataEngine longhorn.DataEngineType, nodes []*longhorn.Node, cpuMask string) error {
-	switch {
-	case coreNum < 0:
-		return errors.Errorf("CPU core number for data engine %s cannot be negative", dataEngine)
-	case coreNum > 0:
-		for _, node := range nodes {
-			if !strings.EqualFold(string(node.Status.CPUPolicy), string(longhorn.CPUManagerPolicyStatic)) {
-				return errors.Errorf("CPU core number for data engine %s cannot be set to %d when node %v has no CPU manager static policy", dataEngine, coreNum, node.Name)
-			}
-		}
-	case coreNum == 0:
-		if cpuMask == "0" || cpuMask == "0x0" {
-			return errors.Errorf("CPU core number for data engine %s cannot be set to 0 when data engine CPU mask is set to 0", dataEngine)
 		}
 	}
 	return nil
@@ -8585,14 +8566,30 @@ func (s *DataStore) GetSettingValueForNode(sName types.SettingName, nodeName str
 
 // GetSettingValueExistedByDataEngineForNode is the node-aware GetSettingValueExistedByDataEngine.
 func (s *DataStore) GetSettingValueExistedByDataEngineForNode(sName types.SettingName, dataEngine longhorn.DataEngineType, nodeName string) (string, error) {
-	_, value, err := s.getSettingValueForNode(sName, nodeName)
+	definition, value, err := s.getSettingValueForNode(sName, nodeName)
 	if err != nil {
 		return "", err
 	}
-	if value == "" {
-		return "", fmt.Errorf("setting %v is empty", sName)
+	if !definition.DataEngineSpecific {
+		if value == "" {
+			return "", fmt.Errorf("setting %v is empty", sName)
+		}
+		return value, nil
 	}
-	return s.getSettingValueByDataEngineFromValue(sName, dataEngine, value)
+	if !types.IsJSONFormat(definition.Default) {
+		return "", fmt.Errorf("setting %v does not have a JSON-formatted default value", sName)
+	}
+	values, err := types.ParseDataEngineSpecificSetting(definition, value)
+	if err != nil {
+		return "", err
+	}
+	if v, ok := values[dataEngine]; ok {
+		if strValue, ok := v.(string); ok {
+			return strValue, nil
+		}
+		return fmt.Sprintf("%v", v), nil
+	}
+	return "", fmt.Errorf("setting %v does not have a value for data engine %v", sName, dataEngine)
 }
 
 // getSettingAsByDataEngineForNode resolves a setting for a node and returns its typed value
@@ -8760,8 +8757,14 @@ func (s *DataStore) validateDataEngineCoreNumberPerNode(value string, overrides 
 			if err != nil {
 				return err
 			}
-			if err := validateDataEngineCoreNumber(int(coreNumber.(int64)), dataEngine, []*longhorn.Node{node}, mask); err != nil {
-				return errors.Wrapf(err, "node %v", node.Name)
+			coreNum := int(coreNumber.(int64))
+			switch {
+			case coreNum < 0:
+				return errors.Errorf("CPU core number for data engine %s on node %v cannot be negative", dataEngine, node.Name)
+			case coreNum > 0 && !strings.EqualFold(string(node.Status.CPUPolicy), string(longhorn.CPUManagerPolicyStatic)):
+				return errors.Errorf("CPU core number for data engine %s cannot be set to %d when node %v has no CPU manager static policy", dataEngine, coreNum, node.Name)
+			case coreNum == 0 && (mask == "0" || mask == "0x0"):
+				return errors.Errorf("CPU core number for data engine %s on node %v cannot be set to 0 when data engine CPU mask is set to 0", dataEngine, node.Name)
 			}
 		}
 	}

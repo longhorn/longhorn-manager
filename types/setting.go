@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"slices"
@@ -3526,8 +3527,12 @@ func GetSettingValueForNodeGroup(globalValue string, overrides map[string]string
 // A value that is not JSON replaces the global value. Values reach here normalized by the
 // setting mutator, so a data-engine-specific value is already its per-engine map.
 func MergeNodeGroupOverride(globalValue, override string) (string, error) {
-	if IsJSONFormat(globalValue) && IsJSONFormat(override) {
-		merged, err := jsonpatch.MergePatch([]byte(globalValue), []byte(override))
+	if IsJSONFormat(override) && (IsJSONFormat(globalValue) || strings.TrimSpace(globalValue) == "") {
+		base := globalValue
+		if strings.TrimSpace(base) == "" {
+			base = "{}"
+		}
+		merged, err := jsonpatch.MergePatch([]byte(base), []byte(override))
 		return string(merged), err
 	}
 	return override, nil
@@ -3610,6 +3615,9 @@ func UnmarshalNodeComponentResourceRequirements(value string) (NodeComponentReso
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&result); err != nil {
 		return nil, errors.Wrapf(err, "failed to parse node component resource requirements %v", trimmed)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing data in node component resource requirements %v", trimmed)
 	}
 	if result == nil {
 		return nil, fmt.Errorf("node component resource requirements must be a JSON object, got %v", trimmed)
