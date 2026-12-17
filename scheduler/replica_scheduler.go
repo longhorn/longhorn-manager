@@ -1225,7 +1225,7 @@ func (rcs *ReplicaScheduler) isFailedReplicaReusable(r *longhorn.Replica, v *lon
 			if err != nil {
 				logrus.Warnf("failed to GetDiskSchedulingInfo of disk %v on node %v when checking replica %v is reusable: %v", diskName, node.Name, r.Name, err)
 			}
-			if !rcs.isDiskNotFull(schedulingInfo) {
+			if !rcs.IsDiskNotFull(schedulingInfo) {
 				continue
 			}
 		}
@@ -1687,7 +1687,9 @@ func (rcs *ReplicaScheduler) GetReadyNodeForVolumeAttach(volume *longhorn.Volume
 	return rcs.pickPreferredAttachableNodeForVolumeAttach(volume, candidateNodes, preferredNodeID)
 }
 
-func (rcs *ReplicaScheduler) isDiskNotFull(info *DiskSchedulingInfo) bool {
+// IsDiskNotFull reports whether the disk has enough actual free space to retain
+// or reuse an existing replica, independent of the scheduled-space limit.
+func (rcs *ReplicaScheduler) IsDiskNotFull(info *DiskSchedulingInfo) bool {
 	// StorageAvailable = the space can be used by 3rd party or Longhorn system.
 	return info.StorageMaximum > 0 && info.StorageAvailable > 0 &&
 		info.StorageAvailable > int64(float64(info.StorageMaximum)*float64(info.MinimalAvailablePercentage)/100)
