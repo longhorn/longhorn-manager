@@ -35,6 +35,39 @@ import (
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
 
+func getBackingImageListenAddress(family string, port int) string {
+	host := ""
+	switch family {
+	case types.DataEngineIPFamilyIPv4:
+		host = "0.0.0.0"
+	case types.DataEngineIPFamilyIPv6:
+		host = "::"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// isBackingImagePodIPFamilySynced returns true if the --ip-family argument of
+// the named container is the family that the setting selects ("" for
+// default). A pod without the named container has no --ip-family argument.
+func isBackingImagePodIPFamilySynced(pod *corev1.Pod, containerName, desiredFamily string) bool {
+	family, _, err := datastore.GetDataEngineIPFamilyFromPod(pod, containerName)
+	return err == nil && family == desiredFamily
+}
+
+// getBackingImagePodIPs returns the storage IP and the IP of a backing image
+// manager or data source pod that runs with the IP family.
+func getBackingImagePodIPs(ds *datastore.DataStore, pod *corev1.Pod, family string) (storageIP, ip string, err error) {
+	storageIP, err = ds.GetDataEngineIPFromPodByCNISettingForIPFamily(pod, types.SettingNameStorageNetwork, family)
+	if err != nil {
+		return "", "", err
+	}
+	ip, err = ds.GetDataEngineIPFromPodForIPFamily(pod, family)
+	if err != nil {
+		return "", "", err
+	}
+	return storageIP, ip, nil
+}
+
 type BackingImageController struct {
 	*baseController
 
@@ -1704,7 +1737,10 @@ func (bic *BackingImageController) syncV2Copies(bi *longhorn.BackingImage, sourc
 		return errors.Wrapf(err, "failed to get pod for instance manager %v", srcInstanceManager.Name)
 	}
 
-	instanceManagerStorageIP := bic.ds.GetIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
+	instanceManagerStorageIP, err := bic.ds.GetDataEngineIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
+	if err != nil {
+		return err
+	}
 
 	// Create the backing image by syncing the backing image data from the SPDK server inside the instance manager holding the source disk
 	_, err = engineClientProxy.SPDKBackingImageCreate(bi.Name, bi.Status.UUID, v2DiskUUID, bi.Status.Checksum, net.JoinHostPort(instanceManagerStorageIP, strconv.Itoa(engineapi.InstanceManagerSpdkServiceDefaultPort)), sourceV2DiskUUID, uint64(bi.Status.Size))

@@ -461,6 +461,53 @@ const (
 	InstanceManagerSuffixChecksumLength = 32
 )
 
+// GetDataEngineIPFamilyFromSetting returns the IP family that a value of the
+// preferred-data-engine-ip-family setting selects. It removes the leading and
+// trailing spaces, as the setting validation does. The value "default" and an
+// empty value select no family and give an empty string.
+func GetDataEngineIPFamilyFromSetting(value string) string {
+	family := strings.TrimSpace(value)
+	if family == DataEngineIPFamilyDefault {
+		return ""
+	}
+	return family
+}
+
+// ParseDataEngineIPFamilyArgs returns the family of the --ip-family argument
+// ("" without the argument), in the split or the equals form. valid is false
+// for a value that is not ipv4 or ipv6, a missing value, or a duplicate.
+func ParseDataEngineIPFamilyArgs(args []string) (family string, valid bool) {
+	const flag = "--ip-family"
+
+	specified := false
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		switch {
+		case arg == flag:
+			if specified || index+1 >= len(args) {
+				return "", false
+			}
+			specified = true
+			family = args[index+1]
+			index++
+		case strings.HasPrefix(arg, flag+"="):
+			if specified {
+				return "", false
+			}
+			specified = true
+			family = strings.TrimPrefix(arg, flag+"=")
+		default:
+			continue
+		}
+
+		if family != DataEngineIPFamilyIPv4 && family != DataEngineIPFamilyIPv6 {
+			return "", false
+		}
+	}
+
+	return family, true
+}
+
 // SettingsRelatedToVolume should match the items in datastore.GetLabelsForVolumesFollowsGlobalSettings
 //
 //	TODO: May need to add the data locality check

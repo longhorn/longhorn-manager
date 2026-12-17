@@ -7,11 +7,13 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 
 	. "gopkg.in/check.v1"
 
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -356,4 +358,165 @@ func (s *TestSuite) TestEnqueueShareManagerForVolumeAttachment(c *C) {
 
 	smc.enqueueShareManagerForUpdatedVolumeAttachment(newVA(), newVA(sm))
 	expectEnqueue("share manager ticket added", false)
+}
+
+func TestReconcileShareManagerServiceIPFamilyPolicy(t *testing.T) {
+	selectorService := func(policy *corev1.IPFamilyPolicy) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace, UID: "selector-service-uid"},
+			Spec: corev1.ServiceSpec{
+				Type:           corev1.ServiceTypeClusterIP,
+				ClusterIP:      "10.43.0.10",
+				ClusterIPs:     []string{"10.43.0.10"},
+				IPFamilies:     []corev1.IPFamily{corev1.IPv4Protocol},
+				IPFamilyPolicy: policy,
+				Selector:       types.GetShareManagerInstanceLabel(TestVolumeName),
+			},
+		}
+	}
+	headlessService := func(policy *corev1.IPFamilyPolicy) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace, UID: "headless-service-uid"},
+			Spec: corev1.ServiceSpec{
+				Type:           corev1.ServiceTypeClusterIP,
+				ClusterIP:      corev1.ClusterIPNone,
+				ClusterIPs:     []string{corev1.ClusterIPNone},
+				IPFamilyPolicy: policy,
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name             string
+		service          *corev1.Service
+		expectUpdate     bool
+		expectUID        string
+		expectClusterIPs []string
+	}{
+		{
+			name:             "selector service with PreferDualStack is not updated",
+			service:          selectorService(ptr.To(corev1.IPFamilyPolicyPreferDualStack)),
+			expectUpdate:     false,
+			expectUID:        "selector-service-uid",
+			expectClusterIPs: []string{"10.43.0.10"},
+		},
+		{
+			name:             "selector service with SingleStack is updated in place",
+			service:          selectorService(ptr.To(corev1.IPFamilyPolicySingleStack)),
+			expectUpdate:     true,
+			expectUID:        "selector-service-uid",
+			expectClusterIPs: []string{"10.43.0.10"},
+		},
+		{
+			name:             "selector service without a policy is updated in place",
+			service:          selectorService(nil),
+			expectUpdate:     true,
+			expectUID:        "selector-service-uid",
+			expectClusterIPs: []string{"10.43.0.10"},
+		},
+		{
+			name:             "headless service with PreferDualStack is not updated",
+			service:          headlessService(ptr.To(corev1.IPFamilyPolicyPreferDualStack)),
+			expectUpdate:     false,
+			expectUID:        "headless-service-uid",
+			expectClusterIPs: []string{corev1.ClusterIPNone},
+		},
+		{
+			name:             "headless service with SingleStack is updated in place",
+			service:          headlessService(ptr.To(corev1.IPFamilyPolicySingleStack)),
+			expectUpdate:     true,
+			expectUID:        "headless-service-uid",
+			expectClusterIPs: []string{corev1.ClusterIPNone},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset(tc.service.DeepCopy()) // nolint: staticcheck
+			lhClient := lhfake.NewClientset()
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, apiextensionsfake.NewSimpleClientset(), informerFactories)
+			smc := &ShareManagerController{ds: ds}
+			kubeClient.ClearActions()
+			input := tc.service.DeepCopy()
+
+			reconciled, err := smc.reconcileShareManagerServiceIPFamilyPolicy(tc.service)
+			require.NoError(t, err)
+			require.Equal(t, input, tc.service, "the cached service must not change")
+
+			updates := 0
+			for _, action := range kubeClient.Actions() {
+				if action.GetVerb() == "update" && action.GetResource().Resource == "services" {
+					updates++
+				}
+			}
+			if tc.expectUpdate {
+				require.Equal(t, 1, updates)
+			} else {
+				require.Equal(t, 0, updates)
+				require.Same(t, tc.service, reconciled)
+			}
+			stored, err := kubeClient.CoreV1().Services(TestNamespace).Get(t.Context(), TestVolumeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, corev1.IPFamilyPolicyPreferDualStack, *stored.Spec.IPFamilyPolicy)
+			require.Equal(t, tc.expectUID, string(stored.UID))
+			require.Equal(t, tc.expectClusterIPs, stored.Spec.ClusterIPs)
+			require.Equal(t, tc.expectClusterIPs[0], stored.Spec.ClusterIP)
+		})
+	}
+}
+
+func TestCreateServiceAndEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		existing        *corev1.Service
+		endpointNetwork string
+		expectHeadless  bool
+		expectUID       string
+	}{
+		{name: "new selector service prefers dual stack", endpointNetwork: ""},
+		{name: "new headless service prefers dual stack", endpointNetwork: "kube-system/rwx-net", expectHeadless: true},
+		{
+			name: "existing single stack service is updated in place",
+			existing: &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace, UID: "existing-service-uid"},
+				Spec: corev1.ServiceSpec{
+					Type:           corev1.ServiceTypeClusterIP,
+					ClusterIP:      "10.43.0.10",
+					IPFamilyPolicy: ptr.To(corev1.IPFamilyPolicySingleStack),
+					Selector:       types.GetShareManagerInstanceLabel(TestVolumeName),
+				},
+			},
+			expectUID: "existing-service-uid",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset() // nolint: staticcheck
+			lhClient := lhfake.NewClientset()
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, apiextensionsfake.NewSimpleClientset(), informerFactories)
+			require.NoError(t, ds.SettingInformer.GetStore().Add(newSetting(string(types.SettingNameEndpointNetworkForRWXVolume), tc.endpointNetwork)))
+			if tc.existing != nil {
+				_, err := kubeClient.CoreV1().Services(TestNamespace).Create(t.Context(), tc.existing, metav1.CreateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, ds.ServiceInformer.GetStore().Add(tc.existing))
+			}
+			smc := &ShareManagerController{baseController: newBaseController("test", logrus.New()), ds: ds, namespace: TestNamespace}
+			t.Cleanup(smc.queue.ShutDown)
+			sm := &longhorn.ShareManager{ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace}}
+
+			require.NoError(t, smc.createServiceAndEndpoint(sm))
+
+			stored, err := kubeClient.CoreV1().Services(TestNamespace).Get(t.Context(), TestVolumeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, corev1.IPFamilyPolicyPreferDualStack, *stored.Spec.IPFamilyPolicy)
+			if tc.expectUID != "" {
+				require.Equal(t, tc.expectUID, string(stored.UID))
+				require.Equal(t, "10.43.0.10", stored.Spec.ClusterIP)
+			}
+			if tc.expectHeadless {
+				require.Equal(t, corev1.ClusterIPNone, stored.Spec.ClusterIP)
+				require.Empty(t, stored.Spec.Selector)
+			} else {
+				require.Equal(t, types.GetShareManagerInstanceLabel(TestVolumeName), stored.Spec.Selector)
+			}
+		})
+	}
 }

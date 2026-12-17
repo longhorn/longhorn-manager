@@ -180,6 +180,20 @@ func NewBackingImageManagerController(
 		return nil, err
 	}
 	c.cacheSyncs = append(c.cacheSyncs, ds.PodInformer.HasSynced)
+	if _, err = ds.SettingInformer.AddEventHandlerWithResyncPeriod(cache.FilteringResourceEventHandler{
+		FilterFunc: func(obj any) bool {
+			setting, ok := obj.(*longhorn.Setting)
+			return ok && setting.Name == string(types.SettingNamePreferredDataEngineIPFamily)
+		},
+		Handler: cache.ResourceEventHandlerFuncs{
+			AddFunc:    c.enqueueForPreferredDataEngineIPFamilySetting,
+			UpdateFunc: func(old, cur any) { c.enqueueForPreferredDataEngineIPFamilySetting(cur) },
+			DeleteFunc: c.enqueueForPreferredDataEngineIPFamilySetting,
+		},
+	}, 0); err != nil {
+		return nil, err
+	}
+	c.cacheSyncs = append(c.cacheSyncs, ds.SettingInformer.HasSynced)
 
 	return c, nil
 }
@@ -512,6 +526,14 @@ func (c *BackingImageManagerController) syncBackingImageManagerPod(bim *longhorn
 				"Backing Image Manager pod start timestamp %v does not match disk Ready transition timestamp %v; transitioning to %v", podStartedAt, diskReadyAt, longhorn.BackingImageManagerStateError)
 			bim.Status.CurrentState = longhorn.BackingImageManagerStateError
 		}
+	} else if ipFamily, err := c.ds.GetSettingDataEngineIPFamily(); err != nil {
+		return err
+	} else if !isBackingImagePodIPFamilySynced(pod, BackingImageManagerPodContainerName, ipFamily) {
+		if bim.Status.CurrentState != longhorn.BackingImageManagerStateError {
+			log.Warnf("Pod IP family arguments do not match the %v setting, will update to state %v", types.SettingNamePreferredDataEngineIPFamily, longhorn.BackingImageManagerStateError)
+			c.eventRecorder.Eventf(bim, corev1.EventTypeWarning, constant.EventReasonUpdate, "Pod IP family arguments do not match the %v setting, will update to state %v", types.SettingNamePreferredDataEngineIPFamily, longhorn.BackingImageManagerStateError)
+			bim.Status.CurrentState = longhorn.BackingImageManagerStateError
+		}
 	} else {
 		switch pod.Status.Phase {
 		case corev1.PodPending:
@@ -542,13 +564,20 @@ func (c *BackingImageManagerController) syncBackingImageManagerPod(bim *longhorn
 			}
 
 			if bim.Status.CurrentState == longhorn.BackingImageManagerStateRunning {
-				storageIP := c.ds.GetIPFromPodByCNISetting(pod, types.SettingNameStorageNetwork)
-				if bim.Status.StorageIP != storageIP {
-					bim.Status.StorageIP = storageIP
-					log.Warnf("Inconsistent storage IP from pod %v, update backing image status storage IP %v", pod.Name, bim.Status.StorageIP)
-				}
+				// The family of the pod is the setting, as checked above.
+				storageIP, ip, err := getBackingImagePodIPs(c.ds, pod, ipFamily)
+				if err != nil {
+					log.WithError(err).Errorf("Failed to get the addresses of pod %v, will update to state %v", pod.Name, longhorn.BackingImageManagerStateError)
+					c.eventRecorder.Eventf(bim, corev1.EventTypeWarning, constant.EventReasonUpdate, "Failed to get the addresses of pod %v, will update to state %v: %v", pod.Name, longhorn.BackingImageManagerStateError, err)
+					bim.Status.CurrentState = longhorn.BackingImageManagerStateError
+				} else {
+					if bim.Status.StorageIP != storageIP {
+						bim.Status.StorageIP = storageIP
+						log.Warnf("Inconsistent storage IP from pod %v, update backing image status storage IP %v", pod.Name, bim.Status.StorageIP)
+					}
 
-				bim.Status.IP = pod.Status.PodIP
+					bim.Status.IP = ip
+				}
 			}
 		default:
 			log.Errorf("Unexpected pod phase %v, will update backing image manager to state %v", pod.Status.Phase, longhorn.BackingImageManagerStateError)
@@ -928,6 +957,18 @@ func (c *BackingImageManagerController) generateBackingImageManagerPodManifest(b
 		return nil, err
 	}
 
+	dataEngineIPFamily, err := c.ds.GetSettingDataEngineIPFamily()
+	if err != nil {
+		return nil, err
+	}
+	command := []string{
+		"backing-image-manager", "--debug",
+		"daemon",
+		"--listen", getBackingImageListenAddress(dataEngineIPFamily, engineapi.BackingImageManagerDefaultPort),
+		"--sync-listen", getBackingImageListenAddress(dataEngineIPFamily, engineapi.BackingImageSyncServerDefaultPort),
+	}
+	command = appendIPFamilyArgs(command, dataEngineIPFamily)
+
 	privileged := true
 	podSpec := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -950,12 +991,7 @@ func (c *BackingImageManagerController) generateBackingImageManagerPodManifest(b
 					Name:            BackingImageManagerPodContainerName,
 					Image:           bim.Spec.Image,
 					ImagePullPolicy: imagePullPolicy,
-					Command: []string{
-						"backing-image-manager", "--debug",
-						"daemon",
-						"--listen", fmt.Sprintf(":%d", engineapi.BackingImageManagerDefaultPort),
-						"--sync-listen", fmt.Sprintf(":%d", engineapi.BackingImageSyncServerDefaultPort),
-					},
+					Command:         command,
 					ReadinessProbe: &corev1.Probe{
 						ProbeHandler: corev1.ProbeHandler{
 							TCPSocket: &corev1.TCPSocketAction{
@@ -1023,6 +1059,17 @@ func (c *BackingImageManagerController) generateBackingImageManagerPodManifest(b
 
 	types.AddGoCoverDirToPod(podSpec)
 	return podSpec, nil
+}
+
+func (c *BackingImageManagerController) enqueueForPreferredDataEngineIPFamilySetting(any) {
+	bims, err := c.ds.ListBackingImageManagersRO()
+	if err != nil {
+		utilruntime.HandleError(fmt.Errorf("failed to list backing image managers for preferred-data-engine-ip-family update: %v", err))
+		return
+	}
+	for _, bim := range bims {
+		c.enqueueBackingImageManager(bim)
+	}
 }
 
 func (c *BackingImageManagerController) enqueueBackingImageManager(backingImageManager interface{}) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	patchtypes "k8s.io/apimachinery/pkg/types"
+
+	commonnet "github.com/longhorn/go-common-libs/net"
 
 	"github.com/longhorn/longhorn-manager/types"
 
@@ -1208,6 +1211,160 @@ func NewPVCManifest(size int64, pvName, ns, pvcName, storageClassName string, ac
 			VolumeName:       pvName,
 		},
 	}
+}
+
+const dataEngineContainerName = "instance-manager"
+
+// GetDataEngineIPFamilyFromPod returns the --ip-family value of the named
+// container ("" without the argument), and found=false if the pod has no such
+// container. An incorrect argument gives an invalid-state error.
+func GetDataEngineIPFamilyFromPod(pod *corev1.Pod, containerName string) (family string, found bool, err error) {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != containerName {
+			continue
+		}
+		args := make([]string, 0, len(container.Command)+len(container.Args))
+		args = append(args, container.Command...)
+		args = append(args, container.Args...)
+		family, valid := types.ParseDataEngineIPFamilyArgs(args)
+		if !valid {
+			return "", true, &types.ErrorInvalidState{
+				Reason: fmt.Sprintf("invalid IP family arguments in container %s of pod %s/%s",
+					containerName, pod.Namespace, pod.Name),
+			}
+		}
+		return family, true, nil
+	}
+	return "", false, nil
+}
+
+func getDataEngineIPFamilyPodError(pod *corev1.Pod, family string) error {
+	return &types.ErrorInvalidState{
+		Reason: fmt.Sprintf("pod %s/%s cannot provide an address in family %s",
+			pod.Namespace, pod.Name, family),
+	}
+}
+
+func getDataEngineIPFamilyNilPodError() error {
+	return &types.ErrorInvalidState{
+		Reason: fmt.Sprintf("pod is nil, cannot find container %s", dataEngineContainerName),
+	}
+}
+
+// selectDataEngineIPForFamily returns the first address of ips that is usable
+// in the family.
+func selectDataEngineIPForFamily(ips []string, family string) (string, bool) {
+	for _, ip := range ips {
+		if commonnet.IsUsableIPForFamily(net.ParseIP(ip), commonnet.IPFamily(family)) {
+			return ip, true
+		}
+	}
+	return "", false
+}
+
+// GetDataEngineIPFromPodForIPFamily returns the first usable Pod IP of an
+// explicit family, or an invalid-state error if there is none. Without a family
+// ("" or "default"), it returns the primary Pod IP.
+func (s *DataStore) GetDataEngineIPFromPodForIPFamily(pod *corev1.Pod, family string) (string, error) {
+	family = types.GetDataEngineIPFamilyFromSetting(family)
+	if pod == nil {
+		return "", getDataEngineIPFamilyNilPodError()
+	}
+	if family == "" {
+		return pod.Status.PodIP, nil
+	}
+
+	if family != types.DataEngineIPFamilyIPv4 && family != types.DataEngineIPFamilyIPv6 {
+		return "", fmt.Errorf("invalid data engine IP family %q", family)
+	}
+
+	podIPs := make([]string, 0, len(pod.Status.PodIPs))
+	for _, podIP := range pod.Status.PodIPs {
+		podIPs = append(podIPs, podIP.IP)
+	}
+	if len(podIPs) == 0 && pod.Status.PodIP != "" {
+		podIPs = append(podIPs, pod.Status.PodIP)
+	}
+	if ip, ok := selectDataEngineIPForFamily(podIPs, family); ok {
+		return ip, nil
+	}
+	return "", getDataEngineIPFamilyPodError(pod, family)
+}
+
+// GetDataEngineIPFromPodByCNISettingForIPFamily returns the first usable
+// address of an explicit family on the storage network (or of the Pod without a
+// storage network), or an invalid-state error if there is none. Without a
+// family ("" or "default"), it returns GetIPFromPodByCNISetting, which falls
+// back to the primary Pod IP.
+func (s *DataStore) GetDataEngineIPFromPodByCNISettingForIPFamily(pod *corev1.Pod, settingName types.SettingName, family string) (string, error) {
+	family = types.GetDataEngineIPFamilyFromSetting(family)
+	if pod == nil {
+		return "", getDataEngineIPFamilyNilPodError()
+	}
+	if family == "" {
+		return s.GetIPFromPodByCNISetting(pod, settingName), nil
+	}
+
+	if family != types.DataEngineIPFamilyIPv4 && family != types.DataEngineIPFamilyIPv6 {
+		return "", fmt.Errorf("invalid data engine IP family %q", family)
+	}
+
+	setting, err := s.GetSettingWithAutoFillingRO(settingName)
+	if err != nil {
+		return "", err
+	}
+	if setting.Value == types.CniNetworkNone {
+		return s.GetDataEngineIPFromPodForIPFamily(pod, family)
+	}
+
+	reason := fmt.Sprintf("storage network %s cannot provide an address in family %s for pod %s/%s",
+		setting.Value, family, pod.Namespace, pod.Name)
+	ips, err := getOrderedCNIIPsFromPodByNetwork(pod, setting.Value)
+	if err != nil {
+		return "", &types.ErrorInvalidState{Reason: fmt.Sprintf("%s: %v", reason, err)}
+	}
+	if ip, ok := selectDataEngineIPForFamily(ips, family); ok {
+		return ip, nil
+	}
+	return "", &types.ErrorInvalidState{Reason: reason}
+}
+
+func getOrderedCNIIPsFromPodByNetwork(pod *corev1.Pod, network string) ([]string, error) {
+	status, ok := pod.Annotations[string(types.CNIAnnotationNetworkStatus)]
+	if !ok {
+		status, ok = pod.Annotations[string(types.CNIAnnotationNetworksStatus)]
+		if !ok {
+			return nil, fmt.Errorf("missing CNI network status annotation")
+		}
+	}
+
+	var networks []types.CniNetwork
+	if err := json.Unmarshal([]byte(status), &networks); err != nil {
+		return nil, err
+	}
+
+	for _, cniNetwork := range networks {
+		if cniNetwork.Name != network {
+			continue
+		}
+		return append([]string(nil), cniNetwork.IPs...), nil
+	}
+	return nil, fmt.Errorf("network %s not found in CNI network status", network)
+}
+
+// GetDataEngineIPFromPodByCNISetting returns the storage network IP or the Pod
+// IP of an instance manager Pod, for the family of the --ip-family argument of
+// its instance-manager container. A Pod without that container or without the
+// argument uses the selection of GetIPFromPodByCNISetting.
+func (s *DataStore) GetDataEngineIPFromPodByCNISetting(pod *corev1.Pod, settingName types.SettingName) (string, error) {
+	if pod == nil {
+		return "", getDataEngineIPFamilyNilPodError()
+	}
+	family, _, err := GetDataEngineIPFamilyFromPod(pod, dataEngineContainerName)
+	if err != nil {
+		return "", err
+	}
+	return s.GetDataEngineIPFromPodByCNISettingForIPFamily(pod, settingName, family)
 }
 
 // GetIPFromPodByCNISetting returns the given pod network-status IP of the name matching the setting value.

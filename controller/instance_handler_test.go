@@ -1119,3 +1119,48 @@ func (s *TestSuite) TestReconcileInstanceStateKeepsSalvageRequestedWhenReapingSt
 	c.Assert(registry.calls, DeepEquals, []string{"delete", "create"})
 	c.Assert(engine.Status.SalvageExecuted, Equals, true)
 }
+
+func (s *TestSuite) TestSyncStatusWithInstanceManager(c *C) {
+	tests := map[string]struct {
+		state           longhorn.InstanceState
+		initialIP       string
+		expectedState   longhorn.InstanceState
+		expectedIP      string
+		expectedStorage string
+	}{
+		"running engine keeps its storage IP when the IP family has no address": {
+			state:           longhorn.InstanceStateRunning,
+			initialIP:       TestIP2,
+			expectedState:   longhorn.InstanceStateRunning,
+			expectedIP:      TestIP2,
+			expectedStorage: TestIP2,
+		},
+		"suspended engine keeps its storage IP when the IP family has no address": {
+			state:           longhorn.InstanceStateSuspended,
+			initialIP:       TestIP2,
+			expectedState:   longhorn.InstanceStateSuspended,
+			expectedIP:      TestIP2,
+			expectedStorage: TestIP2,
+		},
+	}
+	for name, tc := range tests {
+		c.Logf("testing %v", name)
+		f := newV2ImageSyncTest(c)
+		// The pod has only an IPv4 address, but the instance manager runs with IPv6.
+		f.im.Status.IPFamily = types.DataEngineIPFamilyIPv6
+		f.seed(c)
+		h := NewInstanceHandler(f.vc.ds, &MockInstanceManagerHandler{}, record.NewFakeRecorder(100))
+		instanceName, spec, status := f.engine.Name, &f.engine.Spec.InstanceSpec, &f.engine.Status.InstanceStatus
+		log := getLoggerForEngine(f.vc.logger, f.engine)
+		status.CurrentState = longhorn.InstanceStateStarting
+		status.IP = tc.initialIP
+		status.StorageIP = tc.initialIP
+		instances := map[string]longhorn.InstanceProcess{
+			instanceName: {Status: longhorn.InstanceProcessStatus{State: tc.state}},
+		}
+		h.syncStatusWithInstanceManager(log, f.im, instanceName, spec, status, instances)
+		c.Assert(status.CurrentState, Equals, tc.expectedState)
+		c.Assert(status.IP, Equals, tc.expectedIP)
+		c.Assert(status.StorageIP, Equals, tc.expectedStorage)
+	}
+}

@@ -143,6 +143,7 @@ const (
 	SettingNameOrphanResourceAutoDeletion                               = SettingName("orphan-resource-auto-deletion")
 	SettingNameOrphanResourceAutoDeletionGracePeriod                    = SettingName("orphan-resource-auto-deletion-grace-period")
 	SettingNameStorageNetwork                                           = SettingName("storage-network")
+	SettingNamePreferredDataEngineIPFamily                              = SettingName("preferred-data-engine-ip-family")
 	SettingNameEndpointNetworkForRWXVolume                              = SettingName("endpoint-network-for-rwx-volume")
 	SettingNameFailedBackupTTL                                          = SettingName("failed-backup-ttl")
 	SettingNameRecurringSuccessfulJobsHistoryLimit                      = SettingName("recurring-successful-jobs-history-limit")
@@ -223,6 +224,11 @@ const (
 	SettingNameV2DataEngineFastReplicaRebuilding        = SettingName("v2-data-engine-fast-replica-rebuilding")
 	SettingNameV2DataEngineSnapshotDataIntegrity        = SettingName("v2-data-engine-snapshot-data-integrity")
 )
+const (
+	DataEngineIPFamilyDefault = "default"
+	DataEngineIPFamilyIPv4    = "ipv4"
+	DataEngineIPFamilyIPv6    = "ipv6"
+)
 
 var (
 	SettingNameList = []SettingName{
@@ -283,6 +289,7 @@ var (
 		SettingNameOrphanResourceAutoDeletion,
 		SettingNameOrphanResourceAutoDeletionGracePeriod,
 		SettingNameStorageNetwork,
+		SettingNamePreferredDataEngineIPFamily,
 		SettingNameEndpointNetworkForRWXVolume,
 		SettingNameFailedBackupTTL,
 		SettingNameRecurringSuccessfulJobsHistoryLimit,
@@ -460,6 +467,7 @@ var (
 		SettingNameOrphanResourceAutoDeletion:                               SettingDefinitionOrphanResourceAutoDeletion,
 		SettingNameOrphanResourceAutoDeletionGracePeriod:                    SettingDefinitionOrphanResourceAutoDeletionGracePeriod,
 		SettingNameStorageNetwork:                                           SettingDefinitionStorageNetwork,
+		SettingNamePreferredDataEngineIPFamily:                              SettingDefinitionPreferredDataEngineIPFamily,
 		SettingNameEndpointNetworkForRWXVolume:                              SettingDefinitionEndpointNetworkForRWXVolume,
 		SettingNameFailedBackupTTL:                                          SettingDefinitionFailedBackupTTL,
 		SettingNameRecurringSuccessfulJobsHistoryLimit:                      SettingDefinitionRecurringSuccessfulJobsHistoryLimit,
@@ -1432,6 +1440,21 @@ var (
 		ReadOnly:           false,
 		DataEngineSpecific: false,
 		Default:            CniNetworkNone,
+	}
+	SettingDefinitionPreferredDataEngineIPFamily = SettingDefinition{
+		DisplayName: "Preferred Data Engine IP Family",
+		Description: "Selects the preferred IP family for data-engine and backing-image management traffic. Use 'default' to preserve legacy node-default address selection. Changing this setting requires all volumes to be detached. Instance Manager and Backing Image Manager pods restart to apply it. New Backing Image Data Source pods use the new family, and running Backing Image Data Source pods continue with their current family until they finish. For data traffic, an explicit 'ipv4' or 'ipv6' selection is strict: Longhorn does not use an address of the other family or of another network. A configured storage network must provide the selected family. If it does not, the address resolution fails: an engine does not start, a Backing Image Manager goes to the error state, and Longhorn logs the error and does not set a new storage address for the instance. For this setting, the SettingSynced condition of an Instance Manager compares the IP family argument of its pod with the setting value; it does not check that the address is available.",
+		Category:    SettingCategoryDangerZone,
+		Type:        SettingTypeString,
+		Required:    false,
+		ReadOnly:    false,
+		Default:     DataEngineIPFamilyDefault,
+		Choices: []any{
+			DataEngineIPFamilyDefault,
+			DataEngineIPFamilyIPv4,
+			DataEngineIPFamilyIPv6,
+		},
+		DataEngineSpecific: false,
 	}
 
 	SettingDefinitionEndpointNetworkForRWXVolume = SettingDefinition{
