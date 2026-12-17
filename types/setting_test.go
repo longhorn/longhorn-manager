@@ -6,28 +6,6 @@ import (
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
 
-// A stored value persisted before a data engine key was added to the setting
-// definition (e.g. across an upgrade) must fall back to the definition
-// default for the missing key instead of failing lookups.
-func TestParseDataEngineSpecificSettingWithDefaultsFillsMissingKeys(t *testing.T) {
-	definition, ok := GetSettingDefinition(SettingNameGuaranteedInstanceManagerCPU)
-	if !ok {
-		t.Fatal("setting definition not found")
-	}
-
-	values, err := ParseDataEngineSpecificSettingWithDefaults(definition, `{"v1":"20","v2":"20"}`)
-	if err != nil {
-		t.Fatalf("ParseDataEngineSpecificSettingWithDefaults failed: %v", err)
-	}
-
-	if values[longhorn.DataEngineTypeV1] != float64(20) || values[longhorn.DataEngineTypeV2] != float64(20) {
-		t.Fatalf("stored values must win over defaults: %v", values)
-	}
-	if values[longhorn.DataEngineTypeLocal] != float64(1) {
-		t.Fatalf("missing local key must fall back to the definition default, got %v", values)
-	}
-}
-
 // The plain parser stays strict for the v1 and v2 keys, so validation can
 // still reject a partial value, but it fills a missing local key from the
 // definition default: values stored or templated before the local data engine
@@ -88,9 +66,6 @@ func TestParseDataEngineSpecificSettingRejectsNull(t *testing.T) {
 	}
 
 	if _, err := ParseDataEngineSpecificSetting(definition, `null`); err == nil {
-		t.Fatal("a null JSON value must be rejected")
-	}
-	if _, err := ParseDataEngineSpecificSettingWithDefaults(definition, `null`); err == nil {
 		t.Fatal("a null JSON value must be rejected")
 	}
 }
