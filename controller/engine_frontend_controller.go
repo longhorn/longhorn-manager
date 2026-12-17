@@ -541,10 +541,13 @@ func (efc *EngineFrontendController) syncEngineFrontend(key string) (err error) 
 		}
 	} else if efc.isMonitoring(ef) &&
 		ef.Status.CurrentState != longhorn.InstanceStateSuspended &&
-		(ef.Status.CurrentState != longhorn.InstanceStateStarting || !ef.Status.Started) {
-		// A suspended frontend, or a started frontend that a restarted
-		// instance manager recovers, keeps its device, so keep its status
-		// and monitor. The monitor skips polling until it is running again.
+		(ef.Status.CurrentState != longhorn.InstanceStateStarting || !ef.Status.Started) &&
+		!datastore.IsEngineFrontendAwaitingInitiatorOnlyInstanceManager(ef) {
+		// A suspended frontend, a started frontend that a restarted
+		// instance manager recovers, or a frontend waiting for its
+		// initiator-only instance manager, keeps its device, so keep its
+		// status and monitor. The monitor skips polling until it is running
+		// again.
 		efc.resetAndStopMonitoring(ef)
 	}
 

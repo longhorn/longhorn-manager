@@ -2425,6 +2425,13 @@ func (s *DataStore) ResetMonitoringEngineFrontendStatus(ef *longhorn.EngineFront
 	return ret, nil
 }
 
+// IsEngineFrontendAwaitingInitiatorOnlyInstanceManager returns true if the engine frontend is unknown
+// because its initiator-only instance manager is away, not because its node is down.
+func IsEngineFrontendAwaitingInitiatorOnlyInstanceManager(ef *longhorn.EngineFrontend) bool {
+	return ef.Spec.DesireState == longhorn.InstanceStateRunning && ef.Status.CurrentState == longhorn.InstanceStateUnknown &&
+		types.GetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager).Status == longhorn.ConditionStatusTrue
+}
+
 // DeleteEngineFrontend won't result in immediately deletion since finalizer was set by default
 func (s *DataStore) DeleteEngineFrontend(name string) error {
 	return s.lhClient.LonghornV1beta2().EngineFrontends(s.namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})

@@ -2609,12 +2609,26 @@ func setupSwitchoverTestInfra(c *C) (
 	replica *longhorn.Replica,
 	ef *longhorn.EngineFrontend,
 ) {
+	vc, lhClient, engineIndexer, v, currentEngine, migrationEngine, replica, ef, _ = setupSwitchoverTestInfraWithInformers(c)
+	return
+}
+
+func setupSwitchoverTestInfraWithInformers(c *C) (
+	vc *VolumeController,
+	lhClient *lhfake.Clientset,
+	engineIndexer cache.Indexer,
+	v *longhorn.Volume,
+	currentEngine, migrationEngine *longhorn.Engine,
+	replica *longhorn.Replica,
+	ef *longhorn.EngineFrontend,
+	informerFactories *util.InformerFactories,
+) {
 	datastore.SkipListerCheck = true
 
 	kubeClient := fake.NewSimpleClientset()
 	lhClient = lhfake.NewSimpleClientset() // nolint: staticcheck
 	extensionsClient := apiextensionsfake.NewSimpleClientset()
-	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	informerFactories = util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
 	engineIndexer = informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
 
 	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
@@ -4499,6 +4513,91 @@ func (s *TestSuite) TestLocalUnknownInstanceKeepsAttachedVolumeIntact(c *C) {
 	c.Assert(r.Spec.DesireState, Equals, longhorn.InstanceStateRunning)
 }
 
+func (s *TestSuite) TestUnknownInitiatorOnlyEngineFrontendKeepsAttachedVolumeIntact(c *C) {
+	const staleTargetIP = "10.0.0.99"
+
+	for name, initiatorOnly := range map[string]bool{"initiator-only": true, "full": false} {
+		c.Logf("testing %v", name)
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+		c.Assert(err, IsNil)
+
+		v := newVolume(TestVolumeName, 1)
+		v.Spec.DataEngine = longhorn.DataEngineTypeV2
+		v.Spec.NodeID = TestNode1
+		v.Spec.EngineNodeID = TestNode2
+		v.Status.CurrentNodeID = TestNode1
+		v.Status.State = longhorn.VolumeStateAttached
+		v.Status.Robustness = longhorn.VolumeRobustnessHealthy
+
+		e := newEngineForVolume(v)
+		e.Spec.DataEngine = longhorn.DataEngineTypeV2
+		e.Spec.NodeID = TestNode2
+		e.Spec.DesireState = longhorn.InstanceStateRunning
+		e.Status.CurrentState = longhorn.InstanceStateRunning
+		e.Status.IP = TestIP2
+		e.Status.StorageIP = TestIP2
+		e.Status.Port = TestPort1
+
+		im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateStarting, TestOwnerID1, TestNode1, TestIP1,
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Status.DataEngineStatus.V2.InitiatorOnly = initiatorOnly
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+
+		ef := newEngineFrontendForVolume(v, e.Name, TestNode1, "")
+		ef.Spec.DesireState = longhorn.InstanceStateRunning
+		ef.Spec.TargetIP = staleTargetIP
+		ef.Spec.TargetPort = TestPort1
+		ef.Status.CurrentState = longhorn.InstanceStateUnknown
+		ef.Status.InstanceManagerName = im.Name
+		if initiatorOnly {
+			ef.Status.Conditions = types.SetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager, longhorn.ConditionStatusTrue, "", "")
+		}
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineFrontends().Informer().GetIndexer().Add(ef), IsNil)
+
+		r := newReplicaForVolume(v, e, TestNode2, TestDiskID1)
+		r.Spec.DataEngine = longhorn.DataEngineTypeV2
+		r.Spec.DesireState = longhorn.InstanceStateRunning
+		r.Spec.HealthyAt = getTestNow()
+		r.Status.CurrentState = longhorn.InstanceStateRunning
+		r.Status.IP = TestIP2
+		r.Status.StorageIP = TestIP2
+		r.Status.Port = TestPort1
+
+		lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+		c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")), IsNil)
+		c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusTrue, "")), IsNil)
+		storageIM := newInstanceManager("instance-manager-storage", longhorn.InstanceManagerStateRunning, TestOwnerID1, TestNode2, TestIP2,
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		c.Assert(lhInformers.InstanceManagers().Informer().GetIndexer().Add(storageIM), IsNil)
+		r.Status.InstanceManagerName = storageIM.Name
+
+		e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{r.Name: longhorn.ReplicaModeRW}
+
+		es := map[string]*longhorn.Engine{e.Name: e}
+		rs := map[string]*longhorn.Replica{r.Name: r}
+		efs := map[string]*longhorn.EngineFrontend{ef.Name: ef}
+
+		err = vc.ReconcileEngineReplicaState(v, es, rs)
+		c.Assert(err, IsNil)
+		if initiatorOnly {
+			c.Assert(v.Status.Robustness, Equals, longhorn.VolumeRobustnessUnknown)
+		} else {
+			c.Assert(v.Status.Robustness, Equals, longhorn.VolumeRobustnessHealthy)
+		}
+
+		err = vc.reconcileAttachDetachStateMachine(v, e, rs, efs, false, logrus.WithField("volume", v.Name))
+		c.Assert(err, IsNil)
+		c.Assert(v.Status.State, Equals, longhorn.VolumeStateAttached)
+		c.Assert(v.Status.CurrentNodeID, Equals, TestNode1)
+		c.Assert(ef.Spec.TargetIP, Equals, TestIP2)
+	}
+}
+
 func (s *TestSuite) TestLocalVolumeNeverReplacesOrEvictsReplica(c *C) {
 	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
 	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
@@ -6258,5 +6357,156 @@ func TestReconcileShareManagerStateReportsEndpointNetwork(t *testing.T) {
 			require.Equal(t, tc.expectedStatus, condition.Status)
 			require.Equal(t, tc.expectedReason, condition.Reason)
 		})
+	}
+}
+
+func addInitiatorOnlyInstanceManagerForTest(c *C, informerFactories *util.InformerFactories, state longhorn.InstanceManagerState) *longhorn.InstanceManager {
+	im := newInstanceManager(TestInstanceManagerName, state, TestOwnerID1, TestNode1, TestIP1,
+		nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+	im.Spec.DataEngineSpec.V2.InitiatorOnly = true
+	im.Status.DataEngineStatus.V2.InitiatorOnly = true
+	c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+	return im
+}
+
+func newVolumeWithAwaitingEngineFrontend(c *C, imState longhorn.InstanceManagerState, nodeDown bool) (*VolumeController, *util.InformerFactories, *longhorn.Volume, *longhorn.Engine, *longhorn.Replica, *longhorn.EngineFrontend) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+	node1 := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+	if nodeDown {
+		node1 = newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusFalse, string(longhorn.NodeConditionReasonKubernetesNodeNotReady))
+	}
+	c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(node1), IsNil)
+	c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusTrue, "")), IsNil)
+
+	v := newVolume(TestVolumeName, 1)
+	v.Spec.DataEngine = longhorn.DataEngineTypeV2
+	v.Spec.NodeID = TestNode1
+	v.Spec.EngineNodeID = TestNode2
+	v.Status.CurrentNodeID = TestNode1
+	v.Status.State = longhorn.VolumeStateAttached
+	v.Status.Robustness = longhorn.VolumeRobustnessHealthy
+
+	e := newEngineForVolume(v)
+	e.Spec.DataEngine = longhorn.DataEngineTypeV2
+	e.Spec.NodeID = TestNode2
+	e.Spec.DesireState = longhorn.InstanceStateRunning
+	e.Status.CurrentState = longhorn.InstanceStateRunning
+
+	r := newReplicaForVolume(v, e, TestNode2, TestDiskID1)
+	r.Spec.DataEngine = longhorn.DataEngineTypeV2
+	r.Spec.DesireState = longhorn.InstanceStateRunning
+	r.Status.CurrentState = longhorn.InstanceStateRunning
+	e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{r.Name: longhorn.ReplicaModeRW}
+
+	im := addInitiatorOnlyInstanceManagerForTest(c, informerFactories, imState)
+	ef := newEngineFrontendForVolume(v, e.Name, TestNode1, "")
+	ef.Spec.DesireState = longhorn.InstanceStateRunning
+	ef.Status.CurrentState = longhorn.InstanceStateUnknown
+	ef.Status.Started = true
+	ef.Status.InstanceManagerName = im.Name
+	if !nodeDown {
+		ef.Status.Conditions = types.SetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager, longhorn.ConditionStatusTrue, "", "")
+	}
+	c.Assert(lhInformers.EngineFrontends().Informer().GetIndexer().Add(ef), IsNil)
+	return vc, informerFactories, v, e, r, ef
+}
+
+func (s *TestSuite) TestProcessEngineSwitchoverWaitsForInitiatorOnlyInstanceManager(c *C) {
+	vc, _, _, v, currentEngine, migrationEngine, replica, ef, informerFactories := setupSwitchoverTestInfraWithInformers(c)
+	im := addInitiatorOnlyInstanceManagerForTest(c, informerFactories, longhorn.InstanceManagerStateStarting)
+
+	ef.Spec.DesireState = longhorn.InstanceStateRunning
+	ef.Status.CurrentState = longhorn.InstanceStateUnknown
+	ef.Status.Started = true
+	ef.Status.InstanceManagerName = im.Name
+	ef.Status.Conditions = types.SetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager, longhorn.ConditionStatusTrue, "", "")
+	ef.Status.TargetIP = migrationEngine.Status.StorageIP
+	ef.Status.TargetPort = migrationEngine.Status.Port
+
+	es := map[string]*longhorn.Engine{currentEngine.Name: currentEngine, migrationEngine.Name: migrationEngine}
+	rs := map[string]*longhorn.Replica{replica.Name: replica}
+	efs := map[string]*longhorn.EngineFrontend{ef.Name: ef}
+
+	c.Assert(vc.processEngineSwitchover(v, es, rs, efs), IsNil)
+	c.Assert(v.Status.SwitchoverState, Not(Equals), longhorn.VolumeSwitchoverStateReverting)
+	c.Assert(es[migrationEngine.Name], NotNil)
+	c.Assert(ef.Spec.TargetIP, Equals, migrationEngine.Status.StorageIP)
+}
+
+func (s *TestSuite) TestAwaitingInitiatorOnlyEngineFrontendStillFailsErroredReplica(c *C) {
+	vc, _, v, e, r, _ := newVolumeWithAwaitingEngineFrontend(c, longhorn.InstanceManagerStateStarting, false)
+	e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{r.Name: longhorn.ReplicaModeERR}
+
+	err := vc.ReconcileEngineReplicaState(v, map[string]*longhorn.Engine{e.Name: e}, map[string]*longhorn.Replica{r.Name: r})
+	c.Assert(err, IsNil)
+	c.Assert(r.Spec.FailedAt, Not(Equals), "")
+}
+
+func (s *TestSuite) TestUnknownEngineFrontendOfDownNodeKeepsRobustness(c *C) {
+	for _, nodeDown := range []bool{true, false} {
+		imState := longhorn.InstanceManagerStateStarting
+		expected := longhorn.VolumeRobustnessUnknown
+		if nodeDown {
+			imState = longhorn.InstanceManagerStateUnknown
+			expected = longhorn.VolumeRobustnessHealthy
+		}
+		vc, _, v, e, r, _ := newVolumeWithAwaitingEngineFrontend(c, imState, nodeDown)
+
+		err := vc.ReconcileEngineReplicaState(v, map[string]*longhorn.Engine{e.Name: e}, map[string]*longhorn.Replica{r.Name: r})
+		c.Assert(err, IsNil)
+		c.Assert(v.Status.Robustness, Equals, expected, Commentf("node down %v", nodeDown))
+	}
+}
+
+func (s *TestSuite) TestAwaitingInitiatorOnlyEngineFrontendJudgementKeepsCache(c *C) {
+	vc, informerFactories, v, _, _, ef := newVolumeWithAwaitingEngineFrontend(c, longhorn.InstanceManagerStateStarting, false)
+	efIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineFrontends().Informer().GetIndexer()
+	inactive := ef.DeepCopy()
+	inactive.Spec.Active = false
+	c.Assert(efIndexer.Update(inactive), IsNil)
+
+	_, _ = vc.isEngineFrontendAwaitingInitiatorOnlyInstanceManager(v, nil)
+	obj, exists, err := efIndexer.GetByKey(TestNamespace + "/" + ef.Name)
+	c.Assert(err, IsNil)
+	c.Assert(exists, Equals, true)
+	c.Assert(obj.(*longhorn.EngineFrontend).Spec.Active, Equals, false)
+}
+
+func (s *TestSuite) TestProcessEngineSwitchoverLeavesEnginesWhileAwaitingInitiatorOnlyInstanceManager(c *C) {
+	for _, engineNodeReturned := range []bool{false, true} {
+		c.Logf("testing engine node returned %v", engineNodeReturned)
+		vc, lhClient, _, v, currentEngine, migrationEngine, replica, ef, informerFactories := setupSwitchoverTestInfraWithInformers(c)
+		im := addInitiatorOnlyInstanceManagerForTest(c, informerFactories, longhorn.InstanceManagerStateStarting)
+		ef.Spec.DesireState = longhorn.InstanceStateRunning
+		ef.Status.CurrentState = longhorn.InstanceStateUnknown
+		ef.Status.Started = true
+		ef.Status.InstanceManagerName = im.Name
+		ef.Status.Conditions = types.SetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager, longhorn.ConditionStatusTrue, "", "")
+		// The data path already moved to the migration engine; the status target moves at promotion.
+		ef.Status.SwitchoverPhase = longhorn.EngineFrontendSwitchoverPhaseSwitching
+		ef.Status.TargetIP = currentEngine.Status.StorageIP
+		ef.Status.TargetPort = currentEngine.Status.Port
+		if engineNodeReturned {
+			v.Spec.EngineNodeID = v.Status.CurrentEngineNodeID
+			created, err := lhClient.LonghornV1beta2().Engines(TestNamespace).Create(context.TODO(), migrationEngine, metav1.CreateOptions{})
+			c.Assert(err, IsNil)
+			migrationEngine = created
+		} else {
+			// A replica failed meanwhile, so the migration replica set no longer matches.
+			v.Status.Robustness = longhorn.VolumeRobustnessDegraded
+			migrationEngine.Spec.ReplicaAddressMap["failed-replica"] = "10.0.0.11:10000"
+		}
+
+		es := map[string]*longhorn.Engine{currentEngine.Name: currentEngine, migrationEngine.Name: migrationEngine}
+		c.Assert(vc.processEngineSwitchover(v, es, map[string]*longhorn.Replica{replica.Name: replica}, map[string]*longhorn.EngineFrontend{ef.Name: ef}), IsNil)
+		c.Assert(es[migrationEngine.Name], NotNil)
+		c.Assert(migrationEngine.Spec.DesireState, Equals, longhorn.InstanceStateRunning)
 	}
 }

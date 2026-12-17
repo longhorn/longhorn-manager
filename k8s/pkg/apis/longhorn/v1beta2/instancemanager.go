@@ -55,6 +55,9 @@ const (
 
 const (
 	InstanceConditionTypeInstanceCreation = "InstanceCreation"
+	// InstanceConditionTypeWaitingForInstanceManager is true on an engine frontend left unknown while
+	// its initiator-only instance manager is away.
+	InstanceConditionTypeWaitingForInstanceManager = "WaitingForInstanceManager"
 )
 
 const (

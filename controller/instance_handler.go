@@ -576,6 +576,22 @@ func (h *InstanceHandler) ReconcileInstanceState(obj interface{}, spec *longhorn
 			}
 		}
 	}
+	if ef, ok := obj.(*longhorn.EngineFrontend); ok {
+		awaiting, err := h.isEngineFrontendAwaitingInitiatorOnlyInstanceManager(log, ef, im, instances)
+		if err != nil {
+			return err
+		}
+		if awaiting {
+			if status.CurrentState != longhorn.InstanceStateUnknown {
+				log.Info("Marking engine frontend unknown until its initiator-only instance manager reports it")
+			}
+			h.setInstanceUnknown(status)
+			status.Conditions = types.SetCondition(status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager,
+				longhorn.ConditionStatusTrue, "", "")
+			return nil
+		}
+		status.Conditions = types.RemoveCondition(status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager)
+	}
 	// do nothing for incompatible instance except for deleting
 	switch spec.DesireState {
 	case longhorn.InstanceStateRunning:
@@ -699,6 +715,8 @@ func getInstanceFromInstanceManager(im *longhorn.InstanceManager, dataEngine lon
 		kind = string(longhorn.InstanceManagerTypeEngine)
 	case *longhorn.Replica:
 		kind = string(longhorn.InstanceManagerTypeReplica)
+	case *longhorn.EngineFrontend:
+		kind = string(longhorn.InstanceTypeEngineFrontend)
 	default:
 		return nil, fmt.Errorf("unknown type for instance get: %T", obj)
 	}
@@ -714,6 +732,58 @@ func getInstanceFromInstanceManager(im *longhorn.InstanceManager, dataEngine lon
 	}(client)
 
 	return client.InstanceGet(dataEngine, instanceName, kind)
+}
+
+// isEngineFrontendAwaitingInitiatorOnlyInstanceManager reports whether a started engine frontend
+// waits for its initiator-only instance manager. The kernel path does not depend on the pod, so
+// failing the frontend would cut working I/O. It is reconciled as usual when its node is down, since
+// the volume can then be attached elsewhere.
+func (h *InstanceHandler) isEngineFrontendAwaitingInitiatorOnlyInstanceManager(log *logrus.Entry, ef *longhorn.EngineFrontend, im *longhorn.InstanceManager, instances map[string]longhorn.InstanceProcess) (bool, error) {
+	if ef.Spec.DesireState != longhorn.InstanceStateRunning || !ef.Status.Started {
+		return false, nil
+	}
+	switch ef.Status.CurrentState {
+	case longhorn.InstanceStateRunning:
+	case longhorn.InstanceStateUnknown:
+		// A node that was down may have rebooted, which takes the path away.
+		if types.GetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager).Status != longhorn.ConditionStatusTrue {
+			return false, nil
+		}
+	default:
+		return false, nil
+	}
+	if im == nil || im.Name != ef.Status.InstanceManagerName || im.DeletionTimestamp != nil || !im.Status.DataEngineStatus.V2.InitiatorOnly {
+		return false, nil
+	}
+
+	switch im.Status.CurrentState {
+	case longhorn.InstanceManagerStateError, longhorn.InstanceManagerStateStarting, longhorn.InstanceManagerStateStopped:
+		// An instance manager already in Error stays so when its node goes down.
+		isDown, err := h.ds.IsNodeDownOrDeleted(im.Spec.NodeID)
+		if err != nil {
+			return false, err
+		}
+		return !isDown, nil
+	case longhorn.InstanceManagerStateRunning:
+	default:
+		return false, nil
+	}
+
+	instance, exists := instances[ef.Name]
+	if !exists {
+		// The status of the instance manager may not list the recovered frontends yet.
+		found, err := h.instanceGetter(im, ef.Spec.DataEngine, ef.Name, ef)
+		if err != nil {
+			if grpcstatus.Code(err) == grpccodes.NotFound || types.ErrorIsNotFound(err) {
+				return false, nil
+			}
+			log.WithError(err).Warn("Failed to query engine frontend directly from its initiator-only instance manager")
+			return true, nil
+		}
+		instance = *found
+		instances[ef.Name] = instance
+	}
+	return instance.Status.State == longhorn.InstanceStatePending, nil
 }
 
 func (h *InstanceHandler) printInstanceLogs(instanceName string, obj runtime.Object) error {

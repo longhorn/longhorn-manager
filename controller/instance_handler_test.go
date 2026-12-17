@@ -8,6 +8,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+
 	. "gopkg.in/check.v1"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -1046,6 +1049,128 @@ func (s *TestSuite) TestReconcileEngineFrontendKeepsStatusDuringInstanceManagerU
 	err := h.ReconcileInstanceState(ef, &ef.Spec.InstanceSpec, &ef.Status.InstanceStatus)
 	c.Assert(err, IsNil)
 	c.Assert(ef.Status.CurrentState, Equals, longhorn.InstanceStateRunning)
+}
+
+func (s *TestSuite) TestReconcileEngineFrontendAwaitsInitiatorOnlyInstanceManager(c *C) {
+	const goneInstanceManagerName = "instance-manager-gone"
+	running := longhorn.InstanceProcess{Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStateRunning}}
+	pending := longhorn.InstanceProcess{Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStatePending}}
+	notFound := grpcstatus.Errorf(grpccodes.NotFound, "cannot find engine frontend %v", ExistingInstance)
+
+	testCases := map[string]struct {
+		fullIM         bool
+		specSwitched   bool
+		nodeDown       bool
+		imState        longhorn.InstanceManagerState
+		reported       *longhorn.InstanceProcess
+		getInstance    *longhorn.InstanceProcess
+		getErr         error
+		desireStopped  bool
+		recordedIMGone bool
+		// unknown starts the frontend unknown: waiting, or, with nodeDownBefore, because its node was down.
+		unknown         bool
+		nodeDownBefore  bool
+		expectedState   longhorn.InstanceState
+		expectedGetCall bool
+	}{
+		"IM error":                                    {imState: longhorn.InstanceManagerStateError, expectedState: longhorn.InstanceStateUnknown},
+		"IM starting":                                 {imState: longhorn.InstanceManagerStateStarting, expectedState: longhorn.InstanceStateUnknown},
+		"IM stopped, pod not created":                 {imState: longhorn.InstanceManagerStateStopped, expectedState: longhorn.InstanceStateUnknown},
+		"IM running, EF reported running":             {imState: longhorn.InstanceManagerStateRunning, reported: &running, expectedState: longhorn.InstanceStateRunning},
+		"IM running, EF reported recovering":          {imState: longhorn.InstanceManagerStateRunning, reported: &pending, expectedState: longhorn.InstanceStateUnknown},
+		"IM running, EF found by query":               {imState: longhorn.InstanceManagerStateRunning, getInstance: &running, expectedState: longhorn.InstanceStateRunning, expectedGetCall: true},
+		"IM running, EF recovering by query":          {imState: longhorn.InstanceManagerStateRunning, getInstance: &pending, expectedState: longhorn.InstanceStateUnknown, expectedGetCall: true},
+		"IM running, EF not found":                    {imState: longhorn.InstanceManagerStateRunning, getErr: notFound, expectedState: longhorn.InstanceStateError, expectedGetCall: true},
+		"IM running, query fails":                     {imState: longhorn.InstanceManagerStateRunning, getErr: errors.New("connection refused"), expectedState: longhorn.InstanceStateUnknown, expectedGetCall: true},
+		"unknown EF, IM still away":                   {unknown: true, imState: longhorn.InstanceManagerStateStarting, expectedState: longhorn.InstanceStateUnknown},
+		"unknown EF of a down node, IM back starting": {unknown: true, nodeDownBefore: true, imState: longhorn.InstanceManagerStateStarting, expectedState: longhorn.InstanceStateError},
+		"unknown EF, IM reports it running":           {unknown: true, imState: longhorn.InstanceManagerStateRunning, reported: &running, expectedState: longhorn.InstanceStateRunning},
+		"unknown EF, IM does not have it":             {unknown: true, imState: longhorn.InstanceManagerStateRunning, getErr: notFound, expectedState: longhorn.InstanceStateError, expectedGetCall: true},
+		"node down":                                   {imState: longhorn.InstanceManagerStateUnknown, expectedState: longhorn.InstanceStateUnknown},
+		"full IM error":                               {fullIM: true, imState: longhorn.InstanceManagerStateError, expectedState: longhorn.InstanceStateError},
+		"IM error, node down":                         {imState: longhorn.InstanceManagerStateError, nodeDown: true, expectedState: longhorn.InstanceStateError},
+		"unknown EF, IM error, node down":             {unknown: true, imState: longhorn.InstanceManagerStateError, nodeDown: true, expectedState: longhorn.InstanceStateError},
+		"full pod, spec switched":                     {fullIM: true, specSwitched: true, imState: longhorn.InstanceManagerStateError, expectedState: longhorn.InstanceStateError},
+		"EF stopping":                                 {imState: longhorn.InstanceManagerStateError, desireStopped: true, expectedState: longhorn.InstanceStateStopped},
+		"recorded IM gone":                            {imState: longhorn.InstanceManagerStateError, recordedIMGone: true, expectedState: longhorn.InstanceStateError},
+	}
+
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+		imh := &stubInstanceManagerHandler{}
+		lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+		c.Assert(lhInformers.Settings().Informer().GetIndexer().Add(newSetting(string(types.SettingNameV2DataEngine), "true")), IsNil)
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		if tc.nodeDown {
+			node = newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusFalse, string(longhorn.NodeConditionReasonKubernetesNodeNotReady))
+		}
+		c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(node), IsNil)
+		h := NewInstanceHandler(ds, imh, record.NewFakeRecorder(100))
+		getCalled := false
+		h.instanceGetter = func(_ *longhorn.InstanceManager, _ longhorn.DataEngineType, _ string, _ runtime.Object) (*longhorn.InstanceProcess, error) {
+			getCalled = true
+			return tc.getInstance, tc.getErr
+		}
+
+		var efs map[string]longhorn.InstanceProcess
+		if tc.reported != nil {
+			efs = map[string]longhorn.InstanceProcess{ExistingInstance: *tc.reported}
+		}
+		im := newInstanceManager(TestInstanceManagerName, tc.imState, TestOwnerID1, TestNode1, TestIP1,
+			nil, efs, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Spec.DataEngineSpec.V2.InitiatorOnly = !tc.fullIM || tc.specSwitched
+		im.Status.DataEngineStatus.V2.InitiatorOnly = !tc.fullIM
+		c.Assert(lhInformers.InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+		// A reported frontend becomes running only when the address of the pod is usable.
+		pod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, im.Name, im.Namespace, im.Spec.NodeID)
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod), IsNil)
+		recordedIM := im.Name
+		if tc.recordedIMGone {
+			recordedIM = goneInstanceManagerName
+		}
+
+		desireState := longhorn.InstanceStateRunning
+		if tc.desireStopped {
+			desireState = longhorn.InstanceStateStopped
+		}
+		ef := &longhorn.EngineFrontend{
+			ObjectMeta: metav1.ObjectMeta{Name: ExistingInstance, Namespace: TestNamespace},
+			Spec: longhorn.EngineFrontendSpec{InstanceSpec: longhorn.InstanceSpec{
+				VolumeName:  TestVolumeName,
+				NodeID:      TestNode1,
+				Image:       TestInstanceManagerImage,
+				DataEngine:  longhorn.DataEngineTypeV2,
+				DesireState: desireState,
+			}},
+			Status: longhorn.EngineFrontendStatus{InstanceStatus: longhorn.InstanceStatus{
+				InstanceManagerName: recordedIM,
+				CurrentState:        longhorn.InstanceStateRunning,
+				Started:             true,
+			}},
+		}
+
+		if tc.unknown {
+			ef.Status.CurrentState = longhorn.InstanceStateUnknown
+			if !tc.nodeDownBefore {
+				ef.Status.Conditions = types.SetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager,
+					longhorn.ConditionStatusTrue, "", "")
+			}
+		}
+
+		err := h.ReconcileInstanceState(ef, &ef.Spec.InstanceSpec, &ef.Status.InstanceStatus)
+		caseInfo := Commentf("case=%v", name)
+		c.Assert(err, IsNil, caseInfo)
+		c.Assert(ef.Status.CurrentState, Equals, tc.expectedState, caseInfo)
+		c.Assert(getCalled, Equals, tc.expectedGetCall, caseInfo)
+		waiting := tc.expectedState == longhorn.InstanceStateUnknown && tc.imState != longhorn.InstanceManagerStateUnknown
+		c.Assert(types.GetCondition(ef.Status.Conditions, longhorn.InstanceConditionTypeWaitingForInstanceManager).Status == longhorn.ConditionStatusTrue,
+			Equals, waiting, caseInfo)
+	}
 }
 
 // stubInstanceManagerHandler is a configurable InstanceManagerHandler stub that records

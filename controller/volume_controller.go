@@ -1061,12 +1061,28 @@ func (c *VolumeController) ReconcileEngineReplicaState(v *longhorn.Volume, es ma
 	}
 
 	if healthyCount >= v.Spec.NumberOfReplicas {
-		v.Status.Robustness = longhorn.VolumeRobustnessHealthy
-		if oldRobustness == longhorn.VolumeRobustnessDegraded {
-			c.eventRecorder.Eventf(v, corev1.EventTypeNormal, constant.EventReasonHealthy, "volume %v became healthy", v.Name)
+		// The engine frontend is on the data path too, so the volume is unknown while it waits, like a local
+		// volume during an instance manager restart.
+		awaiting, err := c.isEngineFrontendAwaitingInitiatorOnlyInstanceManager(v, nil)
+		if err != nil {
+			return err
+		}
+		switch {
+		case awaiting:
+			if oldRobustness != longhorn.VolumeRobustnessUnknown {
+				c.eventRecorder.Eventf(v, corev1.EventTypeWarning, constant.EventReasonUnknown,
+					"volume %v robustness is unknown while the instance manager of its engine frontend is away", v.Name)
+			}
+			v.Status.Robustness = longhorn.VolumeRobustnessUnknown
+		default:
+			v.Status.Robustness = longhorn.VolumeRobustnessHealthy
+			if oldRobustness == longhorn.VolumeRobustnessDegraded {
+				c.eventRecorder.Eventf(v, corev1.EventTypeNormal, constant.EventReasonHealthy, "volume %v became healthy", v.Name)
+			}
 		}
 
-		if isMigratingDone {
+		// These rebuild replicas through the engine frontend.
+		if isMigratingDone && !awaiting {
 			// Evict replicas for the volume
 			if err := c.EvictReplicas(v, e, rs, healthyCount); err != nil {
 				return err
@@ -2522,7 +2538,14 @@ func (c *VolumeController) reconcileAttachDetachStateMachine(v *longhorn.Volume,
 						return err
 					}
 					if !c.areVolumeDependentResourcesOpened(v, e, rs, efs) {
-						log.Warnf("Volume is attached but dependent resources are not opened")
+						// Only the frontend is not open yet, and it opens by itself.
+						awaiting, err := c.isEngineFrontendAwaitingInitiatorOnlyInstanceManager(v, efs)
+						if err != nil {
+							return err
+						}
+						if !awaiting {
+							log.Warnf("Volume is attached but dependent resources are not opened")
+						}
 					}
 				}
 				return nil
@@ -6017,6 +6040,26 @@ func pickCurrentEngineFrontend(v *longhorn.Volume, efs map[string]*longhorn.Engi
 	return ef, err
 }
 
+// isEngineFrontendAwaitingInitiatorOnlyInstanceManager reads the engine frontends of the volume from the
+// cache when efs is nil. It does not use pickCurrentEngineFrontend, which may write to them.
+func (c *VolumeController) isEngineFrontendAwaitingInitiatorOnlyInstanceManager(v *longhorn.Volume, efs map[string]*longhorn.EngineFrontend) (bool, error) {
+	if !types.IsDataEngineV2(v.Spec.DataEngine) {
+		return false, nil
+	}
+	if efs == nil {
+		var err error
+		if efs, err = c.ds.ListVolumeEngineFrontendsRO(v.Name); err != nil {
+			return false, err
+		}
+	}
+	for _, ef := range efs {
+		if ef.Spec.Active {
+			return datastore.IsEngineFrontendAwaitingInitiatorOnlyInstanceManager(ef), nil
+		}
+	}
+	return false, nil
+}
+
 func getEngineFrontendForNode(efs map[string]*longhorn.EngineFrontend, nodeID string) (*longhorn.EngineFrontend, error) {
 	if len(efs) == 0 || nodeID == "" {
 		return nil, nil
@@ -7096,6 +7139,17 @@ func (c *VolumeController) processEngineSwitchover(v *longhorn.Volume, es map[st
 	}
 
 	log := getLoggerForVolume(c.logger, v).WithFields(logrus.Fields{"engineNodeID": targetNodeID, "currentEngineNodeID": v.Status.CurrentEngineNodeID})
+
+	// The path may already be on the migration engine, so reverting, preparing or cleaning up could stop or
+	// delete the engine it uses.
+	awaiting, err := c.isEngineFrontendAwaitingInitiatorOnlyInstanceManager(v, efs)
+	if err != nil {
+		return err
+	}
+	if awaiting {
+		log.Info("Waiting for the initiator-only instance manager of the EngineFrontend before processing the engine switchover")
+		return nil
+	}
 
 	if targetNodeID == v.Status.CurrentEngineNodeID {
 		// No switchover in progress (or switchover already completed).
