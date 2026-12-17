@@ -48,6 +48,8 @@ var (
 //
 // Otherwise, it creates a SnapshotGroup of the assigned volumes and waits for it.
 func StartSnapshotGroupJob(job *Job, recurringJob *longhorn.RecurringJob, runName string) error {
+	defer job.FlushEvents()
+
 	sgExists, err := job.ListSnapshotGroup()
 	if err != nil {
 		job.eventRecorder.Event(recurringJob, corev1.EventTypeWarning,

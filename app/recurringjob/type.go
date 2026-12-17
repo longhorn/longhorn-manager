@@ -17,8 +17,9 @@ type Job struct {
 	api      *longhornclient.RancherClient // Rancher client used to interact with the Longhorn API.
 	lhClient lhclientset.Interface         // Longhorn clientset (interface so a fake can be injected in tests).
 
-	eventRecorder record.EventRecorder // Used to record events related to the job.
-	logger        *logrus.Logger       // Log messages related to the job.
+	eventBroadcaster record.EventBroadcaster
+	eventRecorder    record.EventRecorder // Used to record events related to the job.
+	logger           *logrus.Logger       // Log messages related to the job.
 
 	name        string        // Name for the RecurringJob.
 	namespace   string        // Kubernetes namespace in which the RecurringJob is running.
