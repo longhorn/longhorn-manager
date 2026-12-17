@@ -2,6 +2,10 @@ github.com/0xPolygon/polygon-edge v1.3.3 h1:uk59QLnEGijKdK0dUbBl4/yh5xnUBbLRS/am
 github.com/0xPolygon/polygon-edge v1.3.3/go.mod h1:c3kqmV9xWHTQD8jRCvsYEkcIdMeeKIEkZ0xSkj4H2Gk=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c h1:udKWzYgxTojEKWjV8V+WSxDXJ4NFATAsZjh8iIbsQIg=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c/go.mod h1:xomTg63KZ2rFqZQzSB4Vz2SUXa1BpHTVz9L5PTmPC4E=
+github.com/COLDTURNIP/longhorn-instance-manager v0.0.0-20261217084418-55e76c9ddae1 h1:ABvPTqpBhTUNtnRXqqGmHwa0A4NGemkssmPvFTQ72dM=
+github.com/COLDTURNIP/longhorn-instance-manager v0.0.0-20261217084418-55e76c9ddae1/go.mod h1:EubKVGa9djtGQDkWGoJKAxGMQsBzgskvR3A4rbfaIFQ=
+github.com/COLDTURNIP/longhorn-spdk-engine v0.0.0-20261217080620-58ce5c516923 h1:blG9881hLAPkNjnw40uu02lPsB10QX0DjNowI8Ev97w=
+github.com/COLDTURNIP/longhorn-spdk-engine v0.0.0-20261217080620-58ce5c516923/go.mod h1:y/9qaFmrG03LV63Vy74G1Zd0+AyJZI9MxjI0OfybUtw=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=
 github.com/RoaringBitmap/roaring v1.9.4 h1:yhEIoH4YezLYT04s1nHehNO64EKFTop/wBhxv2QzDdQ=
@@ -178,14 +182,10 @@ github.com/longhorn/go-spdk-helper v0.16.0 h1:hWlN27bqWHFlNbdqEHrb3ELgQsgTnHxZsY
 github.com/longhorn/go-spdk-helper v0.16.0/go.mod h1:HQPpkGqM+akYI8z7GNRBgrNwVVwrRx9xnuF12p4Uw9I=
 github.com/longhorn/longhorn-engine v1.14.0-dev-20261129 h1:rX6VKIt2vB5XgnAWSgIe5lkRWMpttYQrL4sCJAQIGTs=
 github.com/longhorn/longhorn-engine v1.14.0-dev-20261129/go.mod h1:XvbspDYnqZuglGvSR9VozzjqYSlD3wcUBI9z92QQze8=
-github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261129 h1:NdThz7pLxBrHvRFMAQ3ISYZWOkM8VfdBo+TZsP6lq34=
-github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261129/go.mod h1:O8cXaYp9VbU5uq1k1bgV8lbN2bHv5flf1iiMKi2zl7Q=
 github.com/longhorn/longhorn-share-manager v1.13.0-rc2 h1:Itz5C+srwGJn3DiLJ/CEDoh4rhfnTQ+TEb9ovhRLiCs=
 github.com/longhorn/longhorn-share-manager v1.13.0-rc2/go.mod h1:puc8OIzvERoJiOCQ1+ZpwLHMhRg7+fw06GGUr27W8I0=
-github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261129 h1:4bvH+F2zIVM/yH4WiHgd9iw0reVkc6rUeXarYmDhGDk=
-github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261129/go.mod h1:y/9qaFmrG03LV63Vy74G1Zd0+AyJZI9MxjI0OfybUtw=
-github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf h1:yY4WuDKME+/QCn2YL+k32A+z0jQl0GClYQUOdGH5NZk=
-github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf/go.mod h1:/B7OfEhPyhWGNjtfuJr7/zUT9GUArLzIo2u8SvM/pIg=
+github.com/longhorn/types v0.0.0-20261204020559-88ed1dde3045 h1:9Dm3Lj+ZQFcBUiFBSKRFZAXejSSSlSoa1Fz3206ydFs=
+github.com/longhorn/types v0.0.0-20261204020559-88ed1dde3045/go.mod h1:mDom2AHxjFKoWuuhbYDAeYFqYq3zPWaQoa2kLE9O2aU=
 github.com/lufia/plan9stats v0.0.0-20251013123823-9fd1530e3ec3 h1:PwQumkgq4/acIiZhtifTV5OUqqiP82UAl0h87xj/l9k=
 github.com/lufia/plan9stats v0.0.0-20251013123823-9fd1530e3ec3/go.mod h1:autxFIvghDt3jPTLoqZ9OZ7s9qTGNAWmYCjVFWPX/zg=
 github.com/lxzan/gws v1.8.9 h1:VU3SGUeWlQrEwfUSfokcZep8mdg/BrUF+y73YYshdBM=
