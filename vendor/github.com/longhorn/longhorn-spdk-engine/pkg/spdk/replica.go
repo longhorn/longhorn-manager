@@ -77,6 +77,7 @@ type Replica struct {
 	SpecSize   uint64
 	ActualSize uint64
 
+	ipFamily  commonnet.IPFamily
 	IP        string
 	PortStart int32
 	PortEnd   int32
@@ -301,7 +302,7 @@ func ServiceReplicaToProtoReplica(r *Replica) *spdkrpc.Replica {
 	return res
 }
 
-func NewReplica(ctx context.Context, replicaName, lvsName, lvsUUID string, specSize uint64, snapshotChecksumEnabled bool, updateCh chan interface{}, newServiceClient ServiceClientFactory) *Replica {
+func NewReplica(ctx context.Context, replicaName, lvsName, lvsUUID string, specSize uint64, snapshotChecksumEnabled bool, ipFamily commonnet.IPFamily, updateCh chan interface{}, newServiceClient ServiceClientFactory) *Replica {
 	if newServiceClient == nil {
 		newServiceClient = GetServiceClient
 	}
@@ -329,6 +330,8 @@ func NewReplica(ctx context.Context, replicaName, lvsName, lvsUUID string, specS
 
 		SpecSize: roundedSpecSize,
 		State:    types.InstanceStatePending,
+
+		ipFamily: ipFamily,
 
 		Head: nil,
 		ActiveChain: []*Lvol{
@@ -365,8 +368,7 @@ func (r *Replica) GetAddress() string {
 }
 
 func (r *Replica) prepareIPAndPorts(portCount int32, superiorPortAllocator *commonbitmap.Bitmap) error {
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	podIP, err := commonnet.GetIPForPod()
+	podIP, err := commonnet.GetIPForPodByNetworkAndFamily(r.ipFamily)
 	if err != nil {
 		return err
 	}

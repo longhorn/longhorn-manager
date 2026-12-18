@@ -678,6 +678,11 @@ func (s *DataStore) ValidateSetting(name, value string) (err error) {
 			}
 		}
 
+	case types.SettingNamePreferredDataEngineIPFamily:
+		if err := s.validatePreferredDataEngineIPFamilyChange(value); err != nil {
+			return err
+		}
+
 	case types.SettingNameAllowInstanceManagerAutomaticUpgrade:
 		definition, ok := types.GetSettingDefinition(types.SettingNameAllowInstanceManagerAutomaticUpgrade)
 		if !ok {
@@ -818,6 +823,40 @@ func (s *DataStore) ValidateSetting(name, value string) (err error) {
 		}
 	}
 	return nil
+}
+
+// validatePreferredDataEngineIPFamilyChange rejects a change of the effective
+// preferred data engine IP family while a volume is not detached. The check
+// runs for setting creation and update, so a customized default value cannot
+// bypass it. An unchanged value always passes.
+func (s *DataStore) validatePreferredDataEngineIPFamilyChange(value string) error {
+	current, err := s.GetSettingDataEngineIPFamily()
+	if err != nil {
+		return err
+	}
+	if current == types.GetDataEngineIPFamilyFromSetting(value) {
+		return nil
+	}
+
+	allDetached, err := s.AreAllVolumesDetachedState()
+	if err != nil {
+		return errors.Wrapf(err, "failed to check volume detachment for %v setting update", types.SettingNamePreferredDataEngineIPFamily)
+	}
+	if !allDetached {
+		return &types.ErrorInvalidState{Reason: fmt.Sprintf("cannot change %v setting when there are volumes that are not detached", types.SettingNamePreferredDataEngineIPFamily)}
+	}
+	return nil
+}
+
+// GetSettingDataEngineIPFamily returns the IP family that the
+// preferred-data-engine-ip-family setting selects: "ipv4", "ipv6", or an empty
+// string for "default".
+func (s *DataStore) GetSettingDataEngineIPFamily() (string, error) {
+	setting, err := s.GetSettingWithAutoFillingRO(types.SettingNamePreferredDataEngineIPFamily)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get %v setting", types.SettingNamePreferredDataEngineIPFamily)
+	}
+	return types.GetDataEngineIPFamilyFromSetting(setting.Value), nil
 }
 
 func (s *DataStore) ValidateDataEngineCoreNumber(coreNum int, dataEngine longhorn.DataEngineType) error {

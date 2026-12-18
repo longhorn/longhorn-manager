@@ -1283,7 +1283,7 @@ func copyEngineFrontendNvmeTCPPaths(paths []longhorn.EngineFrontendNvmeTCPPath) 
 
 func getEngineFrontendTargetFromPaths(activePath string, targetPort int32, paths []longhorn.EngineFrontendNvmeTCPPath) (string, int, bool) {
 	for _, path := range paths {
-		if fmt.Sprintf("%s:%d", path.TargetIP, path.TargetPort) == activePath && path.TargetIP != "" && path.TargetPort != 0 {
+		if util.BuildTargetAddress(path.TargetIP, path.TargetPort) == activePath && path.TargetIP != "" && path.TargetPort != 0 {
 			return path.TargetIP, path.TargetPort, true
 		}
 	}

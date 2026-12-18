@@ -988,3 +988,43 @@ func (s *TestSuite) TestValidateDefaultDataPathSetting(c *C) {
 			Commentf("test case %s: error %q does not contain %q", name, err.Error(), tc.wantErrMsg))
 	}
 }
+
+func (s *TestSuite) TestParseDataEngineIPFamilyArgs(c *C) {
+	testCases := map[string]struct {
+		args         []string
+		expectFamily string
+		expectValid  bool
+	}{
+		"no argument":              {args: []string{"daemon"}, expectFamily: "", expectValid: true},
+		"split ipv4":               {args: []string{"daemon", "--ip-family", "ipv4"}, expectFamily: "ipv4", expectValid: true},
+		"equals ipv6":              {args: []string{"daemon", "--ip-family=ipv6"}, expectFamily: "ipv6", expectValid: true},
+		"missing value":            {args: []string{"daemon", "--ip-family"}, expectFamily: "", expectValid: false},
+		"duplicate argument":       {args: []string{"--ip-family", "ipv6", "--ip-family", "ipv4"}, expectFamily: "", expectValid: false},
+		"upper case value":         {args: []string{"--ip-family", "IPv6"}, expectFamily: "", expectValid: false},
+		"default value":            {args: []string{"--ip-family", "default"}, expectFamily: "", expectValid: false},
+		"empty value":              {args: []string{"--ip-family="}, expectFamily: "", expectValid: false},
+		"unknown value":            {args: []string{"--ip-family", "ipv4x"}, expectFamily: "", expectValid: false},
+		"other flag with a prefix": {args: []string{"--ip-family-mode", "ipv4"}, expectFamily: "", expectValid: true},
+	}
+	for name, tc := range testCases {
+		family, valid := ParseDataEngineIPFamilyArgs(tc.args)
+		c.Assert(family, Equals, tc.expectFamily, Commentf(TestErrResultFmt, name))
+		c.Assert(valid, Equals, tc.expectValid, Commentf(TestErrResultFmt, name))
+	}
+}
+
+func (s *TestSuite) TestGetDataEngineIPFamilyFromSetting(c *C) {
+	testCases := map[string]struct {
+		value        string
+		expectFamily string
+	}{
+		"empty value":    {value: "", expectFamily: ""},
+		"default":        {value: "default", expectFamily: ""},
+		"padded default": {value: " default ", expectFamily: ""},
+		"ipv4":           {value: "ipv4", expectFamily: "ipv4"},
+		"padded ipv6":    {value: " ipv6 ", expectFamily: "ipv6"},
+	}
+	for name, tc := range testCases {
+		c.Assert(GetDataEngineIPFamilyFromSetting(tc.value), Equals, tc.expectFamily, Commentf(TestErrResultFmt, name))
+	}
+}

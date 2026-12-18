@@ -827,3 +827,23 @@ func (s *TestSuite) TestRecordEngineFrontendSwitchoverFailureEvent(c *C) {
 		}
 	}
 }
+
+func (s *TestSuite) TestGetEngineFrontendTargetFromPaths(c *C) {
+	paths := []longhorn.EngineFrontendNvmeTCPPath{
+		{TargetIP: "2001:db8::10", TargetPort: 20001},
+		{TargetIP: "2001:db8::20", TargetPort: 20001},
+	}
+	testCases := map[string]struct {
+		activePath string
+		expectedIP string
+	}{
+		"bracketed IPv6 active path selects the second target": {activePath: "[2001:db8::20]:20001", expectedIP: "2001:db8::20"},
+		"bracketed IPv6 active path selects the first target":  {activePath: "[2001:db8::10]:20001", expectedIP: "2001:db8::10"},
+	}
+	for name, tc := range testCases {
+		ip, port, ok := getEngineFrontendTargetFromPaths(tc.activePath, 20001, paths)
+		c.Assert(ok, Equals, true, Commentf(name))
+		c.Assert(ip, Equals, tc.expectedIP, Commentf(name))
+		c.Assert(port, Equals, 20001, Commentf(name))
+	}
+}
