@@ -153,6 +153,46 @@ func TestToVolumeResourcePropagatesReadyMessage(t *testing.T) {
 	}
 }
 
+func TestToVolumeResourceReturnsEndpointNetwork(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/v1/volumes/test-volume", nil)
+	urlBuilder, err := rancherapi.NewUrlBuilder(req, &client.Schemas{})
+	if err != nil {
+		t.Fatalf("failed to create API url builder: %v", err)
+	}
+
+	volume := &longhorn.Volume{}
+	volume.Name = "test-volume"
+	volume.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+	volume.Spec.EndpointNetwork = "kube-system/rwx-net-a"
+
+	resource := toVolumeResource(volume, nil, nil, nil, nil, nil, &rancherapi.ApiContext{UrlBuilder: urlBuilder})
+	if resource.EndpointNetwork != "kube-system/rwx-net-a" {
+		t.Fatalf("expected endpoint network to be returned, got %q", resource.EndpointNetwork)
+	}
+}
+
+func TestToVolumeResourceReturnsCurrentEndpointNetwork(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/v1/volumes/test-volume", nil)
+	urlBuilder, err := rancherapi.NewUrlBuilder(req, &client.Schemas{})
+	if err != nil {
+		t.Fatalf("failed to create API url builder: %v", err)
+	}
+
+	// A volume on the global setting has no network of its own.
+	volume := &longhorn.Volume{}
+	volume.Name = "test-volume"
+	volume.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+	volume.Status.EndpointNetwork = "kube-system/rwx-net-global"
+
+	resource := toVolumeResource(volume, nil, nil, nil, nil, nil, &rancherapi.ApiContext{UrlBuilder: urlBuilder})
+	if resource.EndpointNetwork != "" {
+		t.Fatalf("expected no endpoint network of its own, got %q", resource.EndpointNetwork)
+	}
+	if resource.CurrentEndpointNetwork != "kube-system/rwx-net-global" {
+		t.Fatalf("expected the endpoint network in effect to be returned, got %q", resource.CurrentEndpointNetwork)
+	}
+}
+
 // Age-based retention (longhorn/longhorn#12060) is only usable if retainAge is
 // settable through the API the same way retain is. If the schema stops
 // advertising it as creatable, clients that build requests from the schema

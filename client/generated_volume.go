@@ -31,6 +31,8 @@ type Volume struct {
 
 	Created string `json:"created,omitempty" yaml:"created,omitempty"`
 
+	CurrentEndpointNetwork string `json:"currentEndpointNetwork,omitempty" yaml:"current_endpoint_network,omitempty"`
+
 	CurrentImage string `json:"currentImage,omitempty" yaml:"current_image,omitempty"`
 
 	DataEngine string `json:"dataEngine,omitempty" yaml:"data_engine,omitempty"`
@@ -44,6 +46,8 @@ type Volume struct {
 	DiskSelector []string `json:"diskSelector,omitempty" yaml:"disk_selector,omitempty"`
 
 	Encrypted bool `json:"encrypted,omitempty" yaml:"encrypted,omitempty"`
+
+	EndpointNetwork string `json:"endpointNetwork,omitempty" yaml:"endpoint_network,omitempty"`
 
 	FreezeFilesystemForSnapshot string `json:"freezeFilesystemForSnapshot,omitempty" yaml:"freeze_filesystem_for_snapshot,omitempty"`
 
