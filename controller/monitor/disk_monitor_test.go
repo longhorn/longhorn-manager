@@ -569,3 +569,97 @@ func TestCollectDiskDataKeepsDiskOnFailedReplicaDataStoreLookup(t *testing.T) {
 	assert.Equal(testFilesystemDiskUUID, diskInfo.DiskUUID)
 	assert.Nil(diskInfo.OrphanedReplicaDataStores, "an unknown orphaned set must be nil, not empty")
 }
+
+func newTestReadyBlockDiskNode() *longhorn.Node {
+	node := newTestBlockDiskNode()
+	node.Status.DiskStatus[testBlockDiskName].Conditions = []longhorn.Condition{
+		{Type: longhorn.DiskConditionTypeReady, Status: longhorn.ConditionStatusTrue},
+	}
+	return node
+}
+
+// TestGetReplicaDataStoresOfBlockDiskWaitsForSavedReadyDisk covers longhorn/longhorn#14539: after a node reboot, the
+// disk monitor listed the replica lvols of a v2 block disk before the node status with the disk Ready was saved. The
+// orphan controller then read the old node status and set the DataCleanable condition of the new orphan to False,
+// and the node controller removed the orphan. A block disk must use the same check as a filesystem disk. When the
+// check fails, the replica data stores are unknown (nil), not empty, so that the node controller keeps the existing
+// orphans of the disk, and the disk service is not called.
+func TestGetReplicaDataStoresOfBlockDiskWaitsForSavedReadyDisk(t *testing.T) {
+	testCases := map[string]struct {
+		node     func() *longhorn.Node
+		diskUUID string
+	}{
+		"saved disk status is not ready": {
+			node:     newTestBlockDiskNode,
+			diskUUID: testBlockDiskUUID,
+		},
+		"lvstore UUID is different from the saved disk UUID": {
+			node:     newTestReadyBlockDiskNode,
+			diskUUID: "other-lvstore-uuid",
+		},
+		"node eviction is requested": {
+			node: func() *longhorn.Node {
+				node := newTestReadyBlockDiskNode()
+				node.Spec.EvictionRequested = true
+				return node
+			},
+			diskUUID: testBlockDiskUUID,
+		},
+		"disk eviction is requested": {
+			node: func() *longhorn.Node {
+				node := newTestReadyBlockDiskNode()
+				disk := node.Spec.Disks[testBlockDiskName]
+				disk.EvictionRequested = true
+				node.Spec.Disks[testBlockDiskName] = disk
+				return node
+			},
+			diskUUID: testBlockDiskUUID,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			assert := require.New(t)
+
+			// The nil client makes the disk service call fail, so no error means that the disk service is not called.
+			dataStores, err := getReplicaDataStores(longhorn.DiskTypeBlock, tc.node(), testBlockDiskName, tc.diskUUID,
+				testBlockDiskPath, string(longhorn.DiskDriverAuto), nil)
+			assert.NoError(err)
+			assert.Nil(dataStores, "unknown replica data stores must be nil, not empty")
+		})
+	}
+}
+
+// TestGetReplicaDataStoresOfSavedReadyBlockDiskCallsDiskService makes sure that the check of
+// TestGetReplicaDataStoresOfBlockDiskWaitsForSavedReadyDisk does not stop the listing of a block disk that is saved as
+// Ready with the same lvstore UUID.
+func TestGetReplicaDataStoresOfSavedReadyBlockDiskCallsDiskService(t *testing.T) {
+	assert := require.New(t)
+
+	_, err := getReplicaDataStores(longhorn.DiskTypeBlock, newTestReadyBlockDiskNode(), testBlockDiskName, testBlockDiskUUID,
+		testBlockDiskPath, string(longhorn.DiskDriverAuto), nil)
+	assert.ErrorContains(err, "disk service client is nil")
+}
+
+// TestCollectDiskDataKeepsUnknownReplicaDataStoresOfBlockDisk covers longhorn/longhorn#14539: replica data stores that
+// are unknown (nil) because the saved disk status is not ready yet must reach the node controller as nil. An empty set
+// would make the node controller remove the existing orphans of the disk as missing. The disk itself stays ready.
+func TestCollectDiskDataKeepsUnknownReplicaDataStoresOfBlockDisk(t *testing.T) {
+	assert := require.New(t)
+
+	m := newTestDiskMonitor(t, getReadyBlockDiskConfig,
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+			return nil, errors.New("unexpected disk config generation")
+		},
+	)
+	m.getReplicaDataStoresHandler = func(diskType longhorn.DiskType, node *longhorn.Node, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient) (map[string]string, error) {
+		return nil, nil
+	}
+
+	diskInfo, ok := m.collectDiskData(newTestBlockDiskNode())[testBlockDiskName]
+	assert.True(ok)
+	assert.Nil(diskInfo.Condition, "a disk with a valid config and stat must not be reported not ready")
+	assert.NotNil(diskInfo.DiskStat)
+	assert.Equal(testBlockDiskUUID, diskInfo.DiskUUID)
+	assert.Nil(diskInfo.OrphanedReplicaDataStores, "an unknown orphaned set must be nil, not empty")
+}
