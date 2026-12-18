@@ -1,69 +1,62 @@
 package types
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/cockroachdb/errors"
-	"github.com/sirupsen/logrus"
 
-	lhtypes "github.com/longhorn/go-common-libs/types"
+	lhns "github.com/longhorn/go-common-libs/ns"
 )
 
 func GetDeviceTypeOf(mountPath string) (string, error) {
-	procMountPaths := []string{
-		"/proc/mounts",
-		filepath.Join(lhtypes.HostProcDirectory, "1", "mounts"),
-	}
-
-	var devicePath string
-	var err error
-	for _, procMountPath := range procMountPaths {
-		devicePath, err = getDevicePathOf(mountPath, procMountPath)
-		if err != nil && !ErrorIsNotFound(err) {
-			return "", err
+	result, err := lhns.RunFunc(func() (any, error) {
+		resolvedPath, err := filepath.EvalSymlinks(mountPath)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to resolve disk path %s", mountPath)
 		}
-		if devicePath != "" {
-			break
-		}
-	}
+		// /proc/mounts follows the main thread, which remains in the container.
+		return getDevicePathOf(resolvedPath, "/proc/thread-self/mounts")
+	}, 0)
 	if err != nil {
-		return "", errors.Wrapf(err, "failed to get device path in %v", procMountPaths)
+		return "", err
 	}
 
+	devicePath, ok := result.(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected device path result for %s: %T", mountPath, result)
+	}
 	return GetBlockDeviceType(devicePath)
 }
 
 func getDevicePathOf(mountPath, procMountPath string) (string, error) {
-	mountFile, err := os.Open(procMountPath)
+	content, err := os.ReadFile(procMountPath)
 	if err != nil {
-		return "", err
+		return "", errors.Wrapf(err, "failed to read mount file %s", procMountPath)
 	}
-	defer func() {
-		if closeErr := mountFile.Close(); closeErr != nil {
-			logrus.WithError(closeErr).Warnf("Failed to close mount file %s", procMountPath)
-		}
-	}()
 
-	// Scan the file lines
 	mountPath = filepath.Clean(mountPath)
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 	devicePath := ""
-	scanner := bufio.NewScanner(mountFile)
-	for scanner.Scan() {
-		// the lines contains the fields:
+	longestMountPointLength := 0
+	for _, line := range strings.Split(string(content), "\n") {
 		// device mountpoint filesystemtype options dump pass
-		line := scanner.Text()
-		fields := strings.Fields(line)
+		fields := strings.FieldsFunc(line, func(r rune) bool {
+			return r == ' ' || r == '\t'
+		})
 		if len(fields) < 2 {
 			continue
 		}
-
-		if fields[1] == mountPath {
-			devicePath = fields[0]
-			break
+		mountPoint := filepath.Clean(unescape.Replace(fields[1]))
+		if mountPath != mountPoint && !strings.HasPrefix(mountPath, strings.TrimSuffix(mountPoint, "/")+"/") {
+			continue
+		}
+		if len(mountPoint) > longestMountPointLength {
+			// Classify the mounted device itself, including RAID and LVM devices.
+			devicePath = unescape.Replace(fields[0])
+			longestMountPointLength = len(mountPoint)
 		}
 	}
 	if devicePath == "" {
