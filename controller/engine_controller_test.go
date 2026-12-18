@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,9 +23,11 @@ import (
 
 	etypes "github.com/longhorn/longhorn-engine/pkg/types"
 	imclient "github.com/longhorn/longhorn-instance-manager/pkg/client"
+	imrpc "github.com/longhorn/types/pkg/generated/imrpc"
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/engineapi"
+	"github.com/longhorn/longhorn-manager/scheduler"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -846,4 +850,375 @@ func TestSyncSnapshotCRs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIsReusedReplicaRebuild pins how the rebuild target is told apart as a reused failed replica
+// (longhorn/longhorn#11113). A purge before a reuse rebuild renames the snapshot that holds the data on the
+// healthy replicas only, so the rebuild deletes the reused replica's valid copy and sends it again.
+// A fresh replacement replica has no data to lose and is created with RebuildRetryCount at the maximum,
+// so the retry count alone cannot tell the two apart.
+func TestIsReusedReplicaRebuild(t *testing.T) {
+	tests := []struct {
+		name     string
+		replica  longhorn.Replica
+		expected bool
+	}{
+		{
+			name: "reused after the first failure",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				RebuildRetryCount: 1, LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: true,
+		},
+		{
+			// The reuse that makes the count reach the maximum is still a reuse.
+			name: "reused at the maximum retry count",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				RebuildRetryCount: scheduler.FailedReplicaMaxRetryCount, LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: true,
+		},
+		{
+			name: "fresh replacement replica, never read/write",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				RebuildRetryCount: scheduler.FailedReplicaMaxRetryCount}},
+			expected: false,
+		},
+		{
+			name: "healthy replica",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				HealthyAt: "2026-12-01T00:00:00Z", LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: false,
+		},
+		{
+			name: "failed replica waiting to be reused",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				FailedAt: "2026-12-01T00:00:00Z", RebuildRetryCount: 1, LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: false,
+		},
+		{
+			name: "no rebuild retry yet",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, isReusedReplicaRebuild(&tc.replica))
+		})
+	}
+}
+
+// A rebuild takes a snapshot before it syncs anything. When the volume is at its snapshot capacity the engine refuses
+// that snapshot and the rebuild fails, so the purge before the rebuild must not be skipped for a reused replica: it
+// may free a slot, as it did before the purge was skipped (longhorn/longhorn#11113).
+func TestIsSnapshotCapacityReached(t *testing.T) {
+	snapshots := func(user, removed int) map[string]*longhorn.SnapshotInfo {
+		result := map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: {Name: etypes.VolumeHeadName}}
+		for i := 0; i < user; i++ {
+			name := fmt.Sprintf("user-%d", i)
+			result[name] = &longhorn.SnapshotInfo{Name: name, UserCreated: true}
+		}
+		for i := 0; i < removed; i++ {
+			name := fmt.Sprintf("removed-%d", i)
+			result[name] = &longhorn.SnapshotInfo{Name: name, Removed: true}
+		}
+		return result
+	}
+
+	tests := []struct {
+		name         string
+		limit        int
+		snaps        map[string]*longhorn.SnapshotInfo
+		listingError string
+		backingImage bool
+		expected     bool
+	}{
+		{name: "room left", limit: 10, snaps: snapshots(3, 2), expected: false},
+		{name: "snapshot max count reached", limit: 3, snaps: snapshots(3, 0), expected: true},
+		{
+			// Removed snapshots do not count against the max count, so a purge would not make more room.
+			name: "removed snapshots do not count", limit: 3, snaps: snapshots(2, 5), expected: false,
+		},
+		{
+			name: "no max count set", limit: 0, snaps: snapshots(100, 0), expected: false,
+		},
+		{
+			// 247 snapshots, the volume head and the backing file are 249 disks: one more is allowed.
+			name: "one below the maximum total", limit: types.MaxSnapshotNum, snaps: snapshots(100, 147), expected: false,
+		},
+		{
+			// The listing has no backing file, but the replica counts it: 248 snapshots, the head and the backing file of a
+			// backing-image volume are 250 disks, so the rebuild snapshot is refused. A removed snapshot can be purged.
+			name: "maximum total reached with the backing file", limit: types.MaxSnapshotNum, snaps: snapshots(100, 148), expected: true,
+		},
+		{
+			// The removed disks count against the maximum total: a purge deletes them and makes room.
+			name: "maximum total reached by removed snapshots", limit: types.MaxSnapshotNum, snaps: snapshots(100, 149), expected: true,
+		},
+		{
+			// The engine counts the backing file of a backing-image volume as a snapshot: with 2 visible snapshots its count
+			// usage is 3, so a limit of 3 refuses the rebuild snapshot, and a purge may free a snapshot that is removable.
+			name: "backing file counts against the max count", limit: 3, snaps: snapshots(2, 0), backingImage: true, expected: true,
+		},
+		{name: "without a backing image the same snapshots fit", limit: 3, snaps: snapshots(2, 0), expected: false},
+		{
+			// A failed listing keeps the map of an earlier poll: after the last free slot was used, it still shows room.
+			name: "failed listing with a stale map", limit: 3, snaps: snapshots(1, 0), listingError: "rpc error: unavailable", expected: true,
+		},
+		{name: "no snapshots reported yet", limit: 10, snaps: nil, expected: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &longhorn.Engine{
+				Spec:   longhorn.EngineSpec{SnapshotMaxCount: tc.limit},
+				Status: longhorn.EngineStatus{Snapshots: tc.snaps, SnapshotsError: tc.listingError},
+			}
+			require.Equal(t, tc.expected, isSnapshotCapacityReached(engine, tc.backingImage))
+		})
+	}
+}
+
+// TestShouldSkipPreRebuildPurge ties the two conditions together: the purge is skipped only for a reused replica of a
+// volume that still has room for the rebuild snapshot.
+func TestShouldSkipPreRebuildPurge(t *testing.T) {
+	reused := &longhorn.Replica{Spec: longhorn.ReplicaSpec{RebuildRetryCount: 1, LastHealthyAt: "2026-12-01T00:00:00Z"}}
+	fresh := &longhorn.Replica{Spec: longhorn.ReplicaSpec{RebuildRetryCount: scheduler.FailedReplicaMaxRetryCount}}
+	roomy := &longhorn.Engine{
+		Spec:   longhorn.EngineSpec{SnapshotMaxCount: 10},
+		Status: longhorn.EngineStatus{Snapshots: map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: {Name: etypes.VolumeHeadName}}},
+	}
+	full := &longhorn.Engine{
+		Spec: longhorn.EngineSpec{SnapshotMaxCount: 1},
+		Status: longhorn.EngineStatus{Snapshots: map[string]*longhorn.SnapshotInfo{
+			etypes.VolumeHeadName: {Name: etypes.VolumeHeadName},
+			"user":                {Name: "user", UserCreated: true},
+		}},
+	}
+
+	stale := roomy.DeepCopy()
+	stale.Status.SnapshotsError = "rpc error: unavailable"
+	v1 := roomy.DeepCopy()
+	v1.Spec.DataEngine = longhorn.DataEngineTypeV1
+	v2 := roomy.DeepCopy()
+	v2.Spec.DataEngine = longhorn.DataEngineTypeV2
+
+	require.True(t, shouldSkipPreRebuildPurge(reused, v1, false), "a reused replica of a v1 volume with room keeps its data in sync")
+	require.False(t, shouldSkipPreRebuildPurge(reused, v2, false), "a v2 volume is not covered by the fix and keeps the purge")
+	require.True(t, shouldSkipPreRebuildPurge(reused, roomy, false), "a reused replica of a volume with room keeps its data in sync")
+	require.False(t, shouldSkipPreRebuildPurge(reused, full, false), "at the snapshot capacity the rebuild needs the purge to make room")
+	require.False(t, shouldSkipPreRebuildPurge(reused, stale, false), "the usage is unknown after a failed listing, so the purge stays")
+	require.False(t, shouldSkipPreRebuildPurge(fresh, roomy, false), "a fresh replacement replica has no data to keep")
+}
+
+// The engine also refuses the rebuild snapshot when the head file is larger than what is left of the snapshot max size
+// of the volume, whatever the counts are. The counts of these cases stay far below any limit, so only the bytes decide.
+func TestIsSnapshotCapacityReachedByBytes(t *testing.T) {
+	const gib = int64(1) << 30
+
+	snapshot := func(size string, removed bool) *longhorn.SnapshotInfo {
+		return &longhorn.SnapshotInfo{Size: size, Removed: removed, UserCreated: !removed}
+	}
+	head := func(size int64) *longhorn.SnapshotInfo {
+		return &longhorn.SnapshotInfo{Size: strconv.FormatInt(size, 10)}
+	}
+
+	tests := []struct {
+		name         string
+		limit        int64
+		snaps        map[string]*longhorn.SnapshotInfo
+		backingImage bool
+		expected     bool
+	}{
+		{
+			name:     "no size limit",
+			limit:    0,
+			snaps:    map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: head(100 * gib), "a": snapshot(strconv.FormatInt(100*gib, 10), false)},
+			expected: false,
+		},
+		{
+			name:     "head fits in what is left",
+			limit:    10 * gib,
+			snaps:    map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: head(gib), "a": snapshot(strconv.FormatInt(8*gib, 10), false)},
+			expected: false,
+		},
+		{
+			// 9 GiB used and a 2 GiB head with a 10 GiB limit: the counts are low, but the add fails.
+			name:     "head is larger than what is left",
+			limit:    10 * gib,
+			snaps:    map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: head(2 * gib), "a": snapshot(strconv.FormatInt(9*gib, 10), false)},
+			expected: true,
+		},
+		{
+			// The engine refuses only a head that is larger than what is left.
+			name:     "head is as large as what is left",
+			limit:    10 * gib,
+			snaps:    map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: head(2 * gib), "a": snapshot(strconv.FormatInt(8*gib, 10), false)},
+			expected: false,
+		},
+		{
+			name:  "removed snapshots do not use the limit",
+			limit: 10 * gib,
+			snaps: map[string]*longhorn.SnapshotInfo{
+				etypes.VolumeHeadName: head(2 * gib),
+				"a":                   snapshot(strconv.FormatInt(5*gib, 10), false),
+				"b":                   snapshot(strconv.FormatInt(50*gib, 10), true),
+			},
+			expected: false,
+		},
+		{
+			name:     "a size that cannot be read keeps the purge",
+			limit:    10 * gib,
+			snaps:    map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: head(gib), "a": snapshot("", false)},
+			expected: true,
+		},
+		{
+			// The engine adds the actual size of the backing file to the usage, which the listing does not have.
+			name:         "a backing image keeps the purge when there is a size limit",
+			limit:        10 * gib,
+			snaps:        map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: head(gib), "a": snapshot(strconv.FormatInt(gib, 10), false)},
+			backingImage: true,
+			expected:     true,
+		},
+		{
+			name:         "a backing image without a size limit",
+			limit:        0,
+			snaps:        map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: head(gib), "a": snapshot(strconv.FormatInt(gib, 10), false)},
+			backingImage: true,
+			expected:     false,
+		},
+		{
+			name:     "no head in the listing keeps the purge",
+			limit:    10 * gib,
+			snaps:    map[string]*longhorn.SnapshotInfo{"a": snapshot(strconv.FormatInt(gib, 10), false)},
+			expected: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &longhorn.Engine{
+				Spec:   longhorn.EngineSpec{SnapshotMaxSize: tc.limit},
+				Status: longhorn.EngineStatus{Snapshots: tc.snaps},
+			}
+			require.Equal(t, tc.expected, isSnapshotCapacityReached(engine, tc.backingImage))
+		})
+	}
+}
+
+// The messages are the ones of canDoSnapshot in longhorn-engine (pkg/controller/control.go), wrapped as the proxy and
+// the instance manager pass them on.
+func TestIsSnapshotCapacityError(t *testing.T) {
+	tests := map[string]struct {
+		err      error
+		expected bool
+	}{
+		"nil":             {nil, false},
+		"count":           {fmt.Errorf("snapshot count usage %d is equal or larger than snapshotMaxCount %d", 3, 3), true},
+		"total":           {fmt.Errorf("snapshot count total is already too big: %v", 250), true},
+		"size":            {fmt.Errorf("snapshot free space %d is not enough for head file %d", 1024, 4096), true},
+		"wrapped by rpc":  {fmt.Errorf("failed to add replica tcp://10.0.0.1:10000: rpc error: code = Unknown desc = snapshot count usage 3 is equal or larger than snapshotMaxCount 3"), true},
+		"other failure":   {fmt.Errorf("failed to add replica: connection refused"), false},
+		"replica exists":  {fmt.Errorf("replica tcp://10.0.0.1:10000 already exists"), false},
+		"snapshot failed": {fmt.Errorf("failed to create snapshot"), false},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tc.expected, isSnapshotCapacityError(tc.err))
+		})
+	}
+}
+
+// capacityRefusingProxy refuses the first ReplicaAdd for capacity and, at that moment, hands the engine to another
+// controller. It records what the old owner still sends.
+type capacityRefusingProxy struct {
+	*mockEngineClientProxy
+	onFirstAdd func()
+	addCalls   int
+	purgeCalls int
+}
+
+func (p *capacityRefusingProxy) ReplicaAdd(_ engineapi.DataEngineObject, _, _ string, _, _ bool, _ *etypes.FileLocalSync, _, _ int64, _ *imrpc.LinkedCloneSource) error {
+	p.addCalls++
+	if p.addCalls == 1 && p.onFirstAdd != nil {
+		p.onFirstAdd()
+	}
+	return fmt.Errorf("snapshot count usage 3 is equal or larger than snapshotMaxCount 3")
+}
+
+func (p *capacityRefusingProxy) SnapshotPurge(_ engineapi.DataEngineObject) error {
+	p.purgeCalls++
+	return nil
+}
+
+// The retry after a capacity refusal purges the healthy replicas. A controller that lost the engine while the first
+// ReplicaAdd ran must neither purge nor add again: the new owner rebuilds the replica.
+func TestRunRebuildDoesNotPurgeAfterLosingEngineOwnership(t *testing.T) {
+	assert := require.New(t)
+	datastore.SkipListerCheck = true
+
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+
+	logger := logrus.New()
+	logger.Out = io.Discard
+	ec := &EngineController{
+		baseController:    newBaseController("longhorn-engine", logger),
+		controllerID:      TestNode1,
+		ds:                datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories),
+		eventRecorder:     record.NewFakeRecorder(100),
+		backoff:           flowcontrol.NewBackOff(time.Second*10, time.Minute*5),
+		rebuildingEngines: map[string]bool{}, rebuildingEnginesMutex: &sync.RWMutex{},
+	}
+
+	volume := &longhorn.Volume{ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace}}
+	assert.NoError(informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Add(volume))
+
+	// Room for the rebuild snapshot, so the purge is skipped and the first ReplicaAdd is the only prediction.
+	engine := &longhorn.Engine{
+		ObjectMeta: metav1.ObjectMeta{Name: TestEngineName, Namespace: TestNamespace},
+		Spec: longhorn.EngineSpec{
+			InstanceSpec:     longhorn.InstanceSpec{VolumeName: TestVolumeName},
+			SnapshotMaxCount: 10,
+		},
+		Status: longhorn.EngineStatus{
+			InstanceStatus: longhorn.InstanceStatus{OwnerID: TestNode1},
+			Snapshots:      map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: {Name: etypes.VolumeHeadName}},
+		},
+	}
+	eIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
+	assert.NoError(eIndexer.Add(engine))
+
+	replica := &longhorn.Replica{
+		ObjectMeta: metav1.ObjectMeta{Name: TestReplicaName, Namespace: TestNamespace},
+		Spec: longhorn.ReplicaSpec{
+			InstanceSpec:      longhorn.InstanceSpec{VolumeName: TestVolumeName, NodeID: TestNode1},
+			RebuildRetryCount: 1,
+			LastHealthyAt:     "2026-12-01T00:00:00Z",
+		},
+	}
+
+	proxy := &capacityRefusingProxy{mockEngineClientProxy: &mockEngineClientProxy{EngineSimulator: &engineapi.EngineSimulator{}}}
+	proxy.onFirstAdd = func() {
+		moved := engine.DeepCopy()
+		moved.Status.OwnerID = TestNode2
+		assert.NoError(eIndexer.Update(moved))
+	}
+
+	rc := &rebuildContext{
+		log:           logrus.NewEntry(logger),
+		engine:        engine,
+		currentEngine: engine,
+		rebuildProxy:  proxy,
+		cleanupProxy:  proxy,
+		replica:       replica,
+		replicaName:   TestReplicaName,
+		replicaURL:    "tcp://10.0.0.1:10000",
+		addr:          "tcp://10.0.0.1:10000",
+		autoCleanup:   true,
+	}
+	ec.runRebuild(rc, TestEngineName)
+
+	assert.Equal(1, proxy.addCalls, "the former owner must not add the replica again")
+	assert.Equal(0, proxy.purgeCalls, "the former owner must not purge the healthy replicas")
 }
