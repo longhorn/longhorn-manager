@@ -20,6 +20,11 @@ func CSICommand() *cli.Command {
 				Usage: "CSI endpoint",
 			},
 			&cli.StringFlag{
+				Name:  "controller-endpoint",
+				Value: csi.GetCSIControllerEndpoint(),
+				Usage: "CSI endpoint for the controller sidecars, without the node service",
+			},
+			&cli.StringFlag{
 				Name:  "drivername",
 				Value: types.LonghornDriverName,
 				Usage: "Name of the CSI driver",
@@ -53,6 +58,7 @@ func runCSI(cmd *cli.Command) error {
 	return manager.Run(cmd.String("drivername"),
 		cmd.String("nodeid"),
 		cmd.String("endpoint"),
+		cmd.String("controller-endpoint"),
 		identityVersion,
 		cmd.String("manager-url"),
 		cmd.Bool("volume-group-snapshot-enabled"))

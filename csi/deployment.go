@@ -28,12 +28,19 @@ const (
 
 	DefaultCSIPodAntiAffinityPreset      = CSIPodAntiAffinityPresetSoft
 	DefaultCSISocketFileName             = "csi.sock"
+	DefaultCSIControllerSocketFileName   = "csi-controller.sock"
 	DefaultCSIRegistrationDirSuffix      = "/plugins_registry"
 	DefaultCSIPluginsDirSuffix           = "/plugins/"
 	DefaultKubernetesCSIDirSuffix        = "/kubernetes.io/csi/"
 	DefaultInContainerCSISocketDir       = "/csi/"
 	DefaultInContainerCSIRegistrationDir = "/registration"
 	DefaultCSILivenessProbePort          = 9808
+
+	// The csi-attacher, csi-provisioner, csi-resizer and csi-snapshotter
+	// containers run as the distroless "nonroot" user and group. The plugin
+	// gives this group its controller socket so they can connect without root.
+	CSISidecarUserID  = 65532
+	CSISidecarGroupID = 65532
 
 	AnnotationCSIGitCommit             = types.LonghornDriverName + "/git-commit"
 	AnnotationCSIVersion               = types.LonghornDriverName + "/version"
@@ -325,6 +332,7 @@ func NewPluginDeployment(namespace, serviceAccount, nodeDriverRegistrarImage, li
 		"csi",
 		"--nodeid=$(NODE_ID)",
 		"--endpoint=$(CSI_ENDPOINT)",
+		"--controller-endpoint=" + GetCSIControllerEndpoint(),
 		fmt.Sprintf("--drivername=%s", types.LonghornDriverName),
 		"--manager-url=" + managerURL,
 	}

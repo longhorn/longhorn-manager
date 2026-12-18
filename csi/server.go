@@ -33,13 +33,32 @@ import (
 	"google.golang.org/grpc"
 )
 
-func NewNonBlockingGRPCServer() *NonBlockingGRPCServer {
-	return &NonBlockingGRPCServer{}
+type ServerOption func(*NonBlockingGRPCServer)
+
+// WithSocketGroup gives group gid read-write access to the server's unix
+// socket. Without it, the socket keeps the owner and mode it is created with.
+func WithSocketGroup(gid int) ServerOption {
+	return func(s *NonBlockingGRPCServer) {
+		s.socketGroupID = &gid
+	}
+}
+
+// NewNonBlockingGRPCServer creates the gRPC server up front, so Stop and
+// ForceStop are safe to call from another goroutine once it returns.
+func NewNonBlockingGRPCServer(opts ...ServerOption) *NonBlockingGRPCServer {
+	s := &NonBlockingGRPCServer{
+		server: grpc.NewServer(grpc.UnaryInterceptor(logGRPC)),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 type NonBlockingGRPCServer struct {
-	wg     sync.WaitGroup
-	server *grpc.Server
+	wg            sync.WaitGroup
+	server        *grpc.Server
+	socketGroupID *int
 }
 
 func (s *NonBlockingGRPCServer) Start(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer, gcs *GroupControllerServer) {
@@ -63,6 +82,7 @@ func (s *NonBlockingGRPCServer) ForceStop() {
 }
 
 func (s *NonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer, gcs *GroupControllerServer) {
+	defer s.wg.Done()
 
 	proto, addr, err := parseEndpoint(endpoint)
 	if err != nil {
@@ -81,11 +101,13 @@ func (s *NonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, c
 		logrus.Fatalf("Failed to listen: %v", err)
 	}
 
-	opts := []grpc.ServerOption{
-		grpc.UnaryInterceptor(logGRPC),
+	if proto == "unix" && s.socketGroupID != nil {
+		if err := grantSocketAccess(addr, *s.socketGroupID); err != nil {
+			logrus.WithError(err).Fatalf("Failed to grant group %v access to %s", *s.socketGroupID, addr)
+		}
 	}
-	server := grpc.NewServer(opts...)
-	s.server = server
+
+	server := s.server
 
 	if ids != nil {
 		csi.RegisterIdentityServer(server, ids)
@@ -107,6 +129,16 @@ func (s *NonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, c
 		log.Println(err)
 	}
 
+}
+
+// grantSocketAccess limits the socket to read-write for its owner and group
+// gid. Connecting to a unix socket needs write permission. Changing the group
+// first means the creator's group never has write access.
+func grantSocketAccess(path string, gid int) error {
+	if err := os.Chown(path, -1, gid); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0660)
 }
 
 func parseEndpoint(ep string) (string, string, error) {
