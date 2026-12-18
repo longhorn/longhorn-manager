@@ -33,6 +33,62 @@ func UpgradeResources(namespace string, lhClient *lhclientset.Clientset, kubeCli
 		return err
 	}
 
+	if err := updateSettings(namespace, lhClient, kubeClient, resourceMaps); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func updateSettings(namespace string, lhClient *lhclientset.Clientset, kubeClient clientset.Interface, resourceMaps map[string]interface{}) (err error) {
+	defer func() {
+		err = errors.Wrapf(err, upgradeLogPrefix+"upgrade settings failed")
+	}()
+
+	settingMap, err := upgradeutil.ListAndUpdateSettingsInProvidedCache(namespace, lhClient, resourceMaps)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return errors.Wrapf(err, "failed to list all existing Longhorn settings during the settings upgrade")
+	}
+
+	pairs := [][2]types.SettingName{
+		{
+			types.SettingNameTaintToleration,
+			types.SettingNameCSISidecarComponentTaintToleration,
+		},
+		{
+			types.SettingNameSystemManagedComponentsNodeSelector,
+			types.SettingNameSystemManagedCSISidecarComponentsNodeSelector,
+		},
+	}
+
+	for _, pair := range pairs {
+		oldName, newName := string(pair[0]), string(pair[1])
+		if _, exists := settingMap[newName]; exists {
+			continue
+		}
+		src, exists := settingMap[oldName]
+		if !exists || src.Value == "" {
+			continue
+		}
+		newSetting := &longhorn.Setting{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      newName,
+				Namespace: namespace,
+			},
+			Value: src.Value,
+		}
+		created, err := lhClient.LonghornV1beta2().Settings(namespace).Create(context.TODO(), newSetting, metav1.CreateOptions{})
+		if err != nil && !apierrors.IsAlreadyExists(err) {
+			return errors.Wrapf(err, "failed to create setting %s", newName)
+		}
+		if created != nil {
+			settingMap[newName] = created
+		}
+	}
+
 	return nil
 }
 
