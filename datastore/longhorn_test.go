@@ -10,9 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -538,4 +540,112 @@ func TestGetVolumeCurrentEngineFrontendDoesNotPromoteCachedEngineFrontend(t *tes
 	efs, err := ds.ListEngineFrontends()
 	require.NoError(t, err)
 	assert.False(t, efs[cachedEF.Name].Spec.Active, "readers of the cache must not see the in-memory promotion")
+}
+
+func TestGetReadyNodeDiskForBackingImage(t *testing.T) {
+	const namespace = "longhorn-system"
+	newNode := func(name string, diskUUIDs ...string) *longhorn.Node {
+		node := &longhorn.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec:       longhorn.NodeSpec{AllowScheduling: true, Disks: map[string]longhorn.DiskSpec{}},
+			Status: longhorn.NodeStatus{
+				Conditions: []longhorn.Condition{{Type: longhorn.NodeConditionTypeSchedulable, Status: longhorn.ConditionStatusTrue}},
+				DiskStatus: map[string]*longhorn.DiskStatus{},
+			},
+		}
+		for _, diskUUID := range diskUUIDs {
+			node.Spec.Disks[diskUUID] = longhorn.DiskSpec{Type: longhorn.DiskTypeFilesystem, AllowScheduling: true}
+			node.Status.DiskStatus[diskUUID] = &longhorn.DiskStatus{
+				DiskUUID:   diskUUID,
+				Conditions: []longhorn.Condition{{Type: longhorn.DiskConditionTypeSchedulable, Status: longhorn.ConditionStatusTrue}},
+			}
+		}
+		return node
+	}
+
+	for _, tc := range []struct {
+		name         string
+		nodes        []*longhorn.Node
+		kubeLabels   map[string]map[string]string
+		nodeSelector string
+		copyDisks    []string
+		evictDisks   []string
+		wantNode     string
+		wantErr      bool
+	}{
+		{
+			name:      "prefer a node without a copy",
+			nodes:     []*longhorn.Node{newNode("node-1", "disk-1a", "disk-1b"), newNode("node-2", "disk-2a")},
+			copyDisks: []string{"disk-1a"},
+			wantNode:  "node-2",
+		},
+		{
+			name:      "fall back to a node with a copy",
+			nodes:     []*longhorn.Node{newNode("node-1", "disk-1a", "disk-1b"), newNode("node-2", "disk-2a")},
+			copyDisks: []string{"disk-1a", "disk-2a"},
+			wantNode:  "node-1",
+		},
+		{
+			name:       "a copy being evicted does not hold its node",
+			nodes:      []*longhorn.Node{newNode("node-1", "disk-1a", "disk-1b"), newNode("node-2", "disk-2a", "disk-2b")},
+			copyDisks:  []string{"disk-2a"},
+			evictDisks: []string{"disk-1a"},
+			wantNode:   "node-1",
+		},
+		{
+			name:         "skip a node outside the system managed components node selector",
+			nodes:        []*longhorn.Node{newNode("node-1", "disk-1a"), newNode("node-2", "disk-2a")},
+			kubeLabels:   map[string]map[string]string{"node-1": {}, "node-2": {"storage": "true"}},
+			nodeSelector: "storage:true",
+			wantNode:     "node-2",
+		},
+		{
+			name:         "no node in the system managed components node selector",
+			nodes:        []*longhorn.Node{newNode("node-1", "disk-1a")},
+			kubeLabels:   map[string]map[string]string{"node-1": {}},
+			nodeSelector: "storage:true",
+			wantErr:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := lhinformerfactory.NewSharedInformerFactory(lhfake.NewSimpleClientset(), 0) // nolint: staticcheck
+			nodeInformer := factory.Longhorn().V1beta2().Nodes()
+			settingInformer := factory.Longhorn().V1beta2().Settings()
+			for _, node := range tc.nodes {
+				require.NoError(t, nodeInformer.Informer().GetIndexer().Add(node))
+			}
+			ds := &DataStore{namespace: namespace, nodeLister: nodeInformer.Lister(), settingLister: settingInformer.Lister()}
+			if tc.nodeSelector != "" {
+				require.NoError(t, settingInformer.Informer().GetIndexer().Add(&longhorn.Setting{
+					ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameSystemManagedComponentsNodeSelector), Namespace: namespace},
+					Value:      tc.nodeSelector,
+				}))
+			}
+			kubeNodeInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes() // nolint: staticcheck
+			for name, nodeLabels := range tc.kubeLabels {
+				require.NoError(t, kubeNodeInformer.Informer().GetIndexer().Add(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: nodeLabels}}))
+			}
+			ds.kubeNodeLister = kubeNodeInformer.Lister()
+
+			bi := &longhorn.BackingImage{Spec: longhorn.BackingImageSpec{DiskFileSpecMap: map[string]*longhorn.BackingImageDiskFileSpec{}}}
+			for _, diskUUID := range tc.copyDisks {
+				bi.Spec.DiskFileSpecMap[diskUUID] = &longhorn.BackingImageDiskFileSpec{}
+			}
+			for _, diskUUID := range tc.evictDisks {
+				bi.Spec.DiskFileSpecMap[diskUUID] = &longhorn.BackingImageDiskFileSpec{EvictionRequested: true}
+			}
+
+			// The node order is shuffled, so repeat to catch a wrong pick.
+			for i := 0; i < 50; i++ {
+				node, diskName, err := ds.GetReadyNodeDiskForBackingImage(bi, longhorn.DataEngineTypeV1, nil)
+				if tc.wantErr {
+					require.Error(t, err)
+					continue
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantNode, node.Name)
+				assert.NotContains(t, bi.Spec.DiskFileSpecMap, diskName)
+			}
+		})
+	}
 }
