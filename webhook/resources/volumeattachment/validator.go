@@ -165,6 +165,13 @@ func (v *volumeAttachmentValidator) verifyStrictLocalVolumeAttachment(va *longho
 		return werror.NewInvalidError(err.Error(), "spec.volume")
 	}
 
+	if len(replicas) == 0 {
+		// Nothing is placed yet, so there is no replica node to stay on.
+		// Rejecting here would also block the detach of a volume whose
+		// replica never scheduled, making the volume undeletable.
+		return nil
+	}
+
 	if len(replicas) != 1 {
 		err := fmt.Errorf("BUG: replica should be 1 for %v volume %v", longhorn.DataLocalityStrictLocal, vol.Name)
 		return werror.NewInvalidError(err.Error(), "spec.volume")

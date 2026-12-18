@@ -383,7 +383,14 @@ func (rcs *ReplicaScheduler) getNodeCandidates(nodes map[string]*longhorn.Node, 
 	}
 
 	if len(nodeCandidates) == 0 {
-		errs.Append(longhorn.ErrorReplicaScheduleEngineImageNotReady,
+		// The local engine's instance manager runs only on nodes with an lvm
+		// disk, so the generic engine-image wording would point at the wrong
+		// knob.
+		scheduleErrorReason := longhorn.ErrorReplicaScheduleEngineImageNotReady
+		if types.IsDataEngineLocal(schedulingReplica.Spec.DataEngine) {
+			scheduleErrorReason = longhorn.ErrorReplicaScheduleLocalInstanceManagerNotReady
+		}
+		errs.Append(scheduleErrorReason,
 			fmt.Errorf("no nodes found with a ready instance manager and a ready data engine image for scheduling replica %v", schedulingReplica.Name))
 		return map[string]*longhorn.Node{}, errs
 	}

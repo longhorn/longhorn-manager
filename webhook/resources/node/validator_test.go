@@ -117,6 +117,20 @@ func TestValidateLVMDiskDevices(t *testing.T) {
 			},
 			errorMessages: []string{"already the path of block disk disk-block"},
 		},
+		{
+			name: "trailing separator leaves an empty device",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-lvm": {Type: longhorn.DiskTypeLVM, Path: "/dev/loop9;"},
+			},
+			errorMessages: []string{"empty device", "/dev/loop9;"},
+		},
+		{
+			name: "path with no device at all",
+			disks: map[string]longhorn.DiskSpec{
+				"disk-lvm": {Type: longhorn.DiskTypeLVM, Path: ";"},
+			},
+			errorMessages: []string{"lists no block device"},
+		},
 	}
 
 	for _, tc := range testCases {

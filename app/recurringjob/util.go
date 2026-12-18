@@ -141,8 +141,9 @@ func filterVolumesForJob(allowDetached bool, volumes []longhorn.Volume, filterNa
 			continue
 		}
 
-		// The local data engine does not support snapshots or backups yet,
-		// and the snapshot webhook rejects them.
+		// The local data engine does not support snapshots, backups, or
+		// filesystem trim yet; the webhooks and the volume manager reject
+		// them.
 		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
 			logger.Infof("Skip job for local data engine volume %v", volume.Name)
 			continue

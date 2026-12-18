@@ -485,6 +485,14 @@ func DeleteDisk(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDr
 		return errors.New("disk service client is nil")
 	}
 
+	// An lvm disk without a UUID never created its volume group, so there is
+	// nothing to release, and deleting by path alone is dangerous: an aliased
+	// path, e.g. a symlink to another disk's device, resolves to that disk's
+	// volume group and would destroy it.
+	if diskType == longhorn.DiskTypeLVM && diskUUID == "" {
+		return nil
+	}
+
 	return client.DiskDelete(string(diskType), diskName, diskUUID, diskPath, diskDriver)
 }
 
