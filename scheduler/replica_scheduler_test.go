@@ -2103,6 +2103,79 @@ func (s *TestSuite) TestIsSchedulableToDiskConsiderDiskPressure(c *C) {
 	}
 }
 
+func (s *TestSuite) TestIsDiskNotFull(c *C) {
+	replicaScheduler := NewReplicaScheduler(nil)
+
+	testCases := map[string]struct {
+		info     *DiskSchedulingInfo
+		expected bool
+	}{
+		"enough actual free space even when scheduled space exceeds over-provision limit": {
+			info: &DiskSchedulingInfo{
+				StorageMaximum:             1000,
+				StorageAvailable:           995,
+				StorageScheduled:           1500,
+				OverProvisioningPercentage: 100,
+				MinimalAvailablePercentage: 25,
+			},
+			expected: true,
+		},
+		"available space equals minimal threshold": {
+			info: &DiskSchedulingInfo{
+				StorageMaximum:             1000,
+				StorageAvailable:           250,
+				MinimalAvailablePercentage: 25,
+			},
+			expected: false,
+		},
+		"available space below minimal threshold": {
+			info: &DiskSchedulingInfo{
+				StorageMaximum:             1000,
+				StorageAvailable:           249,
+				MinimalAvailablePercentage: 25,
+			},
+			expected: false,
+		},
+		"invalid storage maximum": {
+			info: &DiskSchedulingInfo{
+				StorageMaximum:             0,
+				StorageAvailable:           995,
+				MinimalAvailablePercentage: 25,
+			},
+			expected: false,
+		},
+		"available storage is not positive": {
+			info: &DiskSchedulingInfo{
+				StorageMaximum:             1000,
+				StorageAvailable:           0,
+				MinimalAvailablePercentage: 25,
+			},
+			expected: false,
+		},
+	}
+
+	for name, tc := range testCases {
+		fmt.Printf("testing %v\n", name)
+		c.Assert(replicaScheduler.IsDiskNotFull(tc.info), Equals, tc.expected, Commentf("scenario: %s", name))
+	}
+}
+
+func (s *TestSuite) TestScheduledSpaceLimitStillRejectsNewAllocation(c *C) {
+	replicaScheduler := NewReplicaScheduler(nil)
+	info := &DiskSchedulingInfo{
+		StorageMaximum:             1000,
+		StorageAvailable:           995,
+		StorageScheduled:           1500,
+		OverProvisioningPercentage: 100,
+		MinimalAvailablePercentage: 25,
+	}
+
+	isSchedulable, message := replicaScheduler.IsSchedulableToDisk(100, 0, info)
+	c.Assert(isSchedulable, Equals, false)
+	c.Assert(message, Matches, ".*Scheduling space condition failed.*")
+	c.Assert(replicaScheduler.IsDiskNotFull(info), Equals, true)
+}
+
 func getTestNow() time.Time {
 	now, _ := time.Parse(time.RFC3339, TestTimeNow)
 	return now
