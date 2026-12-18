@@ -1072,3 +1072,18 @@ func TestSplitLVMDiskPath(t *testing.T) {
 		}
 	}
 }
+
+func TestLVMDiskPathHasEmptyElement(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/dev/sdb":           false,
+		"/dev/sdb;/dev/sdc":  false,
+		"/dev/sdb;":          true,
+		";/dev/sdb":          true,
+		"/dev/sdb; ;/dev/sd": true,
+		"":                   true,
+	} {
+		if got := LVMDiskPathHasEmptyElement(path); got != want {
+			t.Errorf("LVMDiskPathHasEmptyElement(%q) = %v, want %v", path, got, want)
+		}
+	}
+}

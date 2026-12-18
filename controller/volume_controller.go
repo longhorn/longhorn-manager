@@ -883,7 +883,13 @@ func (c *VolumeController) ReconcileEngineReplicaState(v *longhorn.Volume, es ma
 			case longhorn.VolumeRobustnessFaulted:
 				c.eventRecorder.Eventf(v, corev1.EventTypeWarning, constant.EventReasonFaulted, "volume %v became faulted", v.Name)
 			case longhorn.VolumeRobustnessUnknown:
-				c.eventRecorder.Eventf(v, corev1.EventTypeWarning, constant.EventReasonUnknown, "volume %v robustness is unknown", v.Name)
+				// A detached or still unscheduled local volume sits at
+				// unknown by construction; only losing sight of a healthy
+				// volume, e.g. during an instance manager restart, is
+				// worth an event.
+				if oldRobustness == longhorn.VolumeRobustnessHealthy {
+					c.eventRecorder.Eventf(v, corev1.EventTypeWarning, constant.EventReasonUnknown, "volume %v robustness is unknown", v.Name)
+				}
 			}
 		}
 		return nil
@@ -7929,6 +7935,27 @@ func (c *VolumeController) ReconcilePersistentVolume(volume *longhorn.Volume) er
 	}()
 
 	if volume.Spec.DataLocality == longhorn.DataLocalityStrictLocal && volume.Spec.NodeID != "" {
+		// A local volume can land on a node that cannot hold it, e.g. one
+		// without an lvm disk, when capacity tracking is off. Pinning the PV
+		// to that node would trap the workload there forever; hold off until
+		// the replica really sits on the attachment node, so deleting the pod
+		// still lets the scheduler pick a usable node.
+		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
+			replicas, err := c.ds.ListVolumeReplicas(volume.Name)
+			if err != nil {
+				return err
+			}
+			placed := false
+			for _, r := range replicas {
+				if r.Spec.NodeID == volume.Spec.NodeID {
+					placed = true
+					break
+				}
+			}
+			if !placed {
+				return nil
+			}
+		}
 		// PV nodeAffinity may already be set via CSI accessibleTopology and is immutable.
 		// Ref: https://github.com/longhorn/longhorn/issues/12261
 		pv.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{

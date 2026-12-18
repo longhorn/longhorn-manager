@@ -61,6 +61,7 @@ const (
 	ErrorReplicaScheduleNodeNotFound                      = "node not found"
 	ErrorReplicaScheduleNodeUnavailable                   = "nodes are unavailable"
 	ErrorReplicaScheduleEngineImageNotReady               = "none of the node candidates contains a ready engine image"
+	ErrorReplicaScheduleLocalInstanceManagerNotReady      = "none of the node candidates runs a ready local instance manager; the local data engine serves volumes only on nodes with an lvm disk"
 	ErrorReplicaScheduleHardNodeAffinityNotSatisfied      = "hard affinity cannot be satisfied"
 	ErrorReplicaScheduleTopologyNotSatisfied              = "topology requirement cannot be satisfied"
 	ErrorReplicaScheduleVolumeAntiAffinityNotSatisfied    = "volume anti-affinity cannot be satisfied"

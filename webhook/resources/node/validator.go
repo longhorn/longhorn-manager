@@ -135,6 +135,12 @@ func validateLVMDiskDevices(disks map[string]longhorn.DiskSpec) error {
 		if len(devices) == 0 {
 			return fmt.Errorf("LVM disk %v lists no block device in its path %q", name, disk.Path)
 		}
+		// SplitLVMDiskPath silently drops empty elements, e.g. a trailing
+		// separator, but the stored path is immutable, so reject the typo
+		// here instead of keeping it forever.
+		if types.LVMDiskPathHasEmptyElement(disk.Path) {
+			return fmt.Errorf("LVM disk %v has an empty device in its path %q", name, disk.Path)
+		}
 		for _, device := range devices {
 			if owner, listed := owners[device]; listed {
 				if owner == name {

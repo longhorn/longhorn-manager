@@ -788,6 +788,12 @@ func (m *VolumeManager) TrimFilesystem(name string) (v *longhorn.Volume, err err
 		return nil, err
 	}
 
+	// A local volume is mounted from its device-mapper device, not from
+	// /dev/longhorn/<volume>, so the mount point lookup below cannot find it.
+	if types.IsDataEngineLocal(v.Spec.DataEngine) {
+		return nil, fmt.Errorf("filesystem trim is not supported for local data engine volumes yet")
+	}
+
 	// Block mode volume does not support filesystem trim because Longhorn trims volume by fstrim command.
 	// The fstrim command applies to the mounted filesystem.
 	// If the volume is in block mode, Longhorn is unable to know where the filesystem is and cannot execute the fstrim command.

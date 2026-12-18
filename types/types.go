@@ -1930,3 +1930,16 @@ func SplitLVMDiskPath(diskPath string) []string {
 	}
 	return elements
 }
+
+// LVMDiskPathHasEmptyElement reports whether the path lists an empty block
+// device, such as a trailing separator. SplitLVMDiskPath drops the empty
+// element silently, so the webhook uses this to reject the path instead of
+// storing the typo in the immutable field.
+func LVMDiskPathHasEmptyElement(diskPath string) bool {
+	for _, element := range strings.Split(diskPath, lvmDiskPathSeparator) {
+		if strings.TrimSpace(element) == "" {
+			return true
+		}
+	}
+	return false
+}

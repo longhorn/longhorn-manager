@@ -33,6 +33,12 @@ func GetEngineBinaryClient(ds *datastore.DataStore, volumeName, nodeID string) (
 	if types.IsDataEngineV2(e.Spec.DataEngine) {
 		return nil, nil
 	}
+	// A local engine runs no engine binary API at all, so answer the legacy
+	// volume actions, e.g. snapshotCreate and snapshotList, with a clear
+	// rejection instead of dialing an empty address.
+	if types.IsDataEngineLocal(e.Spec.DataEngine) {
+		return nil, fmt.Errorf("volume %v uses the local data engine, which does not support snapshot or other engine operations yet", volumeName)
+	}
 	if e.Status.CurrentState != longhorn.InstanceStateRunning {
 		return nil, fmt.Errorf("engine is not running")
 	}
