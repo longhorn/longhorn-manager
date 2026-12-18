@@ -3990,6 +3990,16 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 		return nil, "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameAllowEmptyDiskSelectorVolume)
 	}
 
+	systemManagedComponentsNodeSelector, err := s.GetSettingSystemManagedComponentsNodeSelector()
+	if err != nil {
+		return nil, "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameSystemManagedComponentsNodeSelector)
+	}
+
+	// A node that already holds a copy is used only when no other node has a
+	// suitable disk, so the copies spread across nodes when possible.
+	var fallbackNode *longhorn.Node
+	fallbackDiskName := ""
+
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	r.Shuffle(len(nodeList), func(i, j int) { nodeList[i], nodeList[j] = nodeList[j], nodeList[i] })
 	for _, node := range nodeList {
@@ -4003,6 +4013,20 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 		if types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeSchedulable).Status != longhorn.ConditionStatusTrue {
 			continue
 		}
+		// The backing image manager pod cannot run on a node outside the system managed components node selector.
+		if len(systemManagedComponentsNodeSelector) > 0 {
+			kubeNode, err := s.GetKubernetesNodeRO(node.Name)
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, "", errors.Wrapf(err, "failed to get Kubernetes node %v", node.Name)
+			}
+			if !labels.SelectorFromSet(systemManagedComponentsNodeSelector).Matches(labels.Set(kubeNode.Labels)) {
+				continue
+			}
+		}
+		nodeHasCopy := hasBackingImageCopyOnNode(backingImage, node)
 		for diskName, diskStatus := range node.Status.DiskStatus {
 			diskSpec, exists := node.Spec.Disks[diskName]
 			if !exists {
@@ -4029,11 +4053,32 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 			if types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeSchedulable).Status != longhorn.ConditionStatusTrue {
 				continue
 			}
-			return node.DeepCopy(), diskName, nil
+			if !nodeHasCopy {
+				return node.DeepCopy(), diskName, nil
+			}
+			if fallbackNode == nil {
+				fallbackNode, fallbackDiskName = node, diskName
+			}
+			break
 		}
 	}
 
+	if fallbackNode != nil {
+		return fallbackNode.DeepCopy(), fallbackDiskName, nil
+	}
 	return nil, "", fmt.Errorf("unable to get a ready node disk")
+}
+
+// hasBackingImageCopyOnNode reports whether the node holds a copy of the backing
+// image that is not being evicted. A copy being evicted is about to be removed,
+// so its node can take the replacement.
+func hasBackingImageCopyOnNode(backingImage *longhorn.BackingImage, node *longhorn.Node) bool {
+	for _, diskStatus := range node.Status.DiskStatus {
+		if fileSpec, exists := backingImage.Spec.DiskFileSpecMap[diskStatus.DiskUUID]; exists && !fileSpec.EvictionRequested {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoveFinalizerForNode will result in deletion if DeletionTimestamp was set
