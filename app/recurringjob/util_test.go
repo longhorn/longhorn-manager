@@ -347,3 +347,25 @@ func TestFilterExpiredItemsByRetentionPolicy(t *testing.T) {
 		assert.ElementsMatch(t, []string{}, expired)
 	})
 }
+
+// A recurring job must not pick up local data engine volumes: they have no
+// snapshots or backups yet and the snapshot webhook rejects them.
+func TestFilterVolumesForJobSkipsLocalVolumes(t *testing.T) {
+	volumes := []longhorn.Volume{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "local-volume"},
+			Spec:       longhorn.VolumeSpec{DataEngine: longhorn.DataEngineTypeLocal},
+			Status:     longhorn.VolumeStatus{State: longhorn.VolumeStateAttached},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "v1-volume"},
+			Spec:       longhorn.VolumeSpec{DataEngine: longhorn.DataEngineTypeV1},
+			Status:     longhorn.VolumeStatus{State: longhorn.VolumeStateAttached},
+		},
+	}
+
+	filterNames := []string{}
+	filterVolumesForJob(false, volumes, &filterNames)
+
+	assert.Equal(t, []string{"v1-volume"}, filterNames)
+}

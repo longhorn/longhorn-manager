@@ -9,6 +9,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/engineapi"
+	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
@@ -36,19 +38,19 @@ func getDiskStat(diskType longhorn.DiskType, diskName, diskPath string, diskDriv
 	switch diskType {
 	case longhorn.DiskTypeFilesystem:
 		return lhns.GetDiskStat(diskPath)
-	case longhorn.DiskTypeBlock:
-		return getBlockTypeDiskStat(client, diskName, diskPath, diskDriver)
+	case longhorn.DiskTypeBlock, longhorn.DiskTypeLVM:
+		return getDiskServiceDiskStat(client, diskType, diskName, diskPath, diskDriver)
 	default:
 		return nil, fmt.Errorf("unknown disk type %v", diskType)
 	}
 }
 
-func getBlockTypeDiskStat(client *DiskServiceClient, diskName, diskPath string, diskDriver longhorn.DiskDriver) (stat *lhtypes.DiskStat, err error) {
+func getDiskServiceDiskStat(client *DiskServiceClient, diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver) (stat *lhtypes.DiskStat, err error) {
 	if client == nil || client.c == nil {
 		return nil, errors.New("disk service client is nil")
 	}
 
-	info, err := client.c.DiskGet(string(longhorn.DiskTypeBlock), diskName, diskPath, string(diskDriver))
+	info, err := client.c.DiskGet(string(diskType), diskName, diskPath, string(diskDriver))
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +85,8 @@ func getDiskHealth(diskType longhorn.DiskType, diskName, diskPath string, diskDr
 		healthData, err = getHealthDataFromMountPath(diskName, diskPath, logger)
 	case longhorn.DiskTypeBlock:
 		healthData, err = getBlockDiskHealth(diskName, diskPath, diskDriver, client, logger)
+	case longhorn.DiskTypeLVM:
+		healthData, err = getLVMDiskHealth(diskName, diskPath, logger)
 	default:
 		healthData = nil
 		err = fmt.Errorf("unknown disk type %v", diskType)
@@ -126,6 +130,12 @@ func getHealthDataFromBlockDevice(diskName, diskPath string, logger logrus.Field
 	}
 
 	return healthData, nil
+}
+
+// getLVMDiskHealth collects the health of every block device of a local data
+// engine disk.
+func getLVMDiskHealth(diskName, diskPath string, logger logrus.FieldLogger) (map[string]longhorn.HealthData, error) {
+	return util.CollectHealthDataForBlockDevices(types.SplitLVMDiskPath(diskPath), diskName, logger)
 }
 
 type diskHealthClient interface {
@@ -294,8 +304,8 @@ func getDiskConfig(diskType longhorn.DiskType, diskName, diskPath string, diskDr
 	switch diskType {
 	case longhorn.DiskTypeFilesystem:
 		return getFilesystemTypeDiskConfig(diskPath)
-	case longhorn.DiskTypeBlock:
-		return getBlockTypeDiskConfig(client, diskName, diskPath, diskDriver)
+	case longhorn.DiskTypeBlock, longhorn.DiskTypeLVM:
+		return getDiskServiceDiskConfig(client, diskType, diskName, diskPath, diskDriver)
 	default:
 		return nil, fmt.Errorf("unknown disk type %v", diskType)
 	}
@@ -324,12 +334,12 @@ func getFilesystemTypeDiskConfig(path string) (*util.DiskConfig, error) {
 	return cfg, nil
 }
 
-func getBlockTypeDiskConfig(client *DiskServiceClient, diskName, diskPath string, diskDriver longhorn.DiskDriver) (config *util.DiskConfig, err error) {
+func getDiskServiceDiskConfig(client *DiskServiceClient, diskType longhorn.DiskType, diskName, diskPath string, diskDriver longhorn.DiskDriver) (config *util.DiskConfig, err error) {
 	if client == nil || client.c == nil {
 		return nil, errors.New("disk service client is nil")
 	}
 
-	info, err := client.c.DiskGet(string(longhorn.DiskTypeBlock), diskName, diskPath, string(diskDriver))
+	info, err := client.c.DiskGet(string(diskType), diskName, diskPath, string(diskDriver))
 	if err != nil {
 		if grpcstatus.Code(err) == grpccodes.NotFound {
 			return nil, errors.Wrapf(err, "cannot find disk info")
@@ -354,12 +364,12 @@ func getBlockTypeDiskConfig(client *DiskServiceClient, diskName, diskPath string
 }
 
 // GenerateDiskConfig generates a disk config for the given directory
-func generateDiskConfig(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+func generateDiskConfig(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 	switch diskType {
 	case longhorn.DiskTypeFilesystem:
 		return generateFilesystemTypeDiskConfig(diskName, diskPath, ds)
-	case longhorn.DiskTypeBlock:
-		return generateBlockTypeDiskConfig(client, diskName, diskUUID, diskPath, diskDriver, defaultBlockSize)
+	case longhorn.DiskTypeBlock, longhorn.DiskTypeLVM:
+		return generateDiskServiceDiskConfig(client, diskType, diskName, diskUUID, diskPath, diskDriver, provisioningMode, defaultBlockSize)
 	default:
 		return nil, fmt.Errorf("unknown disk type %v", diskType)
 	}
@@ -443,12 +453,12 @@ func syncDirectory(dirPath string) error {
 	return dir.Sync()
 }
 
-func generateBlockTypeDiskConfig(client *DiskServiceClient, diskName, diskUUID, diskPath, diskDriver string, blockSize int64) (*util.DiskConfig, error) {
+func generateDiskServiceDiskConfig(client *DiskServiceClient, diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, blockSize int64) (*util.DiskConfig, error) {
 	if client == nil || client.c == nil {
 		return nil, errors.New("disk service client is nil")
 	}
 
-	info, err := client.c.DiskCreate(string(longhorn.DiskTypeBlock), diskName, diskUUID, diskPath, diskDriver, blockSize)
+	info, err := client.c.DiskCreate(string(diskType), diskName, diskUUID, diskPath, diskDriver, blockSize, string(provisioningMode))
 	if err != nil {
 		return nil, err
 	}
@@ -475,6 +485,14 @@ func DeleteDisk(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDr
 		return errors.New("disk service client is nil")
 	}
 
+	// An lvm disk without a UUID never created its volume group, so there is
+	// nothing to release, and deleting by path alone is dangerous: an aliased
+	// path, e.g. a symlink to another disk's device, resolves to that disk's
+	// volume group and would destroy it.
+	if diskType == longhorn.DiskTypeLVM && diskUUID == "" {
+		return nil
+	}
+
 	return client.DiskDelete(string(diskType), diskName, diskUUID, diskPath, diskDriver)
 }
 
@@ -495,6 +513,102 @@ func getSpdkReplicaInstanceNames(client *DiskServiceClient, diskType, diskName, 
 	}
 
 	return instanceNames, nil
+}
+
+// HostDeviceNumbersResolver resolves each given path to the device numbers of
+// the block device it names on the host, following symlinks. A path that does
+// not name a block device is left out of the result.
+type HostDeviceNumbersResolver func(paths []string) (map[string]uint64, error)
+
+func resolveHostDeviceNumbers(paths []string) (map[string]uint64, error) {
+	rawResult, err := lhns.RunFunc(func() (interface{}, error) {
+		resolved := map[string]uint64{}
+		for _, path := range paths {
+			var stat unix.Stat_t
+			if err := unix.Stat(path, &stat); err != nil {
+				// A path that does not resolve claims no device; creating the
+				// disk surfaces the problem itself.
+				continue
+			}
+			if stat.Mode&unix.S_IFMT != unix.S_IFBLK {
+				continue
+			}
+			resolved[path] = uint64(stat.Rdev)
+		}
+		return resolved, nil
+	}, 0)
+	if err != nil {
+		return nil, err
+	}
+	resolved, ok := rawResult.(map[string]uint64)
+	if !ok {
+		return nil, fmt.Errorf("unexpected host device resolution result %T", rawResult)
+	}
+	return resolved, nil
+}
+
+// diskClaimedDevicePaths returns the block device paths a disk claims: the
+// path itself for a block disk, each path element for an lvm disk. A
+// filesystem disk's path is a directory, not a device.
+func diskClaimedDevicePaths(disk longhorn.DiskSpec) []string {
+	switch disk.Type {
+	case longhorn.DiskTypeBlock:
+		return []string{disk.Path}
+	case longhorn.DiskTypeLVM:
+		return types.SplitLVMDiskPath(disk.Path)
+	default:
+		return nil
+	}
+}
+
+// verifyDiskDeviceOwnership refuses to create a disk whose block devices
+// another disk of the node already claims under any path spelling. The
+// admission webhook compares path strings only, since it cannot see the
+// node's /dev, so an alias such as a /dev/disk/by-id link passes it; creating
+// the disk would then overwrite the other disk's data in place, e.g. the SPDK
+// blobstore of a v2 block disk.
+func verifyDiskDeviceOwnership(disks map[string]longhorn.DiskSpec, diskName string, resolve HostDeviceNumbersResolver) error {
+	candidates := diskClaimedDevicePaths(disks[diskName])
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var paths []string
+	owners := map[string]string{}
+	for name, disk := range disks {
+		for _, path := range diskClaimedDevicePaths(disk) {
+			paths = append(paths, path)
+			if name != diskName {
+				owners[path] = name
+			}
+		}
+	}
+	resolved, err := resolve(paths)
+	if err != nil {
+		return errors.Wrap(err, "failed to resolve the node's disk devices")
+	}
+
+	claimedBy := map[uint64]string{}
+	for path, owner := range owners {
+		if device, ok := resolved[path]; ok {
+			claimedBy[device] = fmt.Sprintf("%v (%v)", owner, path)
+		}
+	}
+	seen := map[uint64]string{}
+	for _, path := range candidates {
+		device, ok := resolved[path]
+		if !ok {
+			continue
+		}
+		if owner, taken := claimedBy[device]; taken {
+			return fmt.Errorf("device %v of disk %v is already used by disk %v", path, diskName, owner)
+		}
+		if previous, listed := seen[device]; listed && previous != path {
+			return fmt.Errorf("disk %v lists the same device twice, as %v and %v", diskName, previous, path)
+		}
+		seen[device] = path
+	}
+	return nil
 }
 
 func generateUniqueFirstFourCharUUID(allDiskUUIDFirstFourCharSet map[string]bool) (string, error) {

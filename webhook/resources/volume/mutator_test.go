@@ -41,6 +41,21 @@ func newMutatorTestDataStore(t *testing.T, backups ...*longhorn.Backup) *datasto
 	return ds
 }
 
+func newMutatorTestDataStoreWithSettings(t *testing.T, settings ...*longhorn.Setting) *datastore.DataStore {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+	informerFactories := util.NewInformerFactories(mutatorTestNamespace, kubeClient, lhClient, 0)
+	ds := datastore.NewDataStoreForGlobal(mutatorTestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+
+	settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	for _, setting := range settings {
+		require.NoError(t, settingIndexer.Add(setting))
+	}
+	return ds
+}
+
 func newMutatorTestDRVolume(backupBlockSize int64) *longhorn.Volume {
 	return &longhorn.Volume{
 		ObjectMeta: metav1.ObjectMeta{
@@ -189,6 +204,59 @@ func TestMutateStandbyVolumeBackupBlockSize(t *testing.T) {
 				return
 			}
 			assert.True(t, hasBackupBlockSizePatch(patchOps, tc.expectPatch), "missing backupBlockSize %s patch: %v", tc.expectPatch, patchOps)
+		})
+	}
+}
+
+// TestMutateVolumeDefaultReplicaCount checks that a local volume always
+// defaults to one replica. The default-replica-count setting may carry a
+// higher value, e.g. a plain "3" that expands to every data engine; stamping
+// it onto a local volume would make the validator reject what the mutator
+// produced, so no local volume could be created without an explicit count.
+func TestMutateVolumeDefaultReplicaCount(t *testing.T) {
+	// A user-set plain "3" is canonicalized onto every data engine key before
+	// it is stored, the local key included.
+	replicaCountSetting := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultReplicaCount), Namespace: mutatorTestNamespace},
+		Value:      `{"v1":"3","v2":"3","local":"3"}`,
+	}
+	instanceManagerImageSetting := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultInstanceManagerImage), Namespace: mutatorTestNamespace},
+		Value:      "longhornio/longhorn-instance-manager:test",
+	}
+	engineImageSetting := &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultEngineImage), Namespace: mutatorTestNamespace},
+		Value:      "longhornio/longhorn-engine:test",
+	}
+
+	tests := []struct {
+		name        string
+		dataEngine  longhorn.DataEngineType
+		expectCount string
+	}{
+		{name: "local volumes pin one replica whatever the setting says", dataEngine: longhorn.DataEngineTypeLocal, expectCount: "1"},
+		{name: "v1 volumes keep following the setting", dataEngine: longhorn.DataEngineTypeV1, expectCount: "3"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &volumeMutator{ds: newMutatorTestDataStoreWithSettings(t, replicaCountSetting, instanceManagerImageSetting, engineImageSetting)}
+
+			volume := &longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: "vol-1", Namespace: mutatorTestNamespace, Finalizers: []string{longhornFinalizerKeyForTest}},
+				Spec:       longhorn.VolumeSpec{DataEngine: tc.dataEngine},
+			}
+			patchOps, err := v.Create(nil, volume)
+			require.NoError(t, err)
+
+			want := `"path": "/spec/numberOfReplicas", "value": ` + tc.expectCount
+			found := false
+			for _, op := range patchOps {
+				if strings.Contains(op, want) {
+					found = true
+				}
+			}
+			assert.True(t, found, "missing numberOfReplicas %s patch: %v", tc.expectCount, patchOps)
 		})
 	}
 }

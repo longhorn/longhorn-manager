@@ -10,6 +10,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/client-go/tools/record"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -29,16 +30,18 @@ type VolumeManager struct {
 	ds                        *datastore.DataStore
 	scheduler                 *scheduler.ReplicaScheduler
 	snapshotConcurrentLimiter *controller.SnapshotConcurrentLimiter
+	eventRecorder             record.EventRecorder
 
 	currentNodeID string
 
 	proxyConnCounter util.Counter
 }
 
-func NewVolumeManager(currentNodeID string, ds *datastore.DataStore, proxyConnCounter util.Counter, snapshotConcurrentLimiter *controller.SnapshotConcurrentLimiter) *VolumeManager {
+func NewVolumeManager(currentNodeID string, ds *datastore.DataStore, proxyConnCounter util.Counter, snapshotConcurrentLimiter *controller.SnapshotConcurrentLimiter, eventRecorder record.EventRecorder) *VolumeManager {
 	return &VolumeManager{
-		ds:        ds,
-		scheduler: scheduler.NewReplicaScheduler(ds),
+		ds:            ds,
+		scheduler:     scheduler.NewReplicaScheduler(ds),
+		eventRecorder: eventRecorder,
 
 		currentNodeID: currentNodeID,
 
@@ -223,6 +226,7 @@ func (m *VolumeManager) Create(name string, spec *longhorn.VolumeSpec, recurring
 			ReplicaDiskSoftAntiAffinity:     spec.ReplicaDiskSoftAntiAffinity,
 			DataEngine:                      spec.DataEngine,
 			DataLayout:                      spec.DataLayout,
+			ProvisioningMode:                spec.ProvisioningMode,
 			FreezeFilesystemForSnapshot:     spec.FreezeFilesystemForSnapshot,
 			BackupTargetName:                backupTargetName,
 			OfflineRebuilding:               spec.OfflineRebuilding,
@@ -785,6 +789,12 @@ func (m *VolumeManager) TrimFilesystem(name string) (v *longhorn.Volume, err err
 		return nil, err
 	}
 
+	// A local volume is mounted from its device-mapper device, not from
+	// /dev/longhorn/<volume>, so the mount point lookup below cannot find it.
+	if types.IsDataEngineLocal(v.Spec.DataEngine) {
+		return nil, fmt.Errorf("filesystem trim is not supported for local data engine volumes yet")
+	}
+
 	// Block mode volume does not support filesystem trim because Longhorn trims volume by fstrim command.
 	// The fstrim command applies to the mounted filesystem.
 	// If the volume is in block mode, Longhorn is unable to know where the filesystem is and cannot execute the fstrim command.
@@ -957,8 +967,8 @@ func (m *VolumeManager) EngineUpgrade(volumeName, image string) (v *longhorn.Vol
 		return nil, err
 	}
 
-	if types.IsDataEngineV2(v.Spec.DataEngine) {
-		return nil, fmt.Errorf("cannot upgrade engine for volume %v using image %v because the volume is using data engine v2", volumeName, image)
+	if types.IsDataEngineV2(v.Spec.DataEngine) || types.IsDataEngineLocal(v.Spec.DataEngine) {
+		return nil, fmt.Errorf("cannot upgrade engine for volume %v using image %v because the volume is using data engine %v", volumeName, image, v.Spec.DataEngine)
 	}
 
 	if v.Spec.Image == image {
@@ -1500,6 +1510,10 @@ func (m *VolumeManager) UpdateUpdateUblkNumberOfQueue(name string, ublkNumberOfQ
 }
 
 func (m *VolumeManager) restoreBackingImage(backupTargetName, biName, secret, secretNamespace, dataEngine string) error {
+	if biName == "" {
+		return nil
+	}
+
 	if secret != "" || secretNamespace != "" {
 		_, err := m.ds.GetSecretRO(secretNamespace, secret)
 		if err != nil {
@@ -1515,9 +1529,6 @@ func (m *VolumeManager) restoreBackingImage(backupTargetName, biName, secret, se
 		return fmt.Errorf("invalid data engine type %v", dataEngine)
 	}
 
-	if biName == "" {
-		return nil
-	}
 	bi, err := m.ds.GetBackingImageRO(biName)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {

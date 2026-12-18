@@ -36,6 +36,7 @@ import (
 	lhutils "github.com/longhorn/go-common-libs/utils"
 
 	"github.com/longhorn/longhorn-manager/csi/crypto"
+	"github.com/longhorn/longhorn-manager/hookexecutor/snapshothook"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -410,7 +411,11 @@ func (s *DataStore) applyCustomizedDefaultSettingsToDefinitions(customizedDefaul
 		}
 
 		if raw, ok := customizedDefaultSettings[string(sName)]; ok {
-			value, err := GetSettingValidValue(definition, raw)
+			preparedValue, err := types.PrepareSettingValue(sName, raw)
+			if err != nil {
+				return err
+			}
+			value, err := GetSettingValidValue(definition, preparedValue)
 			if err != nil {
 				return err
 			}
@@ -444,7 +449,10 @@ func GetSettingValidValue(definition types.SettingDefinition, value string) (str
 		return "", err
 	}
 
-	// Get values from customized value
+	// Get values from customized value. The strict parser keeps a missing v1
+	// or v2 key absent (it fills only the new local key), so a partial value
+	// still fails the validator instead of silently resetting the other
+	// engine to the definition default.
 	if types.IsJSONFormat(value) {
 		values, err = types.ParseDataEngineSpecificSetting(definition, value)
 	} else {
@@ -703,6 +711,24 @@ func (s *DataStore) ValidateSetting(name, value string) (err error) {
 			return fmt.Errorf("cannot enable %v: v2 instance manager live upgrade is not supported before Longhorn %s", name, types.MinimumLonghornVersionForV2InstanceManagerLiveUpgrade)
 		}
 
+	case types.SettingNameLocalDataEngine:
+		old, err := s.GetSettingWithAutoFillingRO(types.SettingNameLocalDataEngine)
+		if err != nil {
+			return err
+		}
+
+		if old.Value != value {
+			dataEngineEnabled, err := strconv.ParseBool(value)
+			if err != nil {
+				return err
+			}
+
+			_, err = s.ValidateLocalDataEngineEnabled(dataEngineEnabled)
+			if err != nil {
+				return err
+			}
+		}
+
 	case types.SettingNameAutoCleanupSystemGeneratedSnapshot:
 		disablePurgeValue, err := s.GetSettingAsBool(types.SettingNameDisableSnapshotPurge)
 		if err != nil {
@@ -954,6 +980,35 @@ func (s *DataStore) ValidateV2DataEngineEnabled(dataEngineEnabled bool) (ims []*
 	}
 
 	return
+}
+
+func (s *DataStore) ValidateLocalDataEngineEnabled(dataEngineEnabled bool) (ims []*longhorn.InstanceManager, err error) {
+	if dataEngineEnabled {
+		return nil, nil
+	}
+
+	allLocalVolumesDetached, ims, err := s.AreAllEngineInstancesStopped(longhorn.DataEngineTypeLocal)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to check volume detachment for %v setting update", types.SettingNameLocalDataEngine)
+	}
+	if !allLocalVolumesDetached {
+		return nil, &types.ErrorInvalidState{Reason: fmt.Sprintf("cannot apply %v setting to Longhorn workloads when there are attached local volumes", types.SettingNameLocalDataEngine)}
+	}
+
+	// A local replica's LV is removed only by a running local instance
+	// manager, so disabling the engine while local replicas exist would leave
+	// their deletion waiting forever for an IM that no longer runs.
+	replicas, err := s.ListReplicasRO()
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to list replicas for %v setting update", types.SettingNameLocalDataEngine)
+	}
+	for _, replica := range replicas {
+		if types.IsDataEngineLocal(replica.Spec.DataEngine) {
+			return nil, &types.ErrorInvalidState{Reason: fmt.Sprintf("cannot disable %v setting while local replicas exist; delete the local volumes first so their logical volumes are cleaned up", types.SettingNameLocalDataEngine)}
+		}
+	}
+
+	return ims, nil
 }
 
 func (s *DataStore) getMinNumCPUsFromAvailableNodes() (int64, error) {
@@ -2942,7 +2997,7 @@ func (s *DataStore) ListEngineImages() (map[string]*longhorn.EngineImage, error)
 }
 
 func (s *DataStore) CheckDataEngineImageCompatiblityByImage(image string, dataEngine longhorn.DataEngineType) error {
-	if types.IsDataEngineV2(dataEngine) {
+	if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
 		return nil
 	}
 
@@ -2996,7 +3051,7 @@ func (s *DataStore) CheckEngineImageReadiness(image string, nodes ...string) (is
 }
 
 func (s *DataStore) CheckDataEngineImageReadiness(image string, dataEngine longhorn.DataEngineType, nodes ...string) (isReady bool, err error) {
-	if types.IsDataEngineV2(dataEngine) {
+	if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
 		if len(nodes) == 0 {
 			return false, nil
 		}
@@ -3019,7 +3074,8 @@ func (s *DataStore) IsDataEngineImageReady(image, volumeName, nodeID string, dat
 		return false, errors.Wrapf(err, "failed to check data engine image readiness of node %v", nodeID)
 	}
 
-	if !isReady || dataLocality == longhorn.DataLocalityStrictLocal || dataLocality == longhorn.DataLocalityBestEffort || types.IsDataEngineV2(dataEngine) {
+	if !isReady || dataLocality == longhorn.DataLocalityStrictLocal || dataLocality == longhorn.DataLocalityBestEffort ||
+		types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
 		return isReady, nil
 	}
 
@@ -3584,9 +3640,9 @@ func (s *DataStore) CreateNode(node *longhorn.Node) (*longhorn.Node, error) {
 	return ret.DeepCopy(), nil
 }
 
-// CreateDefaultNode will create the default Disk at the value of the
+// CreateDefaultNode will create the default disks from the per-data-engine
 // DefaultDataPath Setting only if Create Default Disk on Labeled Nodes has
-// been disabled.
+// been disabled. See CreateDefaultDisks.
 func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 	requireLabel, err := s.GetSettingAsBool(types.SettingNameCreateDefaultDiskLabeledNodes)
 	if err != nil {
@@ -3611,20 +3667,11 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 		// this will be done only once.
 		// If user remove all the disks on the node, the default disk
 		// will not be recreated automatically
-		dataPath, err := s.GetSettingValueExisted(types.SettingNameDefaultDataPath)
+		disks, err := s.CreateDefaultDisks(name)
 		if err != nil {
 			return nil, err
 		}
-		storageReservedPercentageForDefaultDisk, err := s.GetSettingAsInt(types.SettingNameStorageReservedPercentageForDefaultDisk)
-		if err != nil {
-			return nil, err
-		}
-
-		if s.needDefaultDiskCreation(dataPath) {
-			disks, err := types.CreateDefaultDisk(dataPath, storageReservedPercentageForDefaultDisk)
-			if err != nil {
-				return nil, err
-			}
+		if len(disks) > 0 {
 			node.Spec.Disks = disks
 		}
 	}
@@ -3632,19 +3679,69 @@ func (s *DataStore) CreateDefaultNode(name string) (*longhorn.Node, error) {
 	return s.CreateNode(node)
 }
 
-func (s *DataStore) needDefaultDiskCreation(dataPath string) bool {
-	v2DataEngineEnabled, err := s.GetSettingAsBool(types.SettingNameV2DataEngine)
+// CreateDefaultDisks builds the default disk specs for a node from default-data-path:
+// a filesystem-type disk when the V1 Data Engine is enabled, and a block-type disk
+// when the V2 Data Engine is enabled, a V2 path is set and V2 is not disabled on the node.
+func (s *DataStore) CreateDefaultDisks(nodeName string) (map[string]longhorn.DiskSpec, error) {
+	disks := make(map[string]longhorn.DiskSpec)
+
+	v1Path, err := s.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV1)
 	if err != nil {
-		logrus.WithError(err).Errorf("Failed to get setting %v", types.SettingNameV2DataEngine)
-		return false
+		return nil, errors.Wrapf(err, "failed to get default-data-path for %v", longhorn.DataEngineTypeV1)
 	}
 
-	if v2DataEngineEnabled {
-		return true
+	if v1Path != "" {
+		reservedPercentage, err := s.GetSettingAsInt(types.SettingNameStorageReservedPercentageForDefaultDisk)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get %v for %v", types.SettingNameStorageReservedPercentageForDefaultDisk, longhorn.DataEngineTypeV1)
+		}
+		name, disk, err := types.CreateDefaultFilesystemDisk(v1Path, reservedPercentage)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to create default %v disk for path %v", longhorn.DataEngineTypeV1, v1Path)
+		}
+		disks[name] = disk
 	}
 
-	// Do not create default block-type disk if v2 data engine is disabled
-	return !types.IsPotentialBlockDisk(dataPath)
+	v2Path, err := s.getDefaultDataPathIfEnabled(longhorn.DataEngineTypeV2)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to get default-data-path for %v", longhorn.DataEngineTypeV2)
+	}
+
+	if v2Path != "" {
+		v2DisabledForNode, err := s.IsV2DataEngineDisabledForNode(nodeName)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to check whether the V2 Data Engine is disabled on node %v", nodeName)
+		}
+		if !v2DisabledForNode {
+			name, disk := types.CreateDefaultBlockDisk(v2Path)
+			disks[name] = disk
+		}
+	}
+
+	return disks, nil
+}
+
+// getDefaultDataPathIfEnabled returns the default-data-path of dataEngine, or "" if that data engine is disabled.
+// An empty V1 path means DefaultDiskDataPathV1; an empty V2 path means no block-type disk.
+func (s *DataStore) getDefaultDataPathIfEnabled(dataEngine longhorn.DataEngineType) (string, error) {
+	enabled, err := s.IsDataEngineEnabled(dataEngine)
+	if err != nil {
+		return "", err
+	}
+	if !enabled {
+		return "", nil
+	}
+
+	path, err := s.GetSettingValueExistedByDataEngine(types.SettingNameDefaultDataPath, dataEngine)
+	if err != nil {
+		return "", err
+	}
+	path = strings.TrimSpace(path)
+	if dataEngine == longhorn.DataEngineTypeV1 && path == "" {
+		return types.DefaultDiskDataPathV1, nil
+	}
+
+	return path, nil
 }
 
 func (s *DataStore) GetNodeRO(name string) (*longhorn.Node, error) {
@@ -3994,6 +4091,16 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 		return nil, "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameAllowEmptyDiskSelectorVolume)
 	}
 
+	systemManagedComponentsNodeSelector, err := s.GetSettingSystemManagedComponentsNodeSelector()
+	if err != nil {
+		return nil, "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameSystemManagedComponentsNodeSelector)
+	}
+
+	// A node that already holds a copy is used only when no other node has a
+	// suitable disk, so the copies spread across nodes when possible.
+	var fallbackNode *longhorn.Node
+	fallbackDiskName := ""
+
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	r.Shuffle(len(nodeList), func(i, j int) { nodeList[i], nodeList[j] = nodeList[j], nodeList[i] })
 	for _, node := range nodeList {
@@ -4007,6 +4114,20 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 		if types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeSchedulable).Status != longhorn.ConditionStatusTrue {
 			continue
 		}
+		// The backing image manager pod cannot run on a node outside the system managed components node selector.
+		if len(systemManagedComponentsNodeSelector) > 0 {
+			kubeNode, err := s.GetKubernetesNodeRO(node.Name)
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, "", errors.Wrapf(err, "failed to get Kubernetes node %v", node.Name)
+			}
+			if !labels.SelectorFromSet(systemManagedComponentsNodeSelector).Matches(labels.Set(kubeNode.Labels)) {
+				continue
+			}
+		}
+		nodeHasCopy := hasBackingImageCopyOnNode(backingImage, node)
 		for diskName, diskStatus := range node.Status.DiskStatus {
 			diskSpec, exists := node.Spec.Disks[diskName]
 			if !exists {
@@ -4015,14 +4136,15 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 			if !types.IsSelectorsInTags(diskSpec.Tags, backingImage.Spec.DiskSelector, allowEmptyDiskSelectorVolume) {
 				continue
 			}
-			if types.IsDataEngineV2(dataEngine) {
-				if diskSpec.Type != longhorn.DiskTypeBlock {
-					continue
-				}
-			} else {
-				if diskSpec.Type != longhorn.DiskTypeFilesystem {
-					continue
-				}
+			expectedDiskType := longhorn.DiskTypeFilesystem
+			switch {
+			case types.IsDataEngineV2(dataEngine):
+				expectedDiskType = longhorn.DiskTypeBlock
+			case types.IsDataEngineLocal(dataEngine):
+				expectedDiskType = longhorn.DiskTypeLVM
+			}
+			if diskSpec.Type != expectedDiskType {
+				continue
 			}
 			if _, exists := backingImage.Spec.DiskFileSpecMap[diskStatus.DiskUUID]; exists {
 				continue
@@ -4033,11 +4155,32 @@ func (s *DataStore) GetReadyNodeDiskForBackingImage(backingImage *longhorn.Backi
 			if types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeSchedulable).Status != longhorn.ConditionStatusTrue {
 				continue
 			}
-			return node.DeepCopy(), diskName, nil
+			if !nodeHasCopy {
+				return node.DeepCopy(), diskName, nil
+			}
+			if fallbackNode == nil {
+				fallbackNode, fallbackDiskName = node, diskName
+			}
+			break
 		}
 	}
 
-	return nil, "", fmt.Errorf("unable to get a ready node disk")
+	if fallbackNode != nil {
+		return fallbackNode.DeepCopy(), fallbackDiskName, nil
+	}
+	return nil, "", ErrNoReadyNodeDisk
+}
+
+// hasBackingImageCopyOnNode reports whether the node holds a copy of the backing
+// image that is not being evicted. A copy being evicted is about to be removed,
+// so its node can take the replacement.
+func hasBackingImageCopyOnNode(backingImage *longhorn.BackingImage, node *longhorn.Node) bool {
+	for _, diskStatus := range node.Status.DiskStatus {
+		if fileSpec, exists := backingImage.Spec.DiskFileSpecMap[diskStatus.DiskUUID]; exists && !fileSpec.EvictionRequested {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoveFinalizerForNode will result in deletion if DeletionTimestamp was set
@@ -5068,7 +5211,7 @@ func (s *DataStore) CheckInstanceManagersReadiness(dataEngine longhorn.DataEngin
 	for _, node := range nodes {
 		var instanceManager *longhorn.InstanceManager
 
-		if types.IsDataEngineV2(dataEngine) {
+		if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
 			instanceManager, err = s.GetRunningInstanceManagerByNodeRO(node, dataEngine)
 		} else {
 			instanceManager, err = s.GetDefaultInstanceManagerByNodeRO(node, dataEngine)
@@ -5170,9 +5313,9 @@ func (s *DataStore) GetInstanceManagerByInstanceRO(obj interface{}) (*longhorn.I
 }
 
 func (s *DataStore) listInstanceManagers(nodeID string, dataEngine longhorn.DataEngineType) (imMap map[string]*longhorn.InstanceManager, err error) {
-	if types.IsDataEngineV2(dataEngine) {
-		// Because there is only one active instance manager image for v2 data engine,
-		// use spec.image as the instance manager image instead.
+	if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
+		// V2 and local data engines use the implementation bundled in the active
+		// instance manager image, so use spec.image as the instance manager image instead.
 		imMap, err = s.ListInstanceManagersByNodeRO(nodeID, longhorn.InstanceManagerTypeAllInOne, dataEngine)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list all instance managers for node %v: %w", nodeID, err)
@@ -5204,9 +5347,8 @@ func filterInstanceManagers(nodeID string, dataEngine longhorn.DataEngineType, i
 		}
 	}
 
-	// Because there is only one active instance manager image for v2 data engine,
-	// find a running instance manager for v2 data engine.
-	if types.IsDataEngineV2(dataEngine) {
+	// V2 and local data engines each have only one active instance manager image.
+	if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
 		return findRunningInstanceManager(imMap)
 	}
 
@@ -5471,8 +5613,9 @@ func (s *DataStore) GetEngineImageCLIAPIVersion(imageName string) (int, error) {
 
 // GetDataEngineImageCLIAPIVersion get engine or instance manager image for the given name and returns the CLIAPIVersion
 func (s *DataStore) GetDataEngineImageCLIAPIVersion(imageName string, dataEngine longhorn.DataEngineType) (int, error) {
-	// A V2 instance may not report an image before its instance manager image is confirmed.
-	if types.IsDataEngineV2(dataEngine) {
+	// A V2 or local instance may not report an image before its instance
+	// manager image is confirmed.
+	if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
 		return 0, nil
 	}
 
@@ -6600,6 +6743,114 @@ func snapshotGroupMemberValidationFailure(volume *longhorn.Volume) string {
 	return ""
 }
 
+// VolumeHookPolicy is namespaced to the application, not to longhorn-system.
+// The accessors below therefore take an explicit namespace instead of
+// defaulting to s.namespace.
+
+// GetVolumeHookPolicyRO gets the VolumeHookPolicy in the given namespace.
+// The returned object MUST NOT be modified.
+func (s *DataStore) GetVolumeHookPolicyRO(namespace, name string) (*longhorn.VolumeHookPolicy, error) {
+	if namespace == "" {
+		return nil, fmt.Errorf("namespace is required to get volume hook policy %v", name)
+	}
+	return s.volumeHookPolicyLister.VolumeHookPolicies(namespace).Get(name)
+}
+
+// ListVolumeHookPoliciesRO lists the VolumeHookPolicies in one namespace.
+// The returned objects MUST NOT be modified.
+func (s *DataStore) ListVolumeHookPoliciesRO(namespace string) ([]*longhorn.VolumeHookPolicy, error) {
+	if namespace == "" {
+		return nil, fmt.Errorf("namespace is required to list volume hook policies")
+	}
+	return s.volumeHookPolicyLister.VolumeHookPolicies(namespace).List(labels.Everything())
+}
+
+// ListAllVolumeHookPoliciesRO lists the VolumeHookPolicies of every
+// namespace. The returned objects MUST NOT be modified.
+func (s *DataStore) ListAllVolumeHookPoliciesRO() ([]*longhorn.VolumeHookPolicy, error) {
+	return s.volumeHookPolicyLister.List(labels.Everything())
+}
+
+// ResolveVolumeHookPolicyForVolume finds the one VolumeHookPolicy that
+// covers the volume's bound PVC, matched by pvcNames or pvcSelector, reading
+// only from cache. Both the admission webhook and the preview action call
+// it, so the two always agree.
+//
+// Longhorn must always know exactly which command to run for a volume, so
+// the lookup fails unless exactly one policy matches the PVC; a policy
+// matching by name and another matching by selector count as two. A volume
+// whose PVC does not exist also fails, because the pods to pause are found
+// through the PVC. A PVC in the Longhorn namespace also fails, because
+// hooks do not run there.
+//
+// Each of these failures is returned as a
+// *snapshothook.PolicyResolutionError that records the reason, the volume,
+// its PVC, and the policies involved. A failed cache read is returned as an
+// ordinary error.
+// The returned object MUST NOT be modified.
+func (s *DataStore) ResolveVolumeHookPolicyForVolume(volume *longhorn.Volume) (*longhorn.VolumeHookPolicy, error) {
+	namespace, pvcName, bound := snapshothook.BoundPVC(volume)
+	if !bound {
+		return nil, &snapshothook.PolicyResolutionError{
+			Reason:  snapshothook.AdmissionFailureNoPVC,
+			Message: fmt.Sprintf("volume %v has no bound PVC, so no volume hook policy can apply to it", volume.Name),
+		}
+	}
+	if namespace == s.namespace {
+		return nil, &snapshothook.PolicyResolutionError{
+			Reason:  snapshothook.AdmissionFailureLonghornNamespace,
+			Message: snapshothook.LonghornNamespaceMessage(s.namespace),
+		}
+	}
+	pvcRef := namespace + "/" + pvcName
+
+	pvc, err := s.GetPersistentVolumeClaimRO(namespace, pvcName)
+	if err != nil {
+		if ErrorIsNotFound(err) {
+			return nil, &snapshothook.PolicyResolutionError{
+				Reason:  snapshothook.AdmissionFailureNoPVC,
+				Message: fmt.Sprintf("PVC %v of volume %v does not exist", pvcRef, volume.Name),
+			}
+		}
+		return nil, errors.Wrapf(err, "failed to get PVC %v of volume %v", pvcRef, volume.Name)
+	}
+
+	policies, err := s.ListVolumeHookPoliciesRO(namespace)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to list volume hook policies in namespace %v", namespace)
+	}
+
+	var matched []*longhorn.VolumeHookPolicy
+	for _, policy := range policies {
+		covers, err := snapshothook.PolicyCoversPVC(policy, pvc)
+		if err != nil {
+			return nil, err
+		}
+		if covers {
+			matched = append(matched, policy)
+		}
+	}
+
+	switch len(matched) {
+	case 0:
+		return nil, &snapshothook.PolicyResolutionError{
+			Reason:  snapshothook.AdmissionFailureNoPolicy,
+			Message: fmt.Sprintf("no volume hook policy in namespace %v matches PVC %v of volume %v", namespace, pvcRef, volume.Name),
+		}
+	case 1:
+		return matched[0], nil
+	}
+	keys := make([]string, 0, len(matched))
+	for _, policy := range matched {
+		keys = append(keys, snapshothook.PolicyNamespacedName(policy))
+	}
+	sort.Strings(keys)
+	return nil, &snapshothook.PolicyResolutionError{
+		Reason:  snapshothook.AdmissionFailureMultiplePolicies,
+		Message: fmt.Sprintf("volume hook policies %v all match PVC %v of volume %v; exactly one must", strings.Join(keys, ", "), pvcRef, volume.Name),
+	}
+}
+
 // CreateRecurringJob creates a Longhorn RecurringJob resource and verifies
 // creation
 func (s *DataStore) CreateRecurringJob(recurringJob *longhorn.RecurringJob) (*longhorn.RecurringJob, error) {
@@ -7576,8 +7827,11 @@ func IsSupportedVolumeSize(dataEngine longhorn.DataEngineType, fsType string, vo
 // IsDataEngineEnabled returns true if the given dataEngine is enabled
 func (s *DataStore) IsDataEngineEnabled(dataEngine longhorn.DataEngineType) (bool, error) {
 	dataEngineSetting := types.SettingNameV1DataEngine
-	if types.IsDataEngineV2(dataEngine) {
+	switch {
+	case types.IsDataEngineV2(dataEngine):
 		dataEngineSetting = types.SettingNameV2DataEngine
+	case types.IsDataEngineLocal(dataEngine):
+		dataEngineSetting = types.SettingNameLocalDataEngine
 	}
 
 	enabled, err := s.GetSettingAsBool(dataEngineSetting)
@@ -7591,19 +7845,19 @@ func (s *DataStore) IsDataEngineEnabled(dataEngine longhorn.DataEngineType) (boo
 func (s *DataStore) GetDataEngines() map[longhorn.DataEngineType]struct{} {
 	dataEngines := map[longhorn.DataEngineType]struct{}{}
 
-	for _, setting := range []types.SettingName{types.SettingNameV1DataEngine, types.SettingNameV2DataEngine} {
+	settingDataEngines := map[types.SettingName]longhorn.DataEngineType{
+		types.SettingNameV1DataEngine:    longhorn.DataEngineTypeV1,
+		types.SettingNameV2DataEngine:    longhorn.DataEngineTypeV2,
+		types.SettingNameLocalDataEngine: longhorn.DataEngineTypeLocal,
+	}
+	for setting, dataEngine := range settingDataEngines {
 		dataEngineEnabled, err := s.GetSettingAsBool(setting)
 		if err != nil {
 			logrus.WithError(err).Warnf("Failed to get setting %v", setting)
 			continue
 		}
 		if dataEngineEnabled {
-			switch setting {
-			case types.SettingNameV1DataEngine:
-				dataEngines[longhorn.DataEngineTypeV1] = struct{}{}
-			case types.SettingNameV2DataEngine:
-				dataEngines[longhorn.DataEngineTypeV2] = struct{}{}
-			}
+			dataEngines[dataEngine] = struct{}{}
 		}
 	}
 

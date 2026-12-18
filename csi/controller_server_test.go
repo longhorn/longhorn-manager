@@ -137,6 +137,7 @@ func TestGetCapacity(t *testing.T) {
 		skipOverProvisioningSettingCreation bool
 		overProvisioningPercentage          string
 		dataEngine                          string
+		provisioningMode                    string
 		diskSelector                        string
 		nodeSelector                        string
 		maximumVolumeSize                   int64
@@ -269,6 +270,53 @@ func TestGetCapacity(t *testing.T) {
 			disks:                      []*disk{newDisk(1950, 300, 0, "", true, true, true, false), newDisk(1500, 500, 0, "", true, true, true, false), newDisk(2000, 100, 0, "", false, true, true, false)},
 		},
 		{
+			testName:                   "local engine with two LVM disks",
+			overProvisioningPercentage: "100",
+			node:                       newNode("node-0", "storage", "", true, true, true, false),
+			dataEngine:                 "local",
+			maximumVolumeSize:          1650,
+			disks: []*disk{
+				newDiskWithType(1950, 300, 0, "", longhorn.DiskTypeLVM, true, true, false),
+				newDiskWithType(1500, 500, 0, "", longhorn.DiskTypeLVM, true, true, false),
+				newDisk(2000, 100, 0, "", false, true, true, false),
+			},
+		},
+		{
+			testName:                   "local engine without a storage class provisioning mode defaults to thick and caps over-provisioning at 100%",
+			overProvisioningPercentage: "200",
+			node:                       newNode("node-0", "storage", "", true, true, true, false),
+			dataEngine:                 "local",
+			maximumVolumeSize:          1650,
+			disks: []*disk{
+				newDiskWithType(1950, 300, 0, "", longhorn.DiskTypeLVM, true, true, false),
+				newDiskWithType(1500, 500, 0, "", longhorn.DiskTypeLVM, true, true, false),
+			},
+		},
+		{
+			testName:                   "local engine in thin mode applies over-provisioning",
+			overProvisioningPercentage: "200",
+			node:                       newNode("node-0", "storage", "", true, true, true, false),
+			dataEngine:                 "local",
+			provisioningMode:           string(longhorn.ProvisioningModeThin),
+			maximumVolumeSize:          3300,
+			disks: []*disk{
+				thinDisk(newDiskWithType(1950, 300, 0, "", longhorn.DiskTypeLVM, true, true, false)),
+				thinDisk(newDiskWithType(1500, 500, 0, "", longhorn.DiskTypeLVM, true, true, false)),
+			},
+		},
+		{
+			testName:                   "local engine thin storage class skips thick disks",
+			overProvisioningPercentage: "200",
+			node:                       newNode("node-0", "storage", "", true, true, true, false),
+			dataEngine:                 "local",
+			provisioningMode:           string(longhorn.ProvisioningModeThin),
+			maximumVolumeSize:          3300,
+			disks: []*disk{
+				thinDisk(newDiskWithType(1950, 300, 0, "", longhorn.DiskTypeLVM, true, true, false)),
+				newDiskWithType(1500, 500, 0, "", longhorn.DiskTypeLVM, true, true, false),
+			},
+		},
+		{
 			testName:                   "v2 engine with one valid disk and two with unmatched tags",
 			overProvisioningPercentage: "100",
 			node:                       newNode("node-0", "storage", "", true, true, true, false),
@@ -353,6 +401,9 @@ func TestGetCapacity(t *testing.T) {
 			}
 			if test.dataEngine != "" {
 				req.Parameters["dataEngine"] = test.dataEngine
+			}
+			if test.provisioningMode != "" {
+				req.Parameters["provisioningMode"] = test.provisioningMode
 			}
 			req.Parameters["diskSelector"] = test.diskSelector
 			req.Parameters["nodeSelector"] = test.nodeSelector
@@ -512,21 +563,40 @@ func TestGetCapacityPerZone(t *testing.T) {
 }
 
 func newDisk(storageMaximum, storageReserved, storageScheduled int64, tags string, isBlockType, isCondOk, allowScheduling, evictionRequested bool) *disk {
+	diskType := longhorn.DiskTypeFilesystem
+	if isBlockType {
+		diskType = longhorn.DiskTypeBlock
+	}
+	return newDiskWithType(storageMaximum, storageReserved, storageScheduled, tags, diskType, isCondOk, allowScheduling, evictionRequested)
+}
+
+// thinDisk marks a fixture disk as thin provisioned.
+func thinDisk(d *disk) *disk {
+	d.spec.ProvisioningMode = longhorn.ProvisioningModeThin
+	return d
+}
+
+func newDiskWithType(storageMaximum, storageReserved, storageScheduled int64, tags string, diskType longhorn.DiskType, isCondOk, allowScheduling, evictionRequested bool) *disk {
+	// The node mutating webhook stamps only lvm disks, thick by default; the
+	// other disk types carry no provisioning mode.
+	var provisioningMode longhorn.ProvisioningMode
+	if diskType == longhorn.DiskTypeLVM {
+		provisioningMode = longhorn.ProvisioningModeThick
+	}
 	disk := &disk{
 		spec: longhorn.DiskSpec{
+			Type:              diskType,
 			StorageReserved:   storageReserved,
 			Tags:              strings.Split(tags, ","),
 			AllowScheduling:   allowScheduling,
 			EvictionRequested: evictionRequested,
+			ProvisioningMode:  provisioningMode,
 		},
 		status: longhorn.DiskStatus{
 			StorageMaximum:   storageMaximum,
 			StorageScheduled: storageScheduled,
-			Type:             longhorn.DiskTypeFilesystem,
+			Type:             diskType,
 		},
-	}
-	if isBlockType {
-		disk.status.Type = longhorn.DiskTypeBlock
 	}
 	if isCondOk {
 		disk.status.Conditions = []longhorn.Condition{{Type: longhorn.DiskConditionTypeSchedulable, Status: longhorn.ConditionStatusTrue}}

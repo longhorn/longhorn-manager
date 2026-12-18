@@ -15,11 +15,78 @@ import (
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 	lhfake "github.com/longhorn/longhorn-manager/k8s/pkg/client/clientset/versioned/fake"
 )
+
+func TestGetPodIPOnNetwork(t *testing.T) {
+	const (
+		podIP         = "10.42.0.175"
+		networkStatus = `[
+			{"name": "cbr0", "interface": "eth0", "ips": ["10.42.0.175"], "default": true},
+			{"name": "kube-system/rwx-net-a", "interface": "lhnet2", "ips": ["192.168.1.175"]}
+		]`
+	)
+
+	tests := map[string]struct {
+		annotations   map[string]string
+		network       string
+		expectedIP    string
+		expectedError string
+	}{
+		"network in the network-status annotation": {
+			annotations: map[string]string{string(types.CNIAnnotationNetworkStatus): networkStatus},
+			network:     "kube-system/rwx-net-a",
+			expectedIP:  "192.168.1.175",
+		},
+		"network in the deprecated networks-status annotation": {
+			annotations: map[string]string{string(types.CNIAnnotationNetworksStatus): networkStatus},
+			network:     "kube-system/rwx-net-a",
+			expectedIP:  "192.168.1.175",
+		},
+		"network not in the annotation": {
+			annotations:   map[string]string{string(types.CNIAnnotationNetworkStatus): networkStatus},
+			network:       "kube-system/rwx-net-b",
+			expectedError: "has no IP on network kube-system/rwx-net-b",
+		},
+		"network without IPs": {
+			annotations: map[string]string{
+				string(types.CNIAnnotationNetworkStatus): `[{"name": "kube-system/rwx-net-a", "interface": "lhnet2", "ips": []}]`,
+			},
+			network:       "kube-system/rwx-net-a",
+			expectedError: "has no IP on network kube-system/rwx-net-a",
+		},
+		"no annotation": {
+			network:       "kube-system/rwx-net-a",
+			expectedError: "is missing the k8s.v1.cni.cncf.io/network-status annotation",
+		},
+		"malformed annotation": {
+			annotations:   map[string]string{string(types.CNIAnnotationNetworkStatus): "not-json"},
+			network:       "kube-system/rwx-net-a",
+			expectedError: "failed to unmarshal",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod", Annotations: tc.annotations},
+				Status:     corev1.PodStatus{PodIP: podIP},
+			}
+
+			ip, err := GetPodIPOnNetwork(pod, tc.network)
+			if tc.expectedError != "" {
+				require.ErrorContains(t, err, tc.expectedError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedIP, ip)
+		})
+	}
+}
 
 func TestNewPVCManifestForVolume(t *testing.T) {
 	tests := map[string]struct {
