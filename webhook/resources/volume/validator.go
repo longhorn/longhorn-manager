@@ -348,6 +348,16 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 		return werror.NewInvalidError(err.Error(), ".spec.dataSource")
 	}
 
+	if oldVolume.Spec.BackupEncryptionSecret != newVolume.Spec.BackupEncryptionSecret {
+		backupTargetName := newVolume.Spec.BackupTargetName
+		if backupTargetName == "" {
+			backupTargetName = types.DefaultBackupTargetName
+		}
+		if _, err := v.ds.GetEffectiveBackupEncryptionSecret(newVolume, backupTargetName); err != nil {
+			return werror.NewInvalidError(err.Error(), "spec.backupEncryptionSecret")
+		}
+	}
+
 	if err := validateImmutable(".spec.topologyRequirement", oldVolume.Spec.TopologyRequirement, newVolume.Spec.TopologyRequirement); err != nil {
 		return werror.NewInvalidError(err.Error(), ".spec.topologyRequirement")
 	}

@@ -213,6 +213,7 @@ type BackupVolume struct {
 	// itself, so restoring it requires re-establishing the link to this source.
 	LinkedCloneSourceVolume   string `json:"linkedCloneSourceVolume"`
 	LinkedCloneSourceSnapshot string `json:"linkedCloneSourceSnapshot"`
+	BackupEncryptionSecret    string `json:"backupEncryptionSecret,omitempty"`
 }
 
 type Backup struct {
@@ -234,6 +235,7 @@ type Backup struct {
 	NewlyUploadedDataSize  string               `json:"newlyUploadedDataSize"`
 	ReUploadedDataSize     string               `json:"reUploadedDataSize"`
 	BackupTargetName       string               `json:"backupTargetName"`
+	BackupEncryptionSecret string               `json:"backupEncryptionSecret"`
 }
 
 type ConfigMetadata struct {

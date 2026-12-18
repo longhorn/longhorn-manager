@@ -511,10 +511,15 @@ func (bc *BackupController) reconcile(backupName string) (err error) {
 		if !types.ErrorIsInProgress(err) {
 			log.WithError(err).Error("Error inspecting backup config")
 		}
+		// A Completed backup with an empty BackupEncryptionSecret is treated as an
+		// established unencrypted chain. Keep the previous state until BackupGet
+		// supplies the secret.
+		backup.Status.State = existingBackupState
 		return nil // Ignore error to prevent enqueue
 	}
 	if backupInfo == nil {
 		log.Warn("Backup info is nil")
+		backup.Status.State = existingBackupState
 		return nil
 	}
 
@@ -546,6 +551,7 @@ func (bc *BackupController) reconcile(backupName string) (err error) {
 	backup.Status.VolumeCreated = backupInfo.VolumeCreated
 	backup.Status.VolumeBackingImageName = backupInfo.VolumeBackingImageName
 	backup.Status.CompressionMethod = longhorn.BackupCompressionMethod(backupInfo.CompressionMethod)
+	backup.Status.BackupEncryptionSecret = backupInfo.BackupEncryptionSecret
 	backup.Status.LastSyncedAt = syncTime
 	backup.Status.NewlyUploadedDataSize = backupInfo.NewlyUploadedDataSize
 	backup.Status.ReUploadedDataSize = backupInfo.ReUploadedDataSize

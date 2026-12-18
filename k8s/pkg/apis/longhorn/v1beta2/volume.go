@@ -498,6 +498,11 @@ type VolumeSpec struct {
 	// The backup target name that the volume will be backed up to or is synced.
 	// +optional
 	BackupTargetName string `json:"backupTargetName"`
+	// BackupEncryptionSecret is the name of the Kubernetes Secret in the Longhorn namespace whose key is
+	// used to encrypt this volume's backup data. It overrides the global `backup-encryption-secret` setting.
+	// An empty value means the global setting applies.
+	// +optional
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty"`
 	// +kubebuilder:validation:Enum=ignored;disabled;enabled
 	// Specifies whether Longhorn should rebuild replicas while the detached volume is degraded.
 	// - ignored: Use the global setting for offline replica rebuilding.

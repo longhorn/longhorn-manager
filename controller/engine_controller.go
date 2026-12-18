@@ -2317,7 +2317,30 @@ func (m *EngineMonitor) restoreBackup(volume *longhorn.Volume, engine *longhorn.
 			needCorrectEncryptedVolumeSize = true
 		}
 	}
-	if err = engineClientProxy.BackupRestore(engine, backupTargetClient.URL, engine.Spec.RequestedBackupRestore, backupVolume.Spec.VolumeName, lastRestoredBackup, backupTargetClient.Credential, int(concurrentLimit), needCorrectEncryptedVolumeSize); err != nil {
+
+	// Whether to decrypt is decided by the requested backup's own metadata, synchronized from
+	// the backup target into its status, never by the current volume or global configuration.
+	// A backup that is not synchronized yet is restored without a key: backupstore still
+	// refuses to read an encrypted backup without one, so this cannot fall back to plaintext.
+	encryptionSecret := ""
+	requestedBackup, err := m.ds.GetBackupRO(engine.Spec.RequestedBackupRestore)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, errors.Wrapf(err, "failed to get backup %v for backup restoration of engine %v", engine.Spec.RequestedBackupRestore, engine.Name)
+	}
+	if requestedBackup != nil {
+		encryptionSecret = requestedBackup.Status.BackupEncryptionSecret
+	}
+	credential := backupTargetClient.Credential
+	if encryptionSecret != "" {
+		if err := engineapi.CheckEngineSupportsBackupEncryption(cliAPIVersion, engine.Spec.DataEngine, engine.Spec.Image); err != nil {
+			return false, err
+		}
+		if credential, err = engineapi.WithBackupRestoreEncryptionCredential(m.ds, backupTargetClient.Credential, encryptionSecret); err != nil {
+			return false, err
+		}
+	}
+
+	if err = engineClientProxy.BackupRestore(engine, backupTargetClient.URL, engine.Spec.RequestedBackupRestore, backupVolume.Spec.VolumeName, lastRestoredBackup, credential, int(concurrentLimit), needCorrectEncryptedVolumeSize); err != nil {
 		if extraErr := restoreErrorHandler(mlog, engine, rsMap, m.restoreBackoff, err); extraErr != nil {
 			return false, extraErr
 		}

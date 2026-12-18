@@ -45,6 +45,11 @@ func (s *Server) volumeList(apiContext *api.ApiContext) (*client.GenericCollecti
 		return nil, err
 	}
 
+	globalBackupEncryptionSecret, err := s.m.GetGlobalBackupEncryptionSecret()
+	if err != nil {
+		return nil, err
+	}
+
 	for _, v := range volumes {
 		engineFrontends := []*longhorn.EngineFrontend{}
 		if types.IsDataEngineV2(v.Spec.DataEngine) {
@@ -71,7 +76,9 @@ func (s *Server) volumeList(apiContext *api.ApiContext) (*client.GenericCollecti
 			return nil, err
 		}
 
-		resp.Data = append(resp.Data, toVolumeResource(v, engineFrontends, controllers, replicas, backups, volumeAttachment, apiContext))
+		resp.Data = append(resp.Data, withEffectiveBackupEncryptionSecret(
+			toVolumeResource(v, engineFrontends, controllers, replicas, backups, volumeAttachment, apiContext),
+			globalBackupEncryptionSecret))
 	}
 	resp.ResourceType = "volume"
 	resp.CreateTypes = map[string]string{
@@ -130,8 +137,28 @@ func (s *Server) responseWithVolume(rw http.ResponseWriter, req *http.Request, i
 		return err
 	}
 
-	apiContext.Write(toVolumeResource(v, engineFrontends, controllers, replicas, backups, volumeAttachment, apiContext))
+	globalBackupEncryptionSecret, err := s.m.GetGlobalBackupEncryptionSecret()
+	if err != nil {
+		return err
+	}
+
+	apiContext.Write(withEffectiveBackupEncryptionSecret(
+		toVolumeResource(v, engineFrontends, controllers, replicas, backups, volumeAttachment, apiContext),
+		globalBackupEncryptionSecret))
 	return nil
+}
+
+// withEffectiveBackupEncryptionSecret fills the Secret that new backups of the volume would use
+// and where it comes from, so the UI can show it before a configuration change takes effect.
+func withEffectiveBackupEncryptionSecret(volume *Volume, globalSecret string) *Volume {
+	volume.EffectiveBackupEncryptionSecret = datastore.ResolveBackupEncryptionSecret(volume.BackupEncryptionSecret, globalSecret)
+	switch {
+	case volume.BackupEncryptionSecret != "":
+		volume.EffectiveBackupEncryptionSecretSource = "volume"
+	case globalSecret != "":
+		volume.EffectiveBackupEncryptionSecretSource = "global"
+	}
+	return volume
 }
 
 func (s *Server) VolumeCreate(rw http.ResponseWriter, req *http.Request) error {
@@ -226,6 +253,7 @@ func (s *Server) VolumeCreate(rw http.ResponseWriter, req *http.Request) error {
 		NvmeTcpNrIoQueues:               volume.NvmeTcpNrIoQueues,
 		BackupCompressionMethod:         volume.BackupCompressionMethod,
 		BackupBlockSize:                 backupBlockSize,
+		BackupEncryptionSecret:          volume.BackupEncryptionSecret,
 		UnmapMarkSnapChainRemoved:       volume.UnmapMarkSnapChainRemoved,
 		ReplicaSoftAntiAffinity:         volume.ReplicaSoftAntiAffinity,
 		ReplicaZoneSoftAntiAffinity:     volume.ReplicaZoneSoftAntiAffinity,
@@ -443,6 +471,29 @@ func (s *Server) VolumeUpdateBackupCompressionMethod(rw http.ResponseWriter, req
 
 	obj, err := util.RetryOnConflictCause(func() (interface{}, error) {
 		return s.m.UpdateBackupCompressionMethod(id, input.BackupCompressionMethod)
+	})
+	if err != nil {
+		return err
+	}
+	v, ok := obj.(*longhorn.Volume)
+	if !ok {
+		return fmt.Errorf("failed to convert to volume %v object", id)
+	}
+
+	return s.responseWithVolume(rw, req, "", v)
+}
+
+func (s *Server) VolumeUpdateBackupEncryptionSecret(rw http.ResponseWriter, req *http.Request) error {
+	var input UpdateBackupEncryptionSecretInput
+	id := mux.Vars(req)["name"]
+
+	apiContext := api.GetApiContext(req)
+	if err := apiContext.Read(&input); err != nil {
+		return errors.Wrap(err, "failed to read backupEncryptionSecret")
+	}
+
+	obj, err := util.RetryOnConflictCause(func() (interface{}, error) {
+		return s.m.UpdateBackupEncryptionSecret(id, input.BackupEncryptionSecret)
 	})
 	if err != nil {
 		return err

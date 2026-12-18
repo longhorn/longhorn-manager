@@ -81,7 +81,7 @@ github.com/cockroachdb/redact/internal/markers
 github.com/cockroachdb/redact/internal/redact
 github.com/cockroachdb/redact/internal/rfmt
 github.com/cockroachdb/redact/internal/rfmt/fmtsort
-# github.com/container-storage-interface/spec v1.14.0
+# github.com/container-storage-interface/spec v1.13.0
 ## explicit; go 1.25.0
 github.com/container-storage-interface/spec/lib/go/csi
 # github.com/coreos/go-systemd/v22 v22.7.0
@@ -138,7 +138,7 @@ github.com/getsentry/sentry-go/report
 # github.com/gliderlabs/ssh v0.3.8
 ## explicit; go 1.17
 github.com/gliderlabs/ssh
-# github.com/go-co-op/gocron/v2 v2.23.2
+# github.com/go-co-op/gocron/v2 v2.23.0
 ## explicit; go 1.22
 github.com/go-co-op/gocron/v2
 # github.com/go-logr/logr v1.4.4
@@ -289,7 +289,7 @@ github.com/longhorn/backing-image-manager/pkg/client
 github.com/longhorn/backing-image-manager/pkg/meta
 github.com/longhorn/backing-image-manager/pkg/types
 github.com/longhorn/backing-image-manager/pkg/util
-# github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9
+# github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9 => github.com/carterli0407-cell/backupstore v0.0.0-20261215180023-0d23dbb1e313
 ## explicit; go 1.26.0
 github.com/longhorn/backupstore
 github.com/longhorn/backupstore/backupbackingimage
@@ -390,6 +390,9 @@ github.com/mdlayher/socket
 # github.com/mdlayher/wifi v0.10.0
 ## explicit; go 1.26.0
 github.com/mdlayher/wifi
+# github.com/minio/sio v0.5.1
+## explicit; go 1.24.0
+github.com/minio/sio
 # github.com/mitchellh/copystructure v1.2.0
 ## explicit; go 1.15
 github.com/mitchellh/copystructure
@@ -425,7 +428,7 @@ github.com/munnerz/goautoneg
 # github.com/opencontainers/go-digest v1.0.0
 ## explicit; go 1.13
 github.com/opencontainers/go-digest
-# github.com/pierrec/lz4/v4 v4.1.33
+# github.com/pierrec/lz4/v4 v4.1.34
 ## explicit; go 1.22
 github.com/pierrec/lz4/v4
 github.com/pierrec/lz4/v4/internal/lz4block
@@ -610,6 +613,7 @@ golang.org/x/crypto/acme
 golang.org/x/crypto/acme/autocert
 golang.org/x/crypto/blowfish
 golang.org/x/crypto/chacha20
+golang.org/x/crypto/chacha20poly1305
 golang.org/x/crypto/cryptobyte
 golang.org/x/crypto/cryptobyte/asn1
 golang.org/x/crypto/curve25519
@@ -1381,7 +1385,7 @@ k8s.io/kubernetes/pkg/fieldpath
 k8s.io/kubernetes/pkg/util/hash
 k8s.io/kubernetes/pkg/util/parsers
 k8s.io/kubernetes/pkg/util/taints
-# k8s.io/metrics v0.37.3 => k8s.io/metrics v0.37.3
+# k8s.io/metrics v0.37.3 => k8s.io/metrics v0.37.2
 ## explicit; go 1.26.0
 k8s.io/metrics/pkg/apis/metrics
 k8s.io/metrics/pkg/apis/metrics/v1
@@ -1396,7 +1400,7 @@ k8s.io/metrics/pkg/client/clientset/versioned/typed/metrics/v1alpha1
 k8s.io/metrics/pkg/client/clientset/versioned/typed/metrics/v1alpha1/fake
 k8s.io/metrics/pkg/client/clientset/versioned/typed/metrics/v1beta1
 k8s.io/metrics/pkg/client/clientset/versioned/typed/metrics/v1beta1/fake
-# k8s.io/mount-utils v0.37.3 => k8s.io/mount-utils v0.37.3
+# k8s.io/mount-utils v0.37.3 => k8s.io/mount-utils v0.37.2
 ## explicit; go 1.26.0
 k8s.io/mount-utils
 # k8s.io/streaming v0.37.3
@@ -1419,7 +1423,7 @@ k8s.io/utils/lru
 k8s.io/utils/net
 k8s.io/utils/ptr
 k8s.io/utils/trace
-# sigs.k8s.io/controller-runtime v0.25.3
+# sigs.k8s.io/controller-runtime v0.25.2
 ## explicit; go 1.26.0
 sigs.k8s.io/controller-runtime/pkg/conversion
 # sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730
@@ -1468,9 +1472,10 @@ sigs.k8s.io/yaml/kyaml
 # k8s.io/kubectl => k8s.io/kubectl v0.37.3
 # k8s.io/kubelet => k8s.io/kubelet v0.37.3
 # k8s.io/legacy-cloud-providers => k8s.io/legacy-cloud-providers v0.30.14
-# k8s.io/metrics => k8s.io/metrics v0.37.3
-# k8s.io/mount-utils => k8s.io/mount-utils v0.37.3
-# k8s.io/pod-security-admission => k8s.io/pod-security-admission v0.37.3
-# k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.37.3
-# k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.37.3
-# k8s.io/sample-controller => k8s.io/sample-controller v0.37.3
+# k8s.io/metrics => k8s.io/metrics v0.37.2
+# k8s.io/mount-utils => k8s.io/mount-utils v0.37.2
+# k8s.io/pod-security-admission => k8s.io/pod-security-admission v0.37.2
+# k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.37.2
+# k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.37.2
+# k8s.io/sample-controller => k8s.io/sample-controller v0.37.2
+# github.com/longhorn/backupstore => github.com/carterli0407-cell/backupstore v0.0.0-20261215180023-0d23dbb1e313

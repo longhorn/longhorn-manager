@@ -45,20 +45,20 @@ replace (
 	k8s.io/kubectl => k8s.io/kubectl v0.37.3
 	k8s.io/kubelet => k8s.io/kubelet v0.37.3
 	k8s.io/legacy-cloud-providers => k8s.io/legacy-cloud-providers v0.30.14
-	k8s.io/metrics => k8s.io/metrics v0.37.3
-	k8s.io/mount-utils => k8s.io/mount-utils v0.37.3
-	k8s.io/pod-security-admission => k8s.io/pod-security-admission v0.37.3
-	k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.37.3
-	k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.37.3
-	k8s.io/sample-controller => k8s.io/sample-controller v0.37.3
+	k8s.io/metrics => k8s.io/metrics v0.37.2
+	k8s.io/mount-utils => k8s.io/mount-utils v0.37.2
+	k8s.io/pod-security-admission => k8s.io/pod-security-admission v0.37.2
+	k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.37.2
+	k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.37.2
+	k8s.io/sample-controller => k8s.io/sample-controller v0.37.2
 )
 
 require (
 	github.com/avast/retry-go v3.0.0+incompatible
 	github.com/cockroachdb/errors v1.14.0
-	github.com/container-storage-interface/spec v1.14.0
+	github.com/container-storage-interface/spec v1.13.0
 	github.com/docker/go-connections v0.8.2
-	github.com/go-co-op/gocron/v2 v2.23.2
+	github.com/go-co-op/gocron/v2 v2.23.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/handlers v1.5.2
 	github.com/gorilla/mux v1.8.1
@@ -106,7 +106,7 @@ require (
 	k8s.io/mount-utils v0.37.3
 	k8s.io/streaming v0.37.3
 	k8s.io/utils v0.0.0-20261023123148-ca04ba58ecab
-	sigs.k8s.io/controller-runtime v0.25.3
+	sigs.k8s.io/controller-runtime v0.25.2
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2
 )
 
@@ -172,6 +172,7 @@ require (
 	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.8.0 // indirect
 	github.com/mdlayher/wifi v0.10.0 // indirect
+	github.com/minio/sio v0.5.1 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect
@@ -183,7 +184,7 @@ require (
 	github.com/mschoch/smat v0.2.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
-	github.com/pierrec/lz4/v4 v4.1.33 // indirect
+	github.com/pierrec/lz4/v4 v4.1.34 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0 // indirect
@@ -226,3 +227,5 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
+
+replace github.com/longhorn/backupstore => github.com/carterli0407-cell/backupstore v0.0.0-20261215180023-0d23dbb1e313

@@ -97,6 +97,7 @@ func NewRouter(s *Server) *mux.Router {
 		"updateRebuildConcurrentSyncLimit":  s.VolumeUpdateRebuildConcurrentSyncLimit,
 		"updateSnapshotDataIntegrity":       s.VolumeUpdateSnapshotDataIntegrity,
 		"updateBackupCompressionMethod":     s.VolumeUpdateBackupCompressionMethod,
+		"updateBackupEncryptionSecret":      s.VolumeUpdateBackupEncryptionSecret,
 		"updateFreezeFilesystemForSnapshot": s.VolumeUpdateFreezeFilesystemForSnapshot,
 		"updateBackupTargetName":            s.VolumeUpdateBackupTargetName,
 		"replicaRemove":                     s.ReplicaRemove,

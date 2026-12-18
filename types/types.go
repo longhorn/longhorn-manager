@@ -446,6 +446,10 @@ const (
 
 	VirtualHostedStyle = "VIRTUAL_HOSTED_STYLE"
 
+	// BackupEncryptionKeyField is the data field of the backup encryption Secret that holds the
+	// base64-encoded 32-byte key.
+	BackupEncryptionKeyField = "LONGHORN_BACKUP_ENCRYPTION_KEY"
+
 	AWSSignAcceptEncoding = "AWS_SIGN_ACCEPT_ENCODING"
 
 	OptionFromBackup          = "fromBackup"

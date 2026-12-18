@@ -164,6 +164,7 @@ const (
 	SettingNameLongGRPCTimeOut                                          = SettingName("long-grpc-timeout")
 	SettingNameBackupCompressionMethod                                  = SettingName("backup-compression-method")
 	SettingNameBackupConcurrentLimit                                    = SettingName("backup-concurrent-limit")
+	SettingNameBackupEncryptionSecret                                   = SettingName("backup-encryption-secret")
 	SettingNameRestoreConcurrentLimit                                   = SettingName("restore-concurrent-limit")
 	SettingNameLogLevel                                                 = SettingName("log-level")
 	SettingNameReplicaDiskSoftAntiAffinity                              = SettingName("replica-disk-soft-anti-affinity")
@@ -305,6 +306,7 @@ var (
 		SettingNameLongGRPCTimeOut,
 		SettingNameBackupCompressionMethod,
 		SettingNameBackupConcurrentLimit,
+		SettingNameBackupEncryptionSecret,
 		SettingNameRestoreConcurrentLimit,
 		SettingNameLogLevel,
 		SettingNameV1DataEngine,
@@ -483,6 +485,7 @@ var (
 		SettingNameLongGRPCTimeOut:                                          SettingDefinitionLongGRPCTimeOut,
 		SettingNameBackupCompressionMethod:                                  SettingDefinitionBackupCompressionMethod,
 		SettingNameBackupConcurrentLimit:                                    SettingDefinitionBackupConcurrentLimit,
+		SettingNameBackupEncryptionSecret:                                   SettingDefinitionBackupEncryptionSecret,
 		SettingNameRestoreConcurrentLimit:                                   SettingDefinitionRestoreConcurrentLimit,
 		SettingNameLogLevel:                                                 SettingDefinitionLogLevel,
 		SettingNameV1DataEngine:                                             SettingDefinitionV1DataEngine,
@@ -1690,6 +1693,23 @@ var (
 			ValueIntRangeMinimum: 1,
 			ValueIntRangeMaximum: 604800,
 		},
+	}
+
+	SettingDefinitionBackupEncryptionSecret = SettingDefinition{
+		DisplayName: "Backup Encryption Secret",
+		Description: "The name of the Kubernetes Secret in the Longhorn namespace holding the key used to " +
+			"encrypt backup data before it is written to the backup target. The Secret must contain a " +
+			"32-byte key, base64-encoded, under the `LONGHORN_BACKUP_ENCRYPTION_KEY` field.\n\n" +
+			"An empty value disables client-side backup encryption by default. " +
+			"`Volume.Spec.BackupEncryptionSecret` overrides this setting for an individual volume.\n\n" +
+			"A volume's backup encryption state is fixed by its first backup and does not change afterwards.\n\n" +
+			"Losing the key permanently prevents restoring backups encrypted with it.",
+		Category:           SettingCategoryBackup,
+		Type:               SettingTypeString,
+		Required:           false,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		Default:            "",
 	}
 
 	SettingDefinitionBackupCompressionMethod = SettingDefinition{

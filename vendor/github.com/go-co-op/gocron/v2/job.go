@@ -435,7 +435,6 @@ func (d dailyJobDefinition) setup(j *internalJob, location *time.Location, _ tim
 		interval:                  d.interval,
 		atTimes:                   atTimesDate,
 		daylightSavingsTimePolicy: j.daylightSavingsTimePolicy,
-		location:                  location,
 	}
 	j.jobSchedule = ds
 	return nil
@@ -478,7 +477,6 @@ func (w weeklyJobDefinition) setup(j *internalJob, location *time.Location, _ ti
 	}
 	ws.atTimes = atTimesDate
 	ws.daylightSavingsTimePolicy = j.daylightSavingsTimePolicy
-	ws.location = location
 
 	j.jobSchedule = ws
 	return nil
@@ -559,7 +557,6 @@ func (m monthlyJobDefinition) setup(j *internalJob, location *time.Location, _ t
 	}
 	ms.atTimes = atTimesDate
 	ms.daylightSavingsTimePolicy = j.daylightSavingsTimePolicy
-	ms.location = location
 
 	j.jobSchedule = ms
 	return nil
@@ -986,8 +983,7 @@ type StopAtOption func(*internalJob, time.Time) error
 
 // WithStopDateTime sets the final date & time after which the job should stop.
 // This must be in the future and should be after the startTime (if specified).
-// A run that would start at or after the stop time is not scheduled, so the
-// job's final run is the last one before the stop time.
+// The job's final run may be at the stop time, but not after.
 func WithStopDateTime(end time.Time) StopAtOption {
 	return func(j *internalJob, now time.Time) error {
 		if end.IsZero() || end.Before(now) {
@@ -1006,7 +1002,7 @@ func WithStopDateTime(end time.Time) StopAtOption {
 // multiple jobs by tag.
 func WithTags(tags ...string) JobOption {
 	return func(j *internalJob, _ time.Time) error {
-		j.tags = slices.Clone(tags)
+		j.tags = tags
 		return nil
 	}
 }
@@ -1277,54 +1273,27 @@ type jobSchedule interface {
 }
 
 // daylightSavingsTimeRunAfterTransitionTime computes the post-transition equivalent
-// of a time that was normalized by time.Date because its wall-clock value falls
-// in a Daylight Saving Time spring-forward gap. Depending on the zone, Go's
-// time.Date normalizes such a time backwards into the pre-transition period
-// (e.g. America/New_York) or forwards past the transition (e.g. Europe/Berlin).
-// A time normalized backwards is moved forward by the difference between the
-// requested and actual wall-clock values. A time normalized forwards on the
-// requested day is already the post-transition equivalent and is returned as is.
+// of a time that was normalized by time.Date into the pre-transition period.
+// When Go's time.Date encounters a non-existent wall-clock time during a
+// Daylight Saving Time spring-forward gap, it normalizes the time backwards.
+// This function adjusts the normalized time forward to the post-transition
+// equivalent by adding back the difference between the requested and actual
+// wall-clock values.
 //
 // This function should only be called when a Daylight Saving Time spring-forward
 // gap has been detected (i.e., the normalized time's wall-clock values differ from
-// the requested values).
-func daylightSavingsTimeRunAfterTransitionTime(normalized time.Time, requestedDay, requestedHour, requestedMin, requestedSec int) time.Time {
+// the requested values, with the normalized time being earlier).
+func daylightSavingsTimeRunAfterTransitionTime(normalized time.Time, requestedHour, requestedMin, requestedSec int) time.Time {
 	offset := time.Duration(requestedHour-normalized.Hour())*time.Hour +
 		time.Duration(requestedMin-normalized.Minute())*time.Minute +
 		time.Duration(requestedSec-normalized.Second())*time.Second
-	if offset < 0 && normalized.Day() != requestedDay {
-		// A gap that starts at local midnight normalizes the requested time
-		// onto the previous calendar day (e.g. 00:30 becomes 23:30 the day
-		// before), so the wall-clock difference wraps around midnight.
-		offset += 24 * time.Hour
-	}
 	if offset <= 0 {
-		// The normalized time is already after the transition (time.Date
-		// moved it forward on the requested day), or it was not in a
-		// spring-forward gap (e.g., fall-back scenario). Return it unchanged.
+		// Safety guard: if the offset is not positive, the normalized time
+		// was not in a spring-forward gap (e.g., fall-back scenario). Return
+		// the normalized time unchanged to preserve existing behavior.
 		return normalized
 	}
 	return normalized.Add(offset)
-}
-
-// daylightSavingsTimeGapAdjust applies the Daylight Saving Time policy to an
-// at-time whose wall-clock value does not exist on the requested day. It
-// reports false when the occurrence should be skipped. The default policy keeps
-// Go's normalized time, unless that normalization moved the run onto an earlier
-// calendar day (a gap at local midnight); then the job runs at the
-// clock-adjusted time after the transition on the requested day.
-func daylightSavingsTimeGapAdjust(atDate time.Time, requestedDay int, at time.Time, policy DaylightSavingsTimePolicy) (time.Time, bool) {
-	switch policy {
-	case DaylightSavingsTimeSkip:
-		return atDate, false
-	case DaylightSavingsTimeRunAfterTransition:
-		return daylightSavingsTimeRunAfterTransitionTime(atDate, requestedDay, at.Hour(), at.Minute(), at.Second()), true
-	default:
-		if atDate.Day() != requestedDay {
-			return daylightSavingsTimeRunAfterTransitionTime(atDate, requestedDay, at.Hour(), at.Minute(), at.Second()), true
-		}
-		return atDate, true
-	}
 }
 
 var _ jobSchedule = (*cronJob)(nil)
@@ -1393,7 +1362,7 @@ func (j *cronJob) next(lastRun time.Time) time.Time {
 				if !wallSchedule.Next(wallTime.Add(-time.Second)).Equal(wallTime) {
 					continue
 				}
-				candidate = daylightSavingsTimeRunAfterTransitionTime(candidate, day.Day(), nextLocal.Hour(), nextLocal.Minute(), nextLocal.Second())
+				candidate = daylightSavingsTimeRunAfterTransitionTime(candidate, nextLocal.Hour(), nextLocal.Minute(), nextLocal.Second())
 				if candidate.After(lastRun) && candidate.Before(next) {
 					return candidate.In(lastRun.Location())
 				}
@@ -1429,34 +1398,15 @@ func (j *durationRandomJob) next(lastRun time.Time) time.Time {
 	return lastRun.Add(j.min + time.Duration(r))
 }
 
-// inLocation returns t in the given location, or t unchanged when the
-// location is nil.
-//
-// The daily, weekly and monthly schedules take the calendar date and the
-// at times of the next run from the location of the run they are
-// calculating from. That run can be a start time the caller provided in
-// another location (e.g. WithStartDateTime(time.Now()) on a host whose
-// time.Local differs from the scheduler's WithLocation), so it is moved
-// into the scheduler's location first.
-func inLocation(t time.Time, location *time.Location) time.Time {
-	if location == nil {
-		return t
-	}
-	return t.In(location)
-}
-
 var _ jobSchedule = (*dailyJob)(nil)
 
 type dailyJob struct {
 	interval                  uint
 	atTimes                   []time.Time
 	daylightSavingsTimePolicy DaylightSavingsTimePolicy
-	// location is the scheduler's location, in which the at times apply
-	location *time.Location
 }
 
 func (d dailyJob) next(lastRun time.Time) time.Time {
-	lastRun = inLocation(lastRun, d.location)
 	next := d.nextDay(lastRun, 0)
 	if !next.IsZero() {
 		return next
@@ -1492,9 +1442,11 @@ func (d dailyJob) nextDay(lastRun time.Time, dayOffset int) time.Time {
 		// non-existent wall-clock time, causing the hour/min/sec to
 		// differ from what was requested.
 		if atDate.Hour() != at.Hour() || atDate.Minute() != at.Minute() || atDate.Second() != at.Second() {
-			var ok bool
-			if atDate, ok = daylightSavingsTimeGapAdjust(atDate, date.Day(), at, d.daylightSavingsTimePolicy); !ok {
+			switch d.daylightSavingsTimePolicy {
+			case DaylightSavingsTimeSkip:
 				continue
+			case DaylightSavingsTimeRunAfterTransition:
+				atDate = daylightSavingsTimeRunAfterTransitionTime(atDate, at.Hour(), at.Minute(), at.Second())
 			}
 		}
 
@@ -1512,12 +1464,9 @@ type weeklyJob struct {
 	daysOfWeek                []time.Weekday
 	atTimes                   []time.Time
 	daylightSavingsTimePolicy DaylightSavingsTimePolicy
-	// location is the scheduler's location, in which the at times apply
-	location *time.Location
 }
 
 func (w weeklyJob) next(lastRun time.Time) time.Time {
-	lastRun = inLocation(lastRun, w.location)
 	next := w.nextWeekDayAtTime(lastRun, 0)
 	if !next.IsZero() {
 		return next
@@ -1556,10 +1505,11 @@ func (w weeklyJob) nextWeekDayAtTime(lastRun time.Time, dayOffset int) time.Time
 
 				// Daylight Saving Time spring-forward gap detection
 				if atDate.Hour() != at.Hour() || atDate.Minute() != at.Minute() || atDate.Second() != at.Second() {
-					requestedDay := date.AddDate(0, 0, int(weekDayDiff)).Day()
-					var ok bool
-					if atDate, ok = daylightSavingsTimeGapAdjust(atDate, requestedDay, at, w.daylightSavingsTimePolicy); !ok {
+					switch w.daylightSavingsTimePolicy {
+					case DaylightSavingsTimeSkip:
 						continue
+					case DaylightSavingsTimeRunAfterTransition:
+						atDate = daylightSavingsTimeRunAfterTransitionTime(atDate, at.Hour(), at.Minute(), at.Second())
 					}
 				}
 
@@ -1580,88 +1530,83 @@ type monthlyJob struct {
 	daysFromEnd               []int
 	atTimes                   []time.Time
 	daylightSavingsTimePolicy DaylightSavingsTimePolicy
-	// location is the scheduler's location, in which the at times apply
-	location *time.Location
 }
 
 func (m monthlyJob) next(lastRun time.Time) time.Time {
-	lastRun = inLocation(lastRun, m.location)
-	// Reuse one stack buffer for the day list of each month. append grows it
-	// when a job has more than 32 days.
-	var buf [32]int
-	// Keep the calendar month independent of local midnight, which may not
-	// exist (a Daylight Saving Time change at 00:00 on the first of a month
-	// would otherwise put the month start on the last day of the month before).
-	month := time.Date(lastRun.Year(), lastRun.Month(), 1, 0, 0, 0, 0, time.UTC)
-	daysFromEnd := m.handleNegativeDays(month, m.days, m.daysFromEnd, buf[:0])
-	next := m.nextMonthDayAtTime(lastRun, month, lastRun.Day(), daysFromEnd)
+	daysList := make([]int, len(m.days))
+	copy(daysList, m.days)
+
+	daysFromEnd := m.handleNegativeDays(lastRun, daysList, m.daysFromEnd)
+	next := m.nextMonthDayAtTime(lastRun, daysFromEnd, true)
 	if !next.IsZero() {
 		return next
 	}
 
+	from := time.Date(lastRun.Year(), lastRun.Month()+time.Month(m.interval), 1, 0, 0, 0, 0, lastRun.Location())
 	// a multiple of 12 months revisits one calendar month, so the day may
 	// never exist (e.g. the 31st every 12 months from April). The leap years
 	// repeat every 400 years, so a stride of whole years repeats within 400
 	// steps: if none matched by then, none will.
 	for i := 0; next.IsZero() && i < 400; i++ {
-		month = month.AddDate(0, int(m.interval), 0)
-		daysFromEnd = m.handleNegativeDays(month, m.days, m.daysFromEnd, buf[:0])
-		next = m.nextMonthDayAtTime(lastRun, month, 1, daysFromEnd)
+		daysFromEnd = m.handleNegativeDays(from, daysList, m.daysFromEnd)
+		next = m.nextMonthDayAtTime(from, daysFromEnd, false)
+		from = from.AddDate(0, int(m.interval), 0)
 	}
 
 	return next
 }
 
-// handleNegativeDays returns the sorted days of the month of from, a UTC date,
-// with the days counted from the end of the month resolved.
-func (m monthlyJob) handleNegativeDays(from time.Time, days, negativeDays, out []int) []int {
-	out = out[:0]
+func (m monthlyJob) handleNegativeDays(from time.Time, days, negativeDays []int) []int {
+	var out []int
 	// getting a list of the days from the end of the following month
 	// -1 == the last day of the month
-	if len(negativeDays) > 0 {
-		firstDayNextMonth := time.Date(from.Year(), from.Month()+1, 1, 0, 0, 0, 0, from.Location())
-		for _, daySub := range negativeDays {
-			day := firstDayNextMonth.AddDate(0, 0, daySub).Day()
-			out = append(out, day)
-		}
+	firstDayNextMonth := time.Date(from.Year(), from.Month()+1, 1, 0, 0, 0, 0, from.Location())
+	for _, daySub := range negativeDays {
+		day := firstDayNextMonth.AddDate(0, 0, daySub).Day()
+		out = append(out, day)
 	}
 	out = append(out, days...)
 	slices.Sort(out)
 	return out
 }
 
-// nextMonthDayAtTime returns the first run after lastRun on or after firstDay of
-// month, a UTC date, or the zero time if there is none in that month.
-func (m monthlyJob) nextMonthDayAtTime(lastRun, month time.Time, firstDay int, days []int) time.Time {
+func (m monthlyJob) nextMonthDayAtTime(lastRun time.Time, days []int, firstPass bool) time.Time {
 	// find the next day in the month that should run and then check for an at time
 	for _, day := range days {
-		if day < firstDay {
-			continue
-		}
-		if time.Date(month.Year(), month.Month(), day, 0, 0, 0, 0, time.UTC).Month() != month.Month() {
-			// this check handles if we're setting a day not in the current month
-			// e.g. setting day 31 in Feb results in March 2nd
-			continue
-		}
-		for _, at := range m.atTimes {
-			// sub the day, and the at time hour/min/sec onto the month's values
-			// to use in checks to see if we've got our next run time
-			atDate := time.Date(month.Year(), month.Month(), day, at.Hour(), at.Minute(), at.Second(), 0, lastRun.Location())
+		if day >= lastRun.Day() {
+			for _, at := range m.atTimes {
+				// sub the day, and the at time hour/min/sec onto the lastScheduledRun's values
+				// to use in checks to see if we've got our next run time
+				atDate := time.Date(lastRun.Year(), lastRun.Month(), day, at.Hour(), at.Minute(), at.Second(), 0, lastRun.Location())
 
-			// Daylight Saving Time spring-forward gap detection
-			if atDate.Hour() != at.Hour() || atDate.Minute() != at.Minute() || atDate.Second() != at.Second() {
-				var ok bool
-				if atDate, ok = daylightSavingsTimeGapAdjust(atDate, day, at, m.daylightSavingsTimePolicy); !ok {
+				if atDate.Month() != lastRun.Month() {
+					// this check handles if we're setting a day not in the current month
+					// e.g. setting day 31 in Feb results in March 2nd
 					continue
 				}
-			}
 
-			// checking to see if it is after i.e. greater than, and not
-			// greater or equal, as lastRun's own day/time will be in the loop
-			// of its month, and we don't want to select it again
-			if atDate.After(lastRun) {
-				return atDate
+				// Daylight Saving Time spring-forward gap detection
+				if atDate.Hour() != at.Hour() || atDate.Minute() != at.Minute() || atDate.Second() != at.Second() {
+					switch m.daylightSavingsTimePolicy {
+					case DaylightSavingsTimeSkip:
+						continue
+					case DaylightSavingsTimeRunAfterTransition:
+						atDate = daylightSavingsTimeRunAfterTransitionTime(atDate, at.Hour(), at.Minute(), at.Second())
+					}
+				}
+
+				if firstPass && atDate.After(lastRun) {
+					// checking to see if it is after i.e. greater than,
+					// and not greater or equal as our lastScheduledRun day/time
+					// will be in the loop, and we don't want to select it again
+					return atDate
+				} else if !firstPass && !atDate.Before(lastRun) {
+					// now that we're looking at the next month, it's ok to consider
+					// the same at time that was  lastScheduledRun (as lastScheduledRun has been incremented)
+					return atDate
+				}
 			}
+			continue
 		}
 	}
 	return time.Time{}
@@ -1735,8 +1680,6 @@ type Job interface {
 	// NextRuns returns the requested number of calculated next run values.
 	// These values are only available once the scheduler has been started
 	// with Scheduler.Start(). Before that, it returns nil.
-	// For a job with WithLimitedRuns, it returns no more than the runs
-	// the job has left. A count of zero or less returns nil.
 	NextRuns(int) ([]time.Time, error)
 	// RunNow runs the job once, now. This does not alter
 	// the existing run schedule, and will respect all job
@@ -1846,25 +1789,12 @@ func (j job) NextRuns(count int) ([]time.Time, error) {
 	if ij == nil || ij.id == uuid.Nil {
 		return nil, ErrJobNotFound
 	}
-	if count <= 0 {
-		return nil, nil
-	}
-	// a job with WithLimitedRuns is removed once it has run limit times,
-	// so it never has more upcoming runs than the runs it has left
-	if ij.limitRunsTo != nil {
-		if ij.limitRunsTo.runCount >= ij.limitRunsTo.limit {
-			return nil, nil
-		}
-		if remaining := ij.limitRunsTo.limit - ij.limitRunsTo.runCount; uint(count) > remaining {
-			count = int(remaining)
-		}
-	}
 
 	lengthNextScheduled := len(ij.nextScheduled)
 	if lengthNextScheduled == 0 {
 		return nil, nil
 	} else if count <= lengthNextScheduled {
-		return slices.Clone(ij.nextScheduled[:count]), nil
+		return ij.nextScheduled[:count], nil
 	}
 
 	out := make([]time.Time, count)
