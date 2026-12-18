@@ -853,3 +853,50 @@ func isNotMountedError(err error) bool {
 	return strings.Contains(err.Error(), "not mounted") ||
 		strings.Contains(err.Error(), "no mount point specified")
 }
+
+// openDeviceExclusive opens devicePath read-only with O_EXCL and closes it. For
+// a block device, O_EXCL fails with EBUSY while the device is claimed, for
+// example by a mounted filesystem, in any mount namespace.
+func openDeviceExclusive(devicePath string) error {
+	fd, err := unix.Open(devicePath, unix.O_RDONLY|unix.O_EXCL|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
+}
+
+// isDeviceClaimed reports whether a block device is still claimed, typically
+// because a filesystem on it is still mounted. A device that no longer exists
+// is not claimed.
+func isDeviceClaimed(devicePath string, openExclusive func(string) error) (bool, error) {
+	err := openExclusive(devicePath)
+	switch {
+	case err == nil:
+		return false, nil
+	case errors.Is(err, unix.EBUSY):
+		return true, nil
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENXIO), errors.Is(err, unix.ENODEV):
+		return false, nil
+	default:
+		return false, errors.Wrapf(err, "failed to open device %v exclusively", devicePath)
+	}
+}
+
+// getVolumeDevicePath returns the device that NodeStageVolume formats and
+// mounts for an unencrypted volume: the engine endpoint on this node, or
+// /dev/longhorn/<volume> when the volume is unknown.
+func getVolumeDevicePath(volume *longhornclient.Volume, volumeID, nodeID string) string {
+	endpoint := ""
+	if volume != nil {
+		if types.IsDataEngineV2(longhorn.DataEngineType(volume.DataEngine)) {
+			endpoint, _ = getV2VolumeEndpointForNode(volume, nodeID)
+		} else if len(volume.Controllers) > 0 {
+			endpoint = volume.Controllers[0].Endpoint
+		}
+	}
+	// An iSCSI endpoint is not a local device path.
+	if strings.HasPrefix(endpoint, "/") {
+		return endpoint
+	}
+	return filepath.Join(util.RegularDeviceDirectory, volumeID)
+}
