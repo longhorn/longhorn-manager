@@ -68,6 +68,10 @@ type BackupVolumeStatus struct {
 	// +optional
 	// +nullable
 	LastSyncedAt metav1.Time `json:"lastSyncedAt"`
+	// The Secret name recorded in volume.cfg for this backup chain.
+	// Empty means the chain is unencrypted.
+	// +optional
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty"`
 }
 
 // +genclient

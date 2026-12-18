@@ -175,6 +175,7 @@ type BackupVolume struct {
 	// rejected otherwise. Both are empty for an ordinary, self-contained backup.
 	LinkedCloneSourceVolume   string `json:"linkedCloneSourceVolume"`
 	LinkedCloneSourceSnapshot string `json:"linkedCloneSourceSnapshot"`
+	BackupEncryptionSecret    string `json:"backupEncryptionSecret"`
 }
 
 // SyncBackupResource is used for the Backup*Sync* actions
@@ -2273,6 +2274,7 @@ func toBackupVolumeResource(bv *longhorn.BackupVolume, apiContext *api.ApiContex
 
 		LinkedCloneSourceVolume:   bv.Status.LinkedCloneSourceVolume,
 		LinkedCloneSourceSnapshot: bv.Status.LinkedCloneSourceSnapshot,
+		BackupEncryptionSecret:    bv.Status.BackupEncryptionSecret,
 	}
 	b.Actions = map[string]string{
 		"backupList":         apiContext.UrlBuilder.ActionLink(b.Resource, "backupList"),
