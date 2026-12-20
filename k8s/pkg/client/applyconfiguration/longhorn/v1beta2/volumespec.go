@@ -59,10 +59,20 @@ type VolumeSpecApplyConfiguration struct {
 	// be scheduled in, derived from the CSI accessible topology at creation -
 	// the same failure domains as the PV nodeAffinity terms (a node must match
 	// at least one term). Empty means unconstrained.
-	TopologyRequirement       []VolumeTopologyTermApplyConfiguration     `json:"topologyRequirement,omitempty"`
-	DisableFrontend           *bool                                      `json:"disableFrontend,omitempty"`
-	RevisionCounterDisabled   *bool                                      `json:"revisionCounterDisabled,omitempty"`
-	UnmapMarkSnapChainRemoved *longhornv1beta2.UnmapMarkSnapChainRemoved `json:"unmapMarkSnapChainRemoved,omitempty"`
+	TopologyRequirement []VolumeTopologyTermApplyConfiguration `json:"topologyRequirement,omitempty"`
+	// VolumeAntiAffinity keeps the replicas of this volume off the nodes that
+	// hold replicas of related volumes, using the terms inherited from the pod.
+	// Empty means disabled.
+	VolumeAntiAffinity *longhornv1beta2.VolumeAntiAffinity `json:"volumeAntiAffinity,omitempty"`
+	// InheritedVolumeAntiAffinity is maintained by Longhorn and is not meant to
+	// be set by users. Longhorn replaces it with the terms of the pod while the
+	// volume's PVC is bound and used by one pod. On a volume without a PVC,
+	// Longhorn never writes or clears it, so a value set by hand still takes
+	// part in replica scheduling.
+	InheritedVolumeAntiAffinity *InheritedVolumeAntiAffinityApplyConfiguration `json:"inheritedVolumeAntiAffinity,omitempty"`
+	DisableFrontend             *bool                                          `json:"disableFrontend,omitempty"`
+	RevisionCounterDisabled     *bool                                          `json:"revisionCounterDisabled,omitempty"`
+	UnmapMarkSnapChainRemoved   *longhornv1beta2.UnmapMarkSnapChainRemoved     `json:"unmapMarkSnapChainRemoved,omitempty"`
 	// Replica soft anti affinity of the volume. Set enabled to allow replicas to be scheduled on the same node.
 	ReplicaSoftAntiAffinity *longhornv1beta2.ReplicaSoftAntiAffinity `json:"replicaSoftAntiAffinity,omitempty"`
 	// Replica zone soft anti affinity of the volume. Set enabled to allow replicas to be scheduled in the same zone.
@@ -78,10 +88,13 @@ type VolumeSpecApplyConfiguration struct {
 	SnapshotDataIntegrity       *longhornv1beta2.SnapshotDataIntegrity       `json:"snapshotDataIntegrity,omitempty"`
 	BackupCompressionMethod     *longhornv1beta2.BackupCompressionMethod     `json:"backupCompressionMethod,omitempty"`
 	// BackupBlockSize indicate the block size to create backups. The block size is immutable.
-	BackupBlockSize  *int64                          `json:"backupBlockSize,omitempty"`
-	DataEngine       *longhornv1beta2.DataEngineType `json:"dataEngine,omitempty"`
-	SnapshotMaxCount *int                            `json:"snapshotMaxCount,omitempty"`
-	SnapshotMaxSize  *int64                          `json:"snapshotMaxSize,omitempty"`
+	BackupBlockSize *int64                          `json:"backupBlockSize,omitempty"`
+	DataEngine      *longhornv1beta2.DataEngineType `json:"dataEngine,omitempty"`
+	// ProvisioningMode records the immutable allocation mode of the volume's storage. Only the local data engine uses it today, where it selects a thick or thin LVM logical volume.
+	// It is empty for v1 and v2 volumes.
+	ProvisioningMode *longhornv1beta2.ProvisioningMode `json:"provisioningMode,omitempty"`
+	SnapshotMaxCount *int                              `json:"snapshotMaxCount,omitempty"`
+	SnapshotMaxSize  *int64                            `json:"snapshotMaxSize,omitempty"`
 	// Setting that freezes the filesystem on the root partition before a snapshot is created.
 	FreezeFilesystemForSnapshot *longhornv1beta2.FreezeFilesystemForSnapshot `json:"freezeFilesystemForSnapshot,omitempty"`
 	// The backup target name that the volume will be backed up to or is synced.
@@ -284,6 +297,22 @@ func (b *VolumeSpecApplyConfiguration) WithTopologyRequirement(values ...*Volume
 	return b
 }
 
+// WithVolumeAntiAffinity sets the VolumeAntiAffinity field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the VolumeAntiAffinity field is set to the value of the last call.
+func (b *VolumeSpecApplyConfiguration) WithVolumeAntiAffinity(value longhornv1beta2.VolumeAntiAffinity) *VolumeSpecApplyConfiguration {
+	b.VolumeAntiAffinity = &value
+	return b
+}
+
+// WithInheritedVolumeAntiAffinity sets the InheritedVolumeAntiAffinity field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the InheritedVolumeAntiAffinity field is set to the value of the last call.
+func (b *VolumeSpecApplyConfiguration) WithInheritedVolumeAntiAffinity(value *InheritedVolumeAntiAffinityApplyConfiguration) *VolumeSpecApplyConfiguration {
+	b.InheritedVolumeAntiAffinity = value
+	return b
+}
+
 // WithDisableFrontend sets the DisableFrontend field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the DisableFrontend field is set to the value of the last call.
@@ -409,6 +438,14 @@ func (b *VolumeSpecApplyConfiguration) WithBackupBlockSize(value int64) *VolumeS
 // If called multiple times, the DataEngine field is set to the value of the last call.
 func (b *VolumeSpecApplyConfiguration) WithDataEngine(value longhornv1beta2.DataEngineType) *VolumeSpecApplyConfiguration {
 	b.DataEngine = &value
+	return b
+}
+
+// WithProvisioningMode sets the ProvisioningMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ProvisioningMode field is set to the value of the last call.
+func (b *VolumeSpecApplyConfiguration) WithProvisioningMode(value longhornv1beta2.ProvisioningMode) *VolumeSpecApplyConfiguration {
+	b.ProvisioningMode = &value
 	return b
 }
 

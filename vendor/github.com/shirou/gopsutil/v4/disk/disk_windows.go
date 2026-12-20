@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
@@ -108,25 +107,25 @@ func UsageWithContext(_ context.Context, path string) (*UsageStat, error) {
 // PartitionsWithContext returns disk partitions.
 // It uses procGetLogicalDriveStringsW to get drives with drive letters and procFindFirstVolumeW to get volumes without drive letters.
 // Since the api calls don't have a timeout, this method uses context to set deadline by users.
-func PartitionsWithContext(_ context.Context, _ bool) ([]PartitionStat, error) {
+func PartitionsWithContext(ctx context.Context, _ bool) ([]PartitionStat, error) {
 	warnings := Warnings{Verbose: true}
 	processedPaths := make(map[string]struct{})
 	partitionStats := []PartitionStat{}
 
 	// Get drives with drive letters (including remote drives, ex: SMB shares)
-	drives, err := getLogicalDrives()
+	drives, err := getLogicalDrives(ctx)
 	if err != nil {
 		return partitionStats, err
 	}
 
-	partitionStats = processLogicalDrives(drives, processedPaths, partitionStats, warnings)
+	partitionStats = processLogicalDrives(ctx, drives, processedPaths, partitionStats, warnings)
 
 	// Get volumes without drive letters (ex: mounted folders with no drive letter)
-	partitionStats = processVolumesMountedAsFolders(partitionStats, warnings, processedPaths)
+	partitionStats = processVolumesMountedAsFolders(ctx, partitionStats, warnings, processedPaths)
 	return partitionStats, warnings.Reference()
 }
 
-func processVolumesMountedAsFolders(partitionStats []PartitionStat, warnings Warnings, processedPaths map[string]struct{}) []PartitionStat {
+func processVolumesMountedAsFolders(ctx context.Context, partitionStats []PartitionStat, warnings Warnings, processedPaths map[string]struct{}) []PartitionStat {
 	volNameBuf := make([]uint16, maxVolumeNameLength)
 	nextVolHandle, _, err := procFindFirstVolumeW.Call(
 		uintptr(unsafe.Pointer(&volNameBuf[0])),
@@ -136,29 +135,31 @@ func processVolumesMountedAsFolders(partitionStats []PartitionStat, warnings War
 		return partitionStats
 	}
 	defer procFindVolumeClose.Call(nextVolHandle)
+	partitionStats = processVolumeLoop(ctx, nextVolHandle, volNameBuf, processedPaths, partitionStats, warnings)
+	return partitionStats
+}
+
+func processVolumeLoop(ctx context.Context, nextVolHandle uintptr, volNameBuf []uint16, processedPaths map[string]struct{}, partitionStats []PartitionStat, warnings Warnings) []PartitionStat {
 	for {
+		select {
+		case <-ctx.Done():
+			warnings.Add(fmt.Errorf("context cancelled while processing volumes: %w", ctx.Err()))
+			return partitionStats
+		default:
+		}
+
 		mounts, err := getVolumePaths(volNameBuf)
 		if err != nil {
 			warnings.Add(fmt.Errorf("failed to find paths for volume %s", windows.UTF16ToString(volNameBuf)))
-			continue
-		}
-
-		for _, mount := range mounts {
-			if _, ok := processedPaths[mount]; ok {
-				continue
-			}
-			if partitionStat, warning := buildPartitionStat(mount); warning == nil {
-				partitionStats = append(partitionStats, partitionStat)
-			} else {
-				warnings.Add(warning)
-			}
+		} else {
+			partitionStats = processMountsForVolume(ctx, mounts, processedPaths, partitionStats, warnings)
 		}
 
 		volNameBuf = make([]uint16, maxVolumeNameLength)
 		if volRet, _, err := procFindNextVolumeW.Call(
 			nextVolHandle,
 			uintptr(unsafe.Pointer(&volNameBuf[0])),
-			uintptr(maxVolumeNameLength)); err != nil && volRet == 0 {
+			uintptr(maxVolumeNameLength)); volRet == 0 {
 			var errno syscall.Errno
 			if errors.As(err, &errno) && errno == windows.ERROR_NO_MORE_FILES {
 				break
@@ -172,13 +173,17 @@ func processVolumesMountedAsFolders(partitionStats []PartitionStat, warnings War
 	return partitionStats
 }
 
-func processLogicalDrives(drives []string, processedPaths map[string]struct{}, partitionStats []PartitionStat, warnings Warnings) []PartitionStat {
-	for _, drive := range drives {
-		if drive != "" && drive[0] >= firstPossibleDriveLetter && drive[0] <= lastPossibleDriveLetter {
-			v := drive[0]
-			path := string(v) + ":"
-			if partitionStat, warning := buildPartitionStat(path); warning == nil {
-				processedPaths[partitionStat.Mountpoint+"\\"] = struct{}{}
+func processMountsForVolume(ctx context.Context, mounts []string, processedPaths map[string]struct{}, partitionStats []PartitionStat, warnings Warnings) []PartitionStat {
+	for _, mount := range mounts {
+		select {
+		case <-ctx.Done():
+			warnings.Add(fmt.Errorf("context cancelled while processing mount points per volume: %w", ctx.Err()))
+			return partitionStats
+		default:
+			if _, ok := processedPaths[mount]; ok {
+				continue
+			}
+			if partitionStat, warning := buildPartitionStat(mount); warning == nil {
 				partitionStats = append(partitionStats, partitionStat)
 			} else {
 				warnings.Add(warning)
@@ -188,15 +193,40 @@ func processLogicalDrives(drives []string, processedPaths map[string]struct{}, p
 	return partitionStats
 }
 
+func processLogicalDrives(ctx context.Context, drives []string, processedPaths map[string]struct{}, partitionStats []PartitionStat, warnings Warnings) []PartitionStat {
+	for _, drive := range drives {
+		select {
+		case <-ctx.Done():
+			warnings.Add(fmt.Errorf("context cancelled while processing logical drives: %w", ctx.Err()))
+			return partitionStats
+		default:
+			if drive != "" && drive[0] >= firstPossibleDriveLetter && drive[0] <= lastPossibleDriveLetter {
+				v := drive[0]
+				path := string(v) + ":"
+				if partitionStat, warning := buildPartitionStat(path); warning == nil {
+					processedPaths[partitionStat.Mountpoint+"\\"] = struct{}{}
+					partitionStats = append(partitionStats, partitionStat)
+				} else {
+					warnings.Add(warning)
+				}
+			}
+		}
+	}
+	return partitionStats
+}
+
 // getLogicalDrives retrieves all logical drives using GetLogicalDriveStringsW.
 // We first call GetLogicalDriveStringsW with a buffer length of 0 to get the required buffer size.
 // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getlogicaldrivestringsw
-func getLogicalDrives() ([]string, error) {
+func getLogicalDrives(ctx context.Context) ([]string, error) {
 	bufferLen, _, err := procGetLogicalDriveStringsW.Call(
 		uintptr(0),
 		uintptr(0))
 	if !errors.Is(err, windows.ERROR_SUCCESS) {
 		return nil, err // The call failed with an unexpected error
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	lpBuffer := make([]uint16, bufferLen)
 	// buffer can be longer than MAX_PATH
@@ -207,8 +237,7 @@ func getLogicalDrives() ([]string, error) {
 		return nil, err // The call failed with an unexpected error
 	}
 
-	drivesString := windows.UTF16ToString(lpBuffer)
-	drives := strings.Split(drivesString, "\x00")
+	drives := split0(lpBuffer, int(bufferLen))
 	return drives, nil
 }
 
@@ -265,7 +294,35 @@ func buildPartitionStat(path string) (PartitionStat, error) {
 	return PartitionStat{}, nil
 }
 
-func IOCountersWithContext(_ context.Context, names ...string) (map[string]IOCountersStat, error) {
+// diskPerfTimeToSec converts a DISK_PERFORMANCE time counter from 100 ns
+// units to seconds. This is the historical Windows behaviour (and matches
+// current psutil); prefer diskPerfTimeToMs via WillBeDeletedOptInWindowsIOTimeMs.
+func diskPerfTimeToSec(v int64) uint64 {
+	if v < 0 {
+		return 0
+	}
+	return uint64(v / 10_000_000)
+}
+
+// diskPerfTimeToMs converts a DISK_PERFORMANCE time counter from 100 ns
+// units to milliseconds (same unit as Linux/Darwin/FreeBSD).
+func diskPerfTimeToMs(v int64) uint64 {
+	if v < 0 {
+		return 0
+	}
+	return uint64(v / 10_000)
+}
+
+// diskPerfTimeConverter returns diskPerfTimeToMs when the caller opted in
+// with WillBeDeletedOptInWindowsIOTimeMs, and diskPerfTimeToSec otherwise.
+func diskPerfTimeConverter(ctx context.Context) func(int64) uint64 {
+	if v, ok := ctx.Value(WillBeDeletedOptInWindowsIOTimeMs).(bool); ok && v {
+		return diskPerfTimeToMs
+	}
+	return diskPerfTimeToSec // historical Windows unit (seconds)
+}
+
+func IOCountersWithContext(ctx context.Context, names ...string) (map[string]IOCountersStat, error) {
 	// https://github.com/giampaolo/psutil/blob/544e9daa4f66a9f80d7bf6c7886d693ee42f0a13/psutil/arch/windows/disk.c#L83
 	drivemap := make(map[string]IOCountersStat, 0)
 	var dPerformance diskPerformance
@@ -299,18 +356,29 @@ func IOCountersWithContext(_ context.Context, names ...string) (map[string]IOCou
 		var diskPerformanceSize uint32
 		err = windows.DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, nil, 0, (*byte)(unsafe.Pointer(&dPerformance)), uint32(unsafe.Sizeof(dPerformance)), &diskPerformanceSize, nil)
 		if err != nil {
+			// ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED indicate that
+			// the drive does not support IOCTL_DISK_PERFORMANCE (e.g. virtual
+			// drives like Google Drive, or systems where disk performance
+			// counters are disabled such as Windows Server 2016).
+			// Skip the drive and continue, matching psutil behavior:
+			// https://github.com/giampaolo/psutil/blob/544e9daa4f66a9f80d7bf6c7886d693ee42f0a13/psutil/arch/windows/disk.c#L146-L163
+			if errors.Is(err, windows.ERROR_INVALID_FUNCTION) || errors.Is(err, windows.ERROR_NOT_SUPPORTED) {
+				continue
+			}
 			return drivemap, err
 		}
 
 		if len(names) == 0 || common.StringsHas(names, path) {
+			toTime := diskPerfTimeConverter(ctx)
 			drivemap[path] = IOCountersStat{
 				ReadBytes:  uint64(dPerformance.BytesRead),
 				WriteBytes: uint64(dPerformance.BytesWritten),
 				ReadCount:  uint64(dPerformance.ReadCount),
 				WriteCount: uint64(dPerformance.WriteCount),
-				ReadTime:   uint64(dPerformance.ReadTime / 10000 / 1000), // convert to ms: https://github.com/giampaolo/psutil/issues/1012
-				WriteTime:  uint64(dPerformance.WriteTime / 10000 / 1000),
-				Name:       path,
+				// DISK_PERFORMANCE Read/WriteTime are in 100 ns units.
+				ReadTime:  toTime(dPerformance.ReadTime),
+				WriteTime: toTime(dPerformance.WriteTime),
+				Name:      path,
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package v113xto1140
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -123,6 +124,8 @@ func TestUpgradeResourcesAnnotatesBackingImageManagerPods(t *testing.T) {
 			resourceMaps := map[string]any{
 				types.LonghornKindNode:                map[string]*longhorn.Node{node.Name: node},
 				types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{bim.Name: bim},
+				// UpgradeResources also migrates settings; a cached map keeps the nil client unused.
+				types.LonghornKindSetting: map[string]*longhorn.Setting{},
 			}
 			require.NoError(t, UpgradeResources(bimUpgradeNamespace, nil, kube, resourceMaps))
 			checkPod := func() {
@@ -185,6 +188,7 @@ func TestUpgradeResourcesRetriesBackingImageManagerPodErrors(t *testing.T) {
 			resourceMaps := map[string]any{
 				types.LonghornKindNode:                map[string]*longhorn.Node{node.Name: node},
 				types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{bim.Name: bim},
+				types.LonghornKindSetting:             map[string]*longhorn.Setting{},
 			}
 			require.Error(t, UpgradeResources(bimUpgradeNamespace, nil, kube, resourceMaps))
 			actual, err := kube.CoreV1().Pods(bimUpgradeNamespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
@@ -200,4 +204,80 @@ func TestUpgradeResourcesRetriesBackingImageManagerPodErrors(t *testing.T) {
 
 func TestUpgradeResourcesRejectsNilCache(t *testing.T) {
 	require.ErrorContains(t, UpgradeResources(bimUpgradeNamespace, nil, nil, nil), "resourceMaps cannot be nil")
+}
+
+// UpgradeResources must run the default-data-path migration, not only the helper.
+func TestUpgradeResourcesConvertsDefaultDataPath(t *testing.T) {
+	settings := map[string]*longhorn.Setting{
+		string(types.SettingNameDefaultDataPath): {
+			ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultDataPath), Namespace: bimUpgradeNamespace},
+			Value:      "/dev/sdb",
+		},
+	}
+	resourceMaps := map[string]any{
+		types.LonghornKindNode:                map[string]*longhorn.Node{},
+		types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{},
+		types.LonghornKindSetting:             settings,
+	}
+
+	require.NoError(t, UpgradeResources(bimUpgradeNamespace, nil, kubefake.NewClientset(), resourceMaps))
+	requireDefaultDataPath(t, settings, "", "/dev/sdb")
+}
+
+func requireDefaultDataPath(t *testing.T, settings map[string]*longhorn.Setting, wantV1, wantV2 string) {
+	t.Helper()
+	setting, ok := settings[string(types.SettingNameDefaultDataPath)]
+	require.True(t, ok, "setting %v should be cached", types.SettingNameDefaultDataPath)
+
+	paths := map[longhorn.DataEngineType]string{}
+	require.NoError(t, json.Unmarshal([]byte(setting.Value), &paths), "value %q is not JSON", setting.Value)
+	require.Equal(t, map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1: wantV1,
+		longhorn.DataEngineTypeV2: wantV2,
+	}, paths)
+}
+
+func TestUpgradeDefaultDataPathSetting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		value  string
+		wantV1 string
+		wantV2 string
+	}{
+		{name: "default directory", value: types.DefaultDiskDataPathV1, wantV1: types.DefaultDiskDataPathV1},
+		{name: "custom directory", value: "/mnt/disk", wantV1: "/mnt/disk"},
+		{name: "device path moves to V2 and leaves V1 empty", value: "/dev/nvme1n1", wantV2: "/dev/nvme1n1"},
+		{name: "BDF address moves to V2 and leaves V1 empty", value: "0000:00:1e.0", wantV2: "0000:00:1e.0"},
+		{name: "already converted value is kept", value: `{"v1":"/mnt/disk","v2":"/dev/sdb"}`,
+			wantV1: "/mnt/disk", wantV2: "/dev/sdb"},
+		{name: "both empty value is kept", value: `{"v1":"","v2":""}`},
+		{name: "legacy empty value keeps both paths empty", value: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := map[string]*longhorn.Setting{
+				string(types.SettingNameDefaultDataPath): {
+					ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultDataPath), Namespace: bimUpgradeNamespace},
+					Value:      tc.value,
+				},
+			}
+			// A cached setting map means the migration never calls the API server.
+			resourceMaps := map[string]any{types.LonghornKindSetting: settings}
+
+			require.NoError(t, upgradeDefaultDataPathSetting(bimUpgradeNamespace, nil, resourceMaps))
+			requireDefaultDataPath(t, settings, tc.wantV1, tc.wantV2)
+
+			// The upgrade can be interrupted and re-run; a second run must be a no-op.
+			converted := settings[string(types.SettingNameDefaultDataPath)].Value
+			require.NoError(t, upgradeDefaultDataPathSetting(bimUpgradeNamespace, nil, resourceMaps))
+			require.Equal(t, converted, settings[string(types.SettingNameDefaultDataPath)].Value)
+		})
+	}
+
+	t.Run("setting missing", func(t *testing.T) {
+		settings := map[string]*longhorn.Setting{}
+		resourceMaps := map[string]any{types.LonghornKindSetting: settings}
+
+		require.NoError(t, upgradeDefaultDataPathSetting(bimUpgradeNamespace, nil, resourceMaps))
+		require.Empty(t, settings)
+	})
 }

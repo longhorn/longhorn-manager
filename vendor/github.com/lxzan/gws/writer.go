@@ -134,7 +134,9 @@ func (c *Conn) doWrite(opcode Opcode, payload internal.Payload) error {
 		return err
 	}
 	err = internal.WriteN(c.conn, frame.Bytes())
-	_, _ = payload.WriteTo(&c.cpsWindow)
+	if c.cpsWindow.enabled {
+		_, _ = payload.WriteTo(&c.cpsWindow)
+	}
 	binaryPool.Put(frame)
 	return err
 }
@@ -179,7 +181,7 @@ func (c *Conn) genFrame(opcode Opcode, payload internal.Payload, cfg frameConfig
 
 	var header = frameHeader{}
 	headerLength, maskBytes := header.GenerateHeader(c.isServer, cfg.fin, false, opcode, n)
-	_, _ = payload.WriteTo(buf)
+	payload.WriteToBuffer(buf)
 	var contents = buf.Bytes()
 	if !c.isServer {
 		internal.MaskXOR(contents[frameHeaderSize:], maskBytes)
@@ -256,9 +258,12 @@ func (c *Broadcaster) writeFrame(socket *Conn, frame *bytes.Buffer) error {
 }
 
 // Broadcast 广播
-// 向客户端发送广播消息
-// Send a broadcast message to a client.
-func (c *Broadcaster) Broadcast(socket *Conn) error {
+// 向客户端发送广播消息, 并在写入完成后执行回调.
+// 异步非阻塞地将消息写入到任务队列, 收到回调后才允许回收 payload 内存.
+// Send a broadcast message to a client and invoke callback after the write completes.
+// Write messages to the task queue asynchronously and non-blockingly,
+// allowing payload memory to be recycled only after receiving the callback.
+func (c *Broadcaster) Broadcast(socket *Conn, callback func(error)) error {
 	var idx = internal.SelectValue(socket.pd.Enabled, 1, 0)
 	var msg = c.msgs[idx]
 
@@ -278,6 +283,9 @@ func (c *Broadcaster) Broadcast(socket *Conn) error {
 	socket.writeQueue.Push(func() {
 		var err = c.writeFrame(socket, msg.frame)
 		socket.emitError(false, err)
+		if callback != nil {
+			callback(err)
+		}
 		if atomic.AddInt64(&c.state, -1) == 0 {
 			c.doClose()
 		}

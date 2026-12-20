@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"sync"
 	"time"
 
@@ -43,9 +44,24 @@ func NewFakeDiskMonitor(logger logrus.FieldLogger, ds *datastore.DataStore, node
 		getDiskConfigHandler:        fakeGetDiskConfig,
 		generateDiskConfigHandler:   fakeGenerateDiskConfig,
 		getReplicaDataStoresHandler: fakeGetReplicaDataStores,
+		resolveHostDeviceNumbers:    fakeResolveHostDeviceNumbers,
 	}
 
 	return m, nil
+}
+
+// fakeResolveHostDeviceNumbers maps every distinct path to its own device, so
+// fake disks never collide unless a test resolves aliases itself.
+func fakeResolveHostDeviceNumbers(paths []string) (map[string]uint64, error) {
+	resolved := map[string]uint64{}
+	for _, path := range paths {
+		digest := fnv.New64a()
+		if _, err := digest.Write([]byte(path)); err != nil {
+			return nil, err
+		}
+		resolved[path] = digest.Sum64()
+	}
+	return resolved, nil
 }
 
 func fakeGetReplicaDataStores(diskType longhorn.DiskType, node *longhorn.Node, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient) (map[string]string, error) {
@@ -108,7 +124,7 @@ func fakeGetDiskConfig(diskType longhorn.DiskType, name, path string, diskDriver
 	}
 }
 
-func fakeGenerateDiskConfig(diskType longhorn.DiskType, name, uuid, path, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+func fakeGenerateDiskConfig(diskType longhorn.DiskType, name, uuid, path, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 	return &util.DiskConfig{
 		DiskName: name,
 		DiskUUID: TestDiskID1,

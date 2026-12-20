@@ -682,9 +682,10 @@ func (c *BackingImageManagerController) deleteInvalidBackingImages(bim *longhorn
 		//      or does not match the current backing image.
 		//   2. The status record does not match the current backing image.
 		//   3. The file state recorded in the current backing image is failed
-		//      and there are available files in other backing image managers.
+		//      and there is a ready file in other backing image managers.
 		deleteRequired = deleteRequired || (biRO != nil && bim.Spec.BackingImages[biName] != biRO.Status.UUID)
 		deleteRequired = deleteRequired || (biRO != nil && biFileInfo.UUID != "" && biFileInfo.UUID != biRO.Status.UUID)
+		staleRecord := deleteRequired
 		if !deleteRequired && biRO != nil {
 			// Prefer to check the file state in BackingImage.Status,
 			// which is synced from BackingImageManager.Status with some
@@ -694,8 +695,9 @@ func (c *BackingImageManagerController) deleteInvalidBackingImages(bim *longhorn
 				fileState = biRO.Status.DiskFileStatusMap[bim.Spec.DiskUUID].State
 			}
 			if fileState == longhorn.BackingImageStateFailed {
-				for _, biFileInfo := range biRO.Status.DiskFileStatusMap {
-					if biFileInfo.State == longhorn.BackingImageStateFailed {
+				for _, otherFileInfo := range biRO.Status.DiskFileStatusMap {
+					// Only a ready copy can serve the re-sync.
+					if otherFileInfo.State != longhorn.BackingImageStateReady {
 						continue
 					}
 					deleteRequired = true
@@ -712,7 +714,10 @@ func (c *BackingImageManagerController) deleteInvalidBackingImages(bim *longhorn
 			return err
 		}
 		delete(bim.Status.BackingImageFileMap, biName)
-		backoff.DeleteEntry(biName)
+		// A failed file deleted for re-sync keeps its backoff, so the re-fetch still waits.
+		if staleRecord {
+			backoff.DeleteEntry(biName)
+		}
 		c.eventRecorder.Eventf(bim, corev1.EventTypeNormal, constant.EventReasonDelete, "Deleted backing image %v in disk %v on node %v", biName, bim.Spec.DiskUUID, bim.Spec.NodeID)
 	}
 
@@ -785,6 +790,10 @@ func (c *BackingImageManagerController) prepareBackingImageFiles(currentBIM *lon
 			}
 			// No backoff when fetching the 1st file.
 			c.eventRecorder.Eventf(currentBIM, corev1.EventTypeNormal, constant.EventReasonFetching, "Fetched the first file for backing image %v in disk %v on node %v", biRO.Name, currentBIM.Spec.DiskUUID, currentBIM.Spec.NodeID)
+			continue
+		}
+
+		if exists {
 			continue
 		}
 

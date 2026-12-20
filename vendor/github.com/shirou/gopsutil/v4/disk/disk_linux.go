@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -304,6 +305,9 @@ func parseFieldsOnMounts(lines []string, all bool, fs []string) []PartitionStat 
 	ret := make([]PartitionStat, 0, len(lines))
 	for _, line := range lines {
 		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
 
 		d := PartitionStat{
 			Device:     fields[0],
@@ -325,42 +329,98 @@ func parseFieldsOnMounts(lines []string, all bool, fs []string) []PartitionStat 
 
 func parseFieldsOnMountinfo(ctx context.Context, lines []string, all bool, fs []string, filename string) ([]PartitionStat, error) {
 	ret := make([]PartitionStat, 0, len(lines))
+	seenDevIDs := make(map[string]string)
 
 	for _, line := range lines {
-		// a line of 1/mountinfo has the following structure:
-		// 36  35  98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue
-		// (1) (2) (3)   (4)   (5)      (6)      (7)   (8) (9)   (10)         (11)
+		// See proc_pid_mountinfo(5) (proc(5) on EL)
+		// A line of <filename> (<procfs root>/<pid>/mountinfo) has the following structure:
+		//	36  35  98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue
+		//	(1) (2) (3)   (4)   (5)      (6)      (7)   (8) (9)   (10)         (11)
+		// Documentation is unclear if (6) is optional/may not be present, so it is conditionally parsed if present.
+		// (7) is optional and may not be present, but this function does not currently use it.
+		// Documentation is unclear if (11) is optional or not but this function does not currently use it.
 
-		// split the mountinfo line by the separator hyphen
-		parts := strings.Split(line, " - ")
+		// split the mountinfo line by the separator hyphen (`(8)` above)
+		parts := strings.SplitN(line, " - ", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("found invalid mountinfo line in file %s: %s ", filename, line)
+			return nil, fmt.Errorf("found invalid mountinfo line in file %s (bad parts len): %s ", filename, line)
 		}
 
 		fields := strings.Fields(parts[0])
+		if len(fields) < 5 { // field (7) is optional, field (6) may(?) be optional
+			return nil, fmt.Errorf("found invalid mountinfo line in file %s (bad fields(1) len): %s ", filename, line)
+		}
 		blockDeviceID := fields[2]
+		rootDir := fields[3]
 		mountPoint := fields[4]
-		mountOpts := strings.Split(fields[5], ",")
-
-		if rootDir := fields[3]; rootDir != "" && rootDir != "/" {
-			mountOpts = append(mountOpts, "bind")
+		mountOpts := []string{}
+		if len(fields) >= 6 {
+			mountOpts = strings.Split(fields[5], ",")
+		}
+		fields = strings.Fields(parts[1])
+		if len(fields) < 2 {
+			return nil, fmt.Errorf("found invalid mountinfo line in file %s (bad fields(2) len): %s ", filename, line)
+		}
+		fsType := fields[0]
+		mntSrc := fields[1]
+		superOpts := []string{}
+		if len(fields) >= 3 {
+			superOpts = strings.Split(fields[2], ",")
+		}
+		// Since Linux 2.6.16, read-only can be set independently on the
+		// mount point and the filesystem superblock. The mount is writable
+		// only when both option sets are read-write.
+		mountOpts = effectiveMountOpts(mountOpts, superOpts)
+		isBind := false
+		// When !all, keep only real filesystems (non-"nodev" entries of
+		// /proc/filesystems plus zfs), as parseFieldsOnMounts() does.
+		if !all && !common.StringsHas(fs, fsType) {
+			continue
+		}
+		// Some virtual/non-storage filesystems do still have real sources (e.g. nsfs binds),
+		// but need to use the "root" field (field 4) instead of the "source" field (field 10).
+		// The "source" field is actually "*filesystem-specific" information".
+		device := rootDir
+		if strings.HasPrefix(mntSrc, "/") {
+			device = mntSrc
+		} else if rootDir == "/" {
+			device = mntSrc
 		}
 
-		fields = strings.Fields(parts[1])
-		fstype := fields[0]
-		device := fields[1]
+		// Track device paths by block device ID to resolve bind mounts.
+		// A bind mount is identified by rootDir != "/" (mounting a subdirectory of a filesystem).
+		// Only apply bind detection for storage-backed filesystems (mntSrc starts with "/"),
+		// since virtual filesystems (e.g. nsfs) use rootDir for non-path identifiers.
+		if firstDev, ok := seenDevIDs[blockDeviceID]; ok {
+			// Same block device seen before - use the original device path.
+			device = firstDev
+		}
+		// A btrfs subvolume mount has rootDir == its subvol= value and is not a
+		// bind; a bind of a subdirectory has a deeper rootDir than subvol=.
+		isSubvol := false
+		for _, o := range superOpts {
+			if v, ok := strings.CutPrefix(o, "subvol="); ok {
+				isSubvol = rootDir == v
+				break
+			}
+		}
+		if strings.HasPrefix(mntSrc, "/") && rootDir != "/" && !isSubvol {
+			isBind = true
+			mountOpts = append(mountOpts, "bind")
+		}
+		if _, ok := seenDevIDs[blockDeviceID]; !ok {
+			seenDevIDs[blockDeviceID] = device
+		}
+
+		if !all && isBind {
+			continue
+		}
 
 		d := PartitionStat{
 			Device:     device,
 			Mountpoint: unescapeFstab(mountPoint),
-			Fstype:     fstype,
+			Fstype:     fsType,
 			Opts:       mountOpts,
-		}
-
-		if !all {
-			if d.Device == "none" || !common.StringsHas(fs, d.Fstype) {
-				continue
-			}
 		}
 
 		if strings.HasPrefix(d.Device, "/dev/mapper/") {
@@ -381,6 +441,40 @@ func parseFieldsOnMountinfo(ctx context.Context, lines []string, all bool, fs []
 		ret = append(ret, d)
 	}
 	return ret, nil
+}
+
+func effectiveMountOpts(mountOpts, superOpts []string) []string {
+	mode := effectiveReadWriteMode(mountOpts, superOpts)
+	if mode == "" {
+		return mountOpts
+	}
+
+	updated := make([]string, 0, len(mountOpts)+1)
+	modeSet := false
+	for _, opt := range mountOpts {
+		if opt == "ro" || opt == "rw" {
+			if !modeSet {
+				updated = append(updated, mode)
+				modeSet = true
+			}
+			continue
+		}
+		updated = append(updated, opt)
+	}
+	if !modeSet {
+		updated = append([]string{mode}, updated...)
+	}
+	return updated
+}
+
+func effectiveReadWriteMode(mountOpts, superOpts []string) string {
+	if slices.Contains(mountOpts, "ro") || slices.Contains(superOpts, "ro") {
+		return "ro"
+	}
+	if slices.Contains(mountOpts, "rw") && slices.Contains(superOpts, "rw") {
+		return "rw"
+	}
+	return ""
 }
 
 // getFileSystems returns supported filesystems from /proc/filesystems
@@ -432,47 +526,47 @@ func IOCountersWithContext(ctx context.Context, names ...string) (map[string]IOC
 			continue
 		}
 
-		reads, err := strconv.ParseUint((fields[3]), 10, 64)
+		reads, err := strconv.ParseUint(fields[3], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		mergedReads, err := strconv.ParseUint((fields[4]), 10, 64)
+		mergedReads, err := strconv.ParseUint(fields[4], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		rbytes, err := strconv.ParseUint((fields[5]), 10, 64)
+		rbytes, err := strconv.ParseUint(fields[5], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		rtime, err := strconv.ParseUint((fields[6]), 10, 64)
+		rtime, err := strconv.ParseUint(fields[6], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		writes, err := strconv.ParseUint((fields[7]), 10, 64)
+		writes, err := strconv.ParseUint(fields[7], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		mergedWrites, err := strconv.ParseUint((fields[8]), 10, 64)
+		mergedWrites, err := strconv.ParseUint(fields[8], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		wbytes, err := strconv.ParseUint((fields[9]), 10, 64)
+		wbytes, err := strconv.ParseUint(fields[9], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		wtime, err := strconv.ParseUint((fields[10]), 10, 64)
+		wtime, err := strconv.ParseUint(fields[10], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		iopsInProgress, err := strconv.ParseUint((fields[11]), 10, 64)
+		iopsInProgress, err := strconv.ParseUint(fields[11], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		iotime, err := strconv.ParseUint((fields[12]), 10, 64)
+		iotime, err := strconv.ParseUint(fields[12], 10, 64)
 		if err != nil {
 			return ret, err
 		}
-		weightedIO, err := strconv.ParseUint((fields[13]), 10, 64)
+		weightedIO, err := strconv.ParseUint(fields[13], 10, 64)
 		if err != nil {
 			return ret, err
 		}

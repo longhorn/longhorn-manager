@@ -25,13 +25,24 @@ import (
 // DiskSpecApplyConfiguration represents a declarative configuration of the DiskSpec type for use
 // with apply.
 type DiskSpecApplyConfiguration struct {
-	Type              *longhornv1beta2.DiskType   `json:"diskType,omitempty"`
-	Path              *string                     `json:"path,omitempty"`
-	DiskDriver        *longhornv1beta2.DiskDriver `json:"diskDriver,omitempty"`
-	AllowScheduling   *bool                       `json:"allowScheduling,omitempty"`
-	EvictionRequested *bool                       `json:"evictionRequested,omitempty"`
-	StorageReserved   *int64                      `json:"storageReserved,omitempty"`
-	Tags              []string                    `json:"tags,omitempty"`
+	Type *longhornv1beta2.DiskType `json:"diskType,omitempty"`
+	// Path is the mount point of a filesystem disk, the block device of a
+	// block disk, or, for an lvm disk, the block devices to make a volume
+	// group from (separated by ";"). The path of an lvm disk cannot change
+	// once set.
+	Path       *string                     `json:"path,omitempty"`
+	DiskDriver *longhornv1beta2.DiskDriver `json:"diskDriver,omitempty"`
+	// ProvisioningMode is the immutable allocation mode of the disk's
+	// storage: thick (the default for lvm disks) or thin. A thin lvm disk's
+	// volume group carries the thin pool its replicas allocate from, and
+	// local volumes are scheduled onto disks of their own mode. For
+	// filesystem and block disks the field is informational and defaults to
+	// thin, matching how those data engines allocate.
+	ProvisioningMode  *longhornv1beta2.ProvisioningMode `json:"provisioningMode,omitempty"`
+	AllowScheduling   *bool                             `json:"allowScheduling,omitempty"`
+	EvictionRequested *bool                             `json:"evictionRequested,omitempty"`
+	StorageReserved   *int64                            `json:"storageReserved,omitempty"`
+	Tags              []string                          `json:"tags,omitempty"`
 }
 
 // DiskSpecApplyConfiguration constructs a declarative configuration of the DiskSpec type for use with
@@ -61,6 +72,14 @@ func (b *DiskSpecApplyConfiguration) WithPath(value string) *DiskSpecApplyConfig
 // If called multiple times, the DiskDriver field is set to the value of the last call.
 func (b *DiskSpecApplyConfiguration) WithDiskDriver(value longhornv1beta2.DiskDriver) *DiskSpecApplyConfiguration {
 	b.DiskDriver = &value
+	return b
+}
+
+// WithProvisioningMode sets the ProvisioningMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ProvisioningMode field is set to the value of the last call.
+func (b *DiskSpecApplyConfiguration) WithProvisioningMode(value longhornv1beta2.ProvisioningMode) *DiskSpecApplyConfiguration {
+	b.ProvisioningMode = &value
 	return b
 }
 

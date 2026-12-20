@@ -28,9 +28,17 @@ const (
 	BackingImageStateUnknown          = BackingImageState("unknown")
 )
 
+const (
+	BackingImageConditionTypeFailed       = "Failed"
+	BackingImageConditionReasonDataSource = "DataSource"
+	// BackingImageConditionReasonNoAvailableDisk means all copies are unavailable and
+	// there is no schedulable v1 disk without an existing copy to re-download the backing image to.
+	BackingImageConditionReasonNoAvailableDisk = "NoAvailableDisk"
+)
+
 type BackingImageDiskFileStatus struct {
 	// +optional
-	// +kubebuilder:validation:Enum=v1;v2
+	// +kubebuilder:validation:Enum=v1;v2;local
 	DataEngine DataEngineType `json:"dataEngine"`
 	// +optional
 	State BackingImageState `json:"state"`
@@ -46,7 +54,7 @@ type BackingImageDiskFileSpec struct {
 	// +optional
 	EvictionRequested bool `json:"evictionRequested"`
 	// +optional
-	// +kubebuilder:validation:Enum=v1;v2
+	// +kubebuilder:validation:Enum=v1;v2;local
 	DataEngine DataEngineType `json:"dataEngine"`
 }
 
@@ -73,7 +81,7 @@ type BackingImageSpec struct {
 	Secret string `json:"secret"`
 	// +optional
 	SecretNamespace string `json:"secretNamespace"`
-	// +kubebuilder:validation:Enum=v1;v2
+	// +kubebuilder:validation:Enum=v1;v2;local
 	// +optional
 	// +kubebuilder:default:=v1
 	DataEngine DataEngineType `json:"dataEngine"`
@@ -95,6 +103,9 @@ type BackingImageStatus struct {
 	RealSize int64 `json:"realSize"`
 	// +optional
 	Checksum string `json:"checksum"`
+	// +optional
+	// +nullable
+	Conditions []Condition `json:"conditions"`
 	// +optional
 	// +nullable
 	DiskFileStatusMap map[string]*BackingImageDiskFileStatus `json:"diskFileStatusMap"`

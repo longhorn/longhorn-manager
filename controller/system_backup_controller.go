@@ -776,6 +776,13 @@ func (c *SystemBackupController) backupVolumesAlways(systemBackup *longhorn.Syst
 			continue
 		}
 
+		// The local data engine does not support snapshots or backups yet,
+		// and the snapshot webhook rejects them.
+		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
+			c.logger.Infof("Skip backup for local data engine volume %v", volume.Name)
+			continue
+		}
+
 		volumeBackupName := bsutil.GenerateName("system-backup")
 
 		snapshot, err := c.createVolumeSnapshot(ctx, volume, volumeBackupName)
@@ -792,6 +799,28 @@ func (c *SystemBackupController) backupVolumesAlways(systemBackup *longhorn.Syst
 	}
 
 	return volumeBackups, nil
+}
+
+// deleteProbeSnapshot deletes a snapshot that was only created to detect new
+// data. It is called on every path that does not hand the snapshot over to a
+// Backup CR, so idle or failing volumes do not accumulate one system-backup
+// snapshot per backup cycle.
+// Ref: https://github.com/longhorn/longhorn/issues/12915
+func (c *SystemBackupController) deleteProbeSnapshot(snapshot *longhorn.Snapshot, volume *longhorn.Volume) {
+	c.logger.Infof("Deleting the probe snapshot %v of volume %v", snapshot.Name, volume.Name)
+	if err := c.ds.DeleteSnapshot(snapshot.Name); err != nil {
+		c.logger.WithError(err).Warnf("Failed to delete the probe snapshot %v of volume %v", snapshot.Name, volume.Name)
+	}
+}
+
+// deleteProbeSnapshotIfBackupAbsent deletes the probe snapshot only if the
+// backup CR does not exist: CreateBackup may create it and still return an
+// informer verification error.
+func (c *SystemBackupController) deleteProbeSnapshotIfBackupAbsent(volumeBackupName string, snapshot *longhorn.Snapshot, volume *longhorn.Volume) {
+	if _, err := c.ds.GetBackup(volumeBackupName); err == nil || !apierrors.IsNotFound(err) {
+		return
+	}
+	c.deleteProbeSnapshot(snapshot, volume)
 }
 
 func (c *SystemBackupController) backupVolumesIfNotPresent(systemBackup *longhorn.SystemBackup) (map[string]*longhorn.Backup, error) {
@@ -817,6 +846,13 @@ func (c *SystemBackupController) backupVolumesIfNotPresent(systemBackup *longhor
 			continue
 		}
 
+		// The local data engine does not support snapshots or backups yet,
+		// and the snapshot webhook rejects them.
+		if types.IsDataEngineLocal(volume.Spec.DataEngine) {
+			c.logger.Infof("Skip backup for local data engine volume %v", volume.Name)
+			continue
+		}
+
 		volumeBackupName := bsutil.GenerateName("system-backup")
 
 		snapshot, err := c.createVolumeSnapshot(ctx, volume, volumeBackupName)
@@ -826,15 +862,18 @@ func (c *SystemBackupController) backupVolumesIfNotPresent(systemBackup *longhor
 
 		isUpToDate, err := c.isVolumeBackupUpToDate(volume, systemBackup)
 		if err != nil {
+			c.deleteProbeSnapshot(snapshot, volume)
 			return nil, err
 		}
 
 		if isUpToDate {
+			c.deleteProbeSnapshot(snapshot, volume)
 			continue
 		}
 
 		backup, err := c.createVolumeBackupFromSnapshot(volume, snapshot)
 		if err != nil {
+			c.deleteProbeSnapshotIfBackupAbsent(volumeBackupName, snapshot, volume)
 			return nil, err
 		}
 
@@ -1166,7 +1205,7 @@ func (c *SystemBackupController) BackupBackingImage() (map[string]*longhorn.Back
 	backingImageBackups := make(map[string]*longhorn.BackupBackingImage, len(backingImages))
 	for _, backingImage := range backingImages {
 		// TODO: support backup backing image v2
-		if types.IsDataEngineV2(backingImage.Spec.DataEngine) {
+		if !types.IsDataEngineV1(backingImage.Spec.DataEngine) {
 			continue
 		}
 		backupBackingImage, err := c.createBackingImageBackup(backingImage)
