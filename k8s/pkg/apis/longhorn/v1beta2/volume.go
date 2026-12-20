@@ -204,16 +204,17 @@ const (
 )
 
 const (
-	VolumeConditionReasonReplicaSchedulingFailure        = "ReplicaSchedulingFailure"
-	VolumeConditionReasonLocalReplicaSchedulingFailure   = "LocalReplicaSchedulingFailure"
-	VolumeConditionReasonShardSchedulingFailure          = "ShardSchedulingFailure"
-	VolumeConditionReasonRestoreInProgress               = "RestoreInProgress"
-	VolumeConditionReasonRestoreFailure                  = "RestoreFailure"
-	VolumeConditionReasonTooManySnapshots                = "TooManySnapshots"
-	VolumeConditionReasonWaitForBackingImageFailed       = "GetBackingImageFailed"
-	VolumeConditionReasonWaitForBackingImageWaiting      = "Waiting"
-	VolumeConditionReasonBackingImageVirtualSizeTooLarge = "BackingImageVirtualSizeTooLarge"
-	VolumeConditionReasonOfflineRebuildingInProgress     = "OfflineRebuildingInProgress"
+	VolumeConditionReasonReplicaSchedulingFailure            = "ReplicaSchedulingFailure"
+	VolumeConditionReasonLocalReplicaSchedulingFailure       = "LocalReplicaSchedulingFailure"
+	VolumeConditionReasonWaitingForVolumeAntiAffinityFromPod = "WaitingForVolumeAntiAffinityFromPod"
+	VolumeConditionReasonShardSchedulingFailure              = "ShardSchedulingFailure"
+	VolumeConditionReasonRestoreInProgress                   = "RestoreInProgress"
+	VolumeConditionReasonRestoreFailure                      = "RestoreFailure"
+	VolumeConditionReasonTooManySnapshots                    = "TooManySnapshots"
+	VolumeConditionReasonWaitForBackingImageFailed           = "GetBackingImageFailed"
+	VolumeConditionReasonWaitForBackingImageWaiting          = "Waiting"
+	VolumeConditionReasonBackingImageVirtualSizeTooLarge     = "BackingImageVirtualSizeTooLarge"
+	VolumeConditionReasonOfflineRebuildingInProgress         = "OfflineRebuildingInProgress"
 )
 
 type SnapshotDataIntegrity string
@@ -270,12 +271,29 @@ const (
 	FreezeFilesystemForSnapshotDisabled = FreezeFilesystemForSnapshot("disabled")
 )
 
+// +kubebuilder:validation:Enum="";enabled;disabled
+type VolumeAntiAffinity string
+
+const (
+	VolumeAntiAffinityEnabled  = VolumeAntiAffinity("enabled")
+	VolumeAntiAffinityDisabled = VolumeAntiAffinity("disabled")
+)
+
 type DataEngineType string
 
 const (
-	DataEngineTypeV1  = DataEngineType("v1")
-	DataEngineTypeV2  = DataEngineType("v2")
-	DataEngineTypeAll = DataEngineType("all")
+	DataEngineTypeV1    = DataEngineType("v1")
+	DataEngineTypeV2    = DataEngineType("v2")
+	DataEngineTypeLocal = DataEngineType("local")
+	DataEngineTypeAll   = DataEngineType("all")
+)
+
+// +kubebuilder:validation:Enum=thick;thin
+type ProvisioningMode string
+
+const (
+	ProvisioningModeThick = ProvisioningMode("thick")
+	ProvisioningModeThin  = ProvisioningMode("thin")
 )
 
 type KubernetesStatus struct {
@@ -317,6 +335,39 @@ type VolumeTopologyTerm struct {
 	Zone string `json:"zone"`
 	// +optional
 	Region string `json:"region"`
+}
+
+// VolumeAntiAffinityTerm is a node-level spreading rule inherited from a pod.
+// Volumes of different pods that carry the same term are related.
+type VolumeAntiAffinityTerm struct {
+	// Namespaces the rule applies to, sorted.
+	// +optional
+	Namespaces []string `json:"namespaces,omitempty"`
+	// LabelSelector of the rule, with matchLabelKeys and mismatchLabelKeys
+	// merged.
+	// +optional
+	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
+}
+
+// InheritedVolumeAntiAffinity holds the terms inherited from the pod that uses
+// the volume. Longhorn maintains it and replaces it as a whole whenever it
+// inherits from the pod.
+type InheritedVolumeAntiAffinity struct {
+	// Pod is the namespace/name of the pod the terms are inherited from.
+	// +optional
+	Pod string `json:"pod,omitempty"`
+	// RequiredTerms exclude the nodes that hold a replica of a related volume.
+	// +optional
+	RequiredTerms []VolumeAntiAffinityTerm `json:"requiredTerms,omitempty"`
+	// PreferredTerms rank first the nodes that hold the fewest replicas of
+	// related volumes.
+	// +optional
+	PreferredTerms []VolumeAntiAffinityTerm `json:"preferredTerms,omitempty"`
+	// PendingInheritance holds replica scheduling until the terms are
+	// inherited from the pod. It is internal: only the CSI driver sets it, at
+	// creation. Setting volumeAntiAffinity to disabled ends the hold.
+	// +optional
+	PendingInheritance bool `json:"pendingInheritance,omitempty"`
 }
 
 // VolumeSpec defines the desired state of the Longhorn volume
@@ -377,6 +428,19 @@ type VolumeSpec struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="TopologyRequirement is immutable"
 	TopologyRequirement []VolumeTopologyTerm `json:"topologyRequirement"`
+	// VolumeAntiAffinity keeps the replicas of this volume off the nodes that
+	// hold replicas of related volumes, using the terms inherited from the pod.
+	// Empty means disabled.
+	// +optional
+	VolumeAntiAffinity VolumeAntiAffinity `json:"volumeAntiAffinity"`
+	// InheritedVolumeAntiAffinity is maintained by Longhorn and is not meant to
+	// be set by users. Longhorn replaces it with the terms of the pod while the
+	// volume's PVC is bound and used by one pod. On a volume without a PVC,
+	// Longhorn never writes or clears it, so a value set by hand still takes
+	// part in replica scheduling.
+	// +optional
+	// +nullable
+	InheritedVolumeAntiAffinity *InheritedVolumeAntiAffinity `json:"inheritedVolumeAntiAffinity,omitempty"`
 	// +optional
 	DisableFrontend bool `json:"disableFrontend"`
 	// +optional
@@ -416,9 +480,13 @@ type VolumeSpec struct {
 	// +kubebuilder:validation:Enum="2097152";"16777216"
 	// +optional
 	BackupBlockSize int64 `json:"backupBlockSize,string"`
-	// +kubebuilder:validation:Enum=v1;v2
+	// +kubebuilder:validation:Enum=v1;v2;local
 	// +optional
 	DataEngine DataEngineType `json:"dataEngine"`
+	// ProvisioningMode records the immutable allocation mode of the volume's storage. Only the local data engine uses it today, where it selects a thick or thin LVM logical volume.
+	// It is empty for v1 and v2 volumes.
+	// +optional
+	ProvisioningMode ProvisioningMode `json:"provisioningMode,omitempty"`
 	// +optional
 	SnapshotMaxCount int `json:"snapshotMaxCount"`
 	// +kubebuilder:validation:Type=string

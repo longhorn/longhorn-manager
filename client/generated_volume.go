@@ -35,6 +35,8 @@ type Volume struct {
 
 	DataEngine string `json:"dataEngine,omitempty" yaml:"data_engine,omitempty"`
 
+	ProvisioningMode string `json:"provisioningMode,omitempty" yaml:"provisioning_mode,omitempty"`
+
 	DataLocality string `json:"dataLocality,omitempty" yaml:"data_locality,omitempty"`
 
 	DataSource string `json:"dataSource,omitempty" yaml:"data_source,omitempty"`
@@ -52,6 +54,8 @@ type Volume struct {
 	Frontend string `json:"frontend,omitempty" yaml:"frontend,omitempty"`
 
 	Image string `json:"image,omitempty" yaml:"image,omitempty"`
+
+	InheritedVolumeAntiAffinity *InheritedVolumeAntiAffinity `json:"inheritedVolumeAntiAffinity,omitempty" yaml:"inherited_volume_anti_affinity,omitempty"`
 
 	KubernetesStatus KubernetesStatus `json:"kubernetesStatus,omitempty" yaml:"kubernetes_status,omitempty"`
 
@@ -134,6 +138,8 @@ type Volume struct {
 	UblkQueueDepth int64 `json:"ublkQueueDepth,omitempty" yaml:"ublk_queue_depth,omitempty"`
 
 	UnmapMarkSnapChainRemoved string `json:"unmapMarkSnapChainRemoved,omitempty" yaml:"unmap_mark_snap_chain_removed,omitempty"`
+
+	VolumeAntiAffinity string `json:"volumeAntiAffinity,omitempty" yaml:"volume_anti_affinity,omitempty"`
 
 	VolumeAttachment VolumeAttachment `json:"volumeAttachment,omitempty" yaml:"volume_attachment,omitempty"`
 }

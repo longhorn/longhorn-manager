@@ -55,6 +55,9 @@ func (b *backingImageValidator) Create(request *admission.Request, newObj runtim
 	if types.IsDataEngineV2(backingImage.Spec.DataEngine) {
 		return werror.NewInvalidError("v2 backing image is not supported", "")
 	}
+	if types.IsDataEngineLocal(backingImage.Spec.DataEngine) {
+		return werror.NewInvalidError("local data engine backing image is not supported", "spec.dataEngine")
+	}
 
 	if backingImage.Spec.Secret != "" || backingImage.Spec.SecretNamespace != "" {
 		_, err := b.ds.GetSecretRO(backingImage.Spec.SecretNamespace, backingImage.Spec.Secret)
@@ -91,6 +94,9 @@ func (b *backingImageValidator) Create(request *admission.Request, newObj runtim
 			// TODO: support clone from v2 backing image in the future.
 			return werror.NewInvalidError("clone from a v2 backing image is not supported", "")
 		}
+		if types.IsDataEngineLocal(sourceBackingImage.Spec.DataEngine) {
+			return werror.NewInvalidError("clone from a local data engine backing image is not supported", "")
+		}
 		return b.validateCloneParameters(sourceBackingImage, backingImage)
 	case longhorn.BackingImageDataSourceTypeDownload:
 		return b.validateDownloadParameters(backingImage)
@@ -108,6 +114,9 @@ func (b *backingImageValidator) Create(request *admission.Request, newObj runtim
 		if types.IsDataEngineV2(v.Spec.DataEngine) {
 			// TODO: support export backing image from v2 volume in the future.
 			return werror.NewInvalidError("exported from a v2 volume is not supported", "")
+		}
+		if types.IsDataEngineLocal(v.Spec.DataEngine) {
+			return werror.NewInvalidError("exported from a local data engine volume is not supported", "")
 		}
 
 		if v.Status.Robustness == longhorn.VolumeRobustnessFaulted {

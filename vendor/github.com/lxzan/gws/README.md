@@ -5,7 +5,7 @@
 	<img src="assets/logo.png" alt="logo" width="300px">
 </div>
 
-<h3 align="center">Simple, Fast, Reliable WebSocket Server & Client</h3>
+<h3 align="center">Simple · High Performance · Reliable WebSocket Server & Client Library</h3>
 
 <div align="center">
 
@@ -21,32 +21,28 @@
 
 ### Introduction
 
-GWS (Go WebSocket) is a very simple, fast, reliable and feature-rich WebSocket implementation written in Go. It is
-designed to be used in highly-concurrent environments, and it is suitable for
-building `API`, `Proxy`, `Game`, `Live Video`, `Message`, etc. It supports both server and client side with a simple API
-which mean you can easily write a server or client by yourself.
+GWS (Go WebSocket) is a **simple, high‑performance and feature‑complete** WebSocket library written in Go.
+It is designed for **high‑concurrency** scenarios and is ideal for building **API gateways, long‑lived connection hubs, reverse proxies, IM / chat, online games, real‑time streaming, and push / subscribe systems**.
+GWS exposes an extremely **minimal, event‑driven API**, so you can build a stable WebSocket server or client with very little code.
 
-GWS developed base on Event-Driven model. every connection has a goroutine to handle the event, and the event is able
-to be processed in a non-blocking way.
+GWS is built on an event‑driven model: every connection has its own goroutine to drive the event loop, and events can be processed in a non‑blocking way.
 
 ### Why GWS
 
-- <font size=3>Simplicity and Ease of Use</font>
+- <font size=3>Simplicity & Developer Experience</font>
 
-    - **User-Friendly**: Simple and clear `WebSocket` Event API design makes server-client interaction easy.
-    - **Code Efficiency**: Minimizes the amount of code needed to implement complex WebSocket solutions.
+    - **Event‑driven & intuitive**: The `Event` interface (`OnOpen / OnMessage / OnClose / OnPing / OnPong`) mirrors how you think about WebSocket lifecycles.
+    - **High coding efficiency**: Protocol details are hidden behind a small, clear API, so you can focus almost entirely on business logic.
 
-- <font size=3>High-Performance</font>
+- <font size=3>High Performance</font>
 
-    - **High IOPS Low Latency**: Designed for rapid data transmission and reception, ideal for time-sensitive
-      applications.
-    - **Low Memory Usage**: Highly optimized memory multiplexing system to minimize memory usage and reduce your cost of
-      ownership.
+    - **High throughput & low latency**: Carefully tuned for WebSocket workloads such as echo servers and long‑lived push streams, making it a great fit for latency‑sensitive applications.
+    - **Low memory footprint**: Aggressive buffer reuse and compression strategies significantly reduce memory and CPU cost under heavy concurrency.
 
-- <font size=3>Reliability and Stability</font>
-    - **Robust Error Handling**: Advanced mechanisms to manage and mitigate errors, ensuring continuous operation.
-    - **Well-Developed Test Cases**: Passed all `Autobahn` test cases, fully compliant with `RFC 7692`. Unit test
-      coverage is almost 100%, covering all conditional branches.
+- <font size=3>Reliability & Standards Compliance</font>
+
+    - **Robust error handling**: Clear, well‑defined behaviors for connection errors, protocol violations, compression failures, etc.
+    - **Battle‑tested**: Passes all `Autobahn` test cases and is compliant with `RFC 6455` / `RFC 7692`. Unit tests cover almost all conditional branches.
 
 ### Benchmark
 
@@ -59,17 +55,17 @@ GOMAXPROCS=4, Connection=1000, CompressEnabled=false
 #### GoBench
 
 ```go
-go test -benchmem -run=^$ -bench . github.com/lxzan/gws
+# go test -benchmem -run=^$ -bench ^BenchmarkConn_ github.com/lxzan/gws
 goos: linux
 goarch: amd64
 pkg: github.com/lxzan/gws
-cpu: AMD Ryzen 5 PRO 4650G with Radeon Graphics
-BenchmarkConn_WriteMessage/compress_disabled-12                  5263632               232.3 ns/op            24 B/op          1 allocs/op
-BenchmarkConn_WriteMessage/compress_enabled-12                     99663             11265 ns/op             386 B/op          1 allocs/op
-BenchmarkConn_ReadMessage/compress_disabled-12                   7809654               152.4 ns/op             8 B/op          0 allocs/op
-BenchmarkConn_ReadMessage/compress_enabled-12                     326257              3133 ns/op              81 B/op          1 allocs/op 
+cpu: 13th Gen Intel(R) Core(TM) i5-13400
+BenchmarkConn_WriteMessage/compress_disabled-16                  9861134               112.3 ns/op               0 B/op          0 allocs/op
+BenchmarkConn_WriteMessage/compress_enabled-16                    163303                6729 ns/op             208 B/op          0 allocs/op
+BenchmarkConn_ReadMessage/compress_disabled-16                   9580408               123.4 ns/op               8 B/op          0 allocs/op
+BenchmarkConn_ReadMessage/compress_enabled-16                     572290                2097 ns/op              38 B/op          0 allocs/op
 PASS
-ok      github.com/lxzan/gws    17.231s
+ok      github.com/lxzan/gws    5.889s
 ```
 
 ### Index
@@ -84,6 +80,7 @@ ok      github.com/lxzan/gws    17.231s
 - [Attention](#attention)
 - [Install](#install)
 - [Event](#event)
+- [Reading APIs](#reading-apis)
 - [Quick Start](#quick-start)
 - [Best Practice](#best-practice)
 - [More Examples](#more-examples)
@@ -93,25 +90,27 @@ ok      github.com/lxzan/gws    17.231s
 	- [WriteWithTimeout](#writewithtimeout)
 	- [Pub / Sub](#pub--sub)
 - [Autobahn Test](#autobahn-test)
+- [Ecosystem](#ecosystem)
 - [Communication](#communication)
 - [Buy me a coffee](#buy-me-a-coffee)
 - [Acknowledgments](#acknowledgments)
 
 ### Feature
 
-- [x] Event API
-- [x] Broadcast
-- [x] Dial via Proxy
-- [x] Context-Takeover 
-- [x] Concurrent & Asynchronous Non-Blocking Write
-- [x] Segmented Writing of Large Files
-- [x] Passed Autobahn Test Cases [Server](https://lxzan.github.io/gws/reports/servers/) / [Client](https://lxzan.github.io/gws/reports/clients/)
+- [x] **Event‑driven API** based on the `Event` interface, similar to common WebSocket SDKs.
+- [x] **Broadcast support** via `Broadcaster`, which reuses compressed frames for efficient fan‑out.
+- [x] **Dial via proxy** using a customizable `Dialer` (e.g. SOCKS5 / HTTP proxy).
+- [x] **Context‑takeover (permessage‑deflate)** with configurable sliding window sizes.
+- [x] **Segmented writing of large files** with `WriteFile` to reduce peak memory during large transfers.
+- [x] **Concurrent & asynchronous non‑blocking write** with built‑in task queues and `Writev` / `WritevAsync`.
+- [x] **Strong standards compatibility**, passing all Autobahn test cases
+  [Server report](https://lxzan.github.io/gws/reports/servers/) / [Client report](https://lxzan.github.io/gws/reports/clients/)
 
 ### Attention
 
-- The errors returned by the gws.Conn export methods are ignorable, and are handled internally.
-- Transferring large files with gws tends to block the connection.
-- If HTTP Server is reused, it is recommended to enable goroutine, as blocking will prevent the context from being GC.
+- For most business use‑cases, errors returned by exported methods on `gws.Conn` can be treated as **informational**: the library has already taken appropriate action internally (e.g. closing the connection, emitting events).
+- When transferring **very large files**, a single connection may occupy bandwidth and I/O for a long time; you may want throttling, sharding or other flow‑control at the business layer.
+- If you reuse `net/http` (e.g. call `Upgrade` inside an HTTP handler), always call `ReadLoop` inside a **separate goroutine**, otherwise blocking will prevent the request context from being garbage‑collected in time.
 
 ### Install
 
@@ -128,6 +127,54 @@ type Event interface {
     OnPing(socket *Conn, payload []byte)        // received a ping frame
     OnPong(socket *Conn, payload []byte)        // received a pong frame
     OnMessage(socket *Conn, message *Message)   // received a text/binary frame
+}
+```
+
+### Reading APIs
+
+`Conn` provides three read models. `ReadLoop` is event-driven and fits most server-side use-cases; `ReadMessage` manually pulls a complete message; `NextReader` streams message payloads and helps avoid holding a whole message in memory.
+
+| API | OnOpen | OnMessage | OnPing / OnPong | OnClose | Use case |
+| --- | --- | --- | --- | --- | --- |
+| `ReadLoop` | ✅ | ✅ | ✅ | ✅ | Regular event-driven server / client |
+| `ReadMessage` | ❌ | ❌ | ✅ | ✅ | Manually read one complete message |
+| `NextReader` | ❌ | ❌ | ✅ | ✅ | Stream message payloads and reduce whole-message copies |
+
+Notes:
+
+- Do not mix multiple read APIs on the same connection, and do not read concurrently. Pick one model: `ReadLoop`, `ReadMessage`, or `NextReader`.
+- When using `ReadLoop` inside an upgraded `net/http` request, run it in a new goroutine so the request context can be garbage-collected.
+- `ReadMessage` returns a `Message`; call `Close` after use to recycle its buffer.
+- `NextReader` returns a streaming `io.Reader`. It does not trigger `OnMessage` and does not validate UTF-8 text payloads. If the previous message was not fully consumed, the next `NextReader` call discards the remaining bytes first.
+
+#### ReadMessage
+
+```go
+for {
+	message, err := socket.ReadMessage()
+	if err != nil {
+		return
+	}
+	func() {
+		defer message.Close()
+		_ = socket.WriteMessage(message.Opcode, message.Bytes())
+	}()
+}
+```
+
+#### NextReader
+
+```go
+for {
+	messageType, r, err := socket.NextReader()
+	if err != nil {
+		return
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return
+	}
+	_ = socket.WriteMessage(messageType, data)
 }
 ```
 
@@ -298,7 +345,7 @@ func Broadcast(conns []*gws.Conn, opcode gws.Opcode, payload []byte) {
     var b = gws.NewBroadcaster(opcode, payload)
     defer b.Close()
     for _, item := range conns {
-        _ = b.Broadcast(item)
+        _ = b.Broadcast(item, nil)
     }
 }
 ```
@@ -356,7 +403,7 @@ func (c *Subscriber) Conn() *gws.Conn { return (*gws.Conn)(c) }
 
 func Subscribe(em *event_emitter.EventEmitter[int64, *Subscriber], s *Subscriber, topic string) {
     em.Subscribe(s, topic, func(msg any) {
-        _ = msg.(*gws.Broadcaster).Broadcast(s.Conn())
+        _ = msg.(*gws.Broadcaster).Broadcast(s.Conn(), nil)
     })
 }
 
@@ -378,6 +425,10 @@ docker run -it --rm \
     crossbario/autobahn-testsuite \
     wstest -m fuzzingclient -s /config/fuzzingclient.json
 ```
+
+### Ecosystem
+
+- [proxy-connect-dialer-go](https://github.com/elastic/proxy-connect-dialer-go) - Custom dialer that sends headers to the proxy server during CONNECT requests.
 
 ### Communication
 

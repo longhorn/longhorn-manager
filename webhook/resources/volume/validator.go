@@ -62,6 +62,12 @@ func (v *volumeValidator) Create(request *admission.Request, newObj runtime.Obje
 	if !ok {
 		return werror.NewInvalidError(fmt.Sprintf("%v is not a *longhorn.Volume", newObj), "")
 	}
+	if err := validateLocalVolume(volume); err != nil {
+		return err
+	}
+	if err := v.validateProvisioningMode(volume); err != nil {
+		return err
+	}
 
 	if !util.ValidateName(volume.Name) {
 		return werror.NewInvalidError(fmt.Sprintf("invalid name %v", volume.Name), "")
@@ -92,6 +98,10 @@ func (v *volumeValidator) Create(request *admission.Request, newObj runtime.Obje
 
 	if err := types.ValidateDataLocalityAndReplicaCount(volume.Spec.DataLocality, volume.Spec.NumberOfReplicas); err != nil {
 		return werror.NewInvalidError(err.Error(), "spec.dataLocality and spec.numberOfReplicas")
+	}
+
+	if err := validateVolumeAntiAffinity(volume); err != nil {
+		return err
 	}
 
 	if err := types.ValidateDataLocalityAndAccessMode(volume.Spec.DataLocality, volume.Spec.Migratable, volume.Spec.AccessMode); err != nil {
@@ -255,6 +265,19 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 		return werror.NewInvalidError(fmt.Sprintf("newObj %v is not a longhorn.Volume", newObj), "")
 	}
 
+	if err := validateLocalVolume(newVolume); err != nil {
+		return err
+	}
+	if err := v.validateProvisioningMode(newVolume); err != nil {
+		return err
+	}
+	// The mode is informational and unstamped for the other engines, so it is
+	// only pinned for local volumes, whose replicas allocate by it.
+	if types.IsDataEngineLocal(newVolume.Spec.DataEngine) &&
+		oldVolume.Spec.ProvisioningMode != "" && newVolume.Spec.ProvisioningMode != oldVolume.Spec.ProvisioningMode {
+		return werror.NewInvalidError("provisioning mode is immutable", "spec.provisioningMode")
+	}
+
 	if err := v.validateExpansionSize(oldVolume, newVolume); err != nil {
 		return werror.NewInvalidError(err.Error(), "spec.size")
 	}
@@ -265,6 +288,10 @@ func (v *volumeValidator) Update(request *admission.Request, oldObj runtime.Obje
 
 	if err := validateReplicaCount(newVolume.Spec.CloneMode, newVolume.Spec.DataLocality, newVolume.Spec.NumberOfReplicas); err != nil {
 		return werror.NewInvalidError(err.Error(), "spec.numberOfReplicas")
+	}
+
+	if err := validateVolumeAntiAffinity(newVolume); err != nil {
+		return err
 	}
 
 	// spec.numberOfReplicas and spec.dataLocality stay mutable after create, so
@@ -553,6 +580,9 @@ func validateShardedConstraints(volume *longhorn.Volume) error {
 	if volume.Spec.Migratable {
 		return werror.NewInvalidError("spec.migratable is not supported for EC (sharded) volumes", "spec.migratable")
 	}
+	if volume.Spec.VolumeAntiAffinity == longhorn.VolumeAntiAffinityEnabled {
+		return werror.NewInvalidError("spec.volumeAntiAffinity is not supported for EC (sharded) volumes", "spec.volumeAntiAffinity")
+	}
 
 	return nil
 }
@@ -742,6 +772,26 @@ func (v *volumeValidator) hasLocalReplicaOnSameNodeAsStrictLocalVolume(volume *l
 	return false, fmt.Errorf("moving a %v volume %v to another node is not supported", longhorn.DataLocalityStrictLocal, volume.Name)
 }
 
+func validateVolumeAntiAffinity(volume *longhorn.Volume) error {
+	if err := types.ValidateVolumeAntiAffinity(volume.Spec.VolumeAntiAffinity); err != nil {
+		return werror.NewInvalidError(err.Error(), "spec.volumeAntiAffinity")
+	}
+	// Also checked on update, so the replica count of an enabled volume cannot
+	// be changed until the feature is disabled on it.
+	if err := types.ValidateVolumeAntiAffinityAndReplicaCount(volume.Spec.VolumeAntiAffinity, volume.Spec.NumberOfReplicas); err != nil {
+		return werror.NewInvalidError(err.Error(), "spec.volumeAntiAffinity and spec.numberOfReplicas")
+	}
+	// A linked-clone replica has to stay on a node of the source volume, so it
+	// cannot be kept apart from the source or from the other clones of it.
+	if types.IsVolumeAntiAffinityEnabled(volume) && volume.Spec.CloneMode == longhorn.CloneModeLinkedClone {
+		return werror.NewInvalidError("spec.volumeAntiAffinity is not supported for linked-clone volumes", "spec.volumeAntiAffinity and spec.cloneMode")
+	}
+	if err := types.ValidateInheritedVolumeAntiAffinity(volume.Spec.InheritedVolumeAntiAffinity); err != nil {
+		return werror.NewInvalidError(err.Error(), "spec.inheritedVolumeAntiAffinity")
+	}
+	return nil
+}
+
 func validateDataLocalityUpdate(oldVolume *longhorn.Volume, newVolume *longhorn.Volume) error {
 	if err := types.ValidateDataLocality(newVolume.Spec.DataLocality); err != nil {
 		return err
@@ -755,6 +805,58 @@ func validateDataLocalityUpdate(oldVolume *longhorn.Volume, newVolume *longhorn.
 		(oldVolume.Spec.DataLocality == longhorn.DataLocalityStrictLocal || newVolume.Spec.DataLocality == longhorn.DataLocalityStrictLocal) {
 		return werror.NewInvalidError(fmt.Sprintf("data locality cannot be converted between %v and other modes when volume is not detached",
 			longhorn.DataLocalityStrictLocal), "")
+	}
+	return nil
+}
+
+// validateLocalVolume enforces the local data engine constraints: one replica,
+// strict-local placement, and none of the features later phases will add.
+func validateLocalVolume(volume *longhorn.Volume) error {
+	if !types.IsDataEngineLocal(volume.Spec.DataEngine) {
+		// v1 and v2 volumes allocate thin; the field is informational for them
+		// and must not record a mode the engine cannot honor.
+		if volume.Spec.ProvisioningMode == longhorn.ProvisioningModeThick {
+			return werror.NewInvalidError("only local data engine volumes can be thick provisioned", "spec.provisioningMode")
+		}
+		return nil
+	}
+	if volume.Spec.NumberOfReplicas != 1 {
+		return werror.NewInvalidError("local data engine volumes must have exactly one replica", "spec.numberOfReplicas")
+	}
+	if volume.Spec.DataLocality != longhorn.DataLocalityStrictLocal {
+		return werror.NewInvalidError(fmt.Sprintf("local data engine volumes require %v data locality", longhorn.DataLocalityStrictLocal), "spec.dataLocality")
+	}
+	if volume.Spec.AccessMode == longhorn.AccessModeReadWriteMany || volume.Spec.Migratable {
+		return werror.NewInvalidError("local data engine volumes do not support shared access or migration", "spec.accessMode")
+	}
+	if volume.Spec.Encrypted {
+		return werror.NewInvalidError("local data engine volumes do not support encryption yet", "spec.encrypted")
+	}
+	if volume.Spec.BackingImage != "" {
+		return werror.NewInvalidError("local data engine volumes do not support backing images", "spec.backingImage")
+	}
+	if volume.Spec.FromBackup != "" || volume.Spec.DataSource != "" {
+		return werror.NewInvalidError("local data engine volumes do not support restore or clone yet", "spec.dataEngine")
+	}
+	if volume.Spec.Frontend != "" && volume.Spec.Frontend != longhorn.VolumeFrontendBlockDev {
+		return werror.NewInvalidError(fmt.Sprintf("local data engine volumes only support the %v frontend", longhorn.VolumeFrontendBlockDev), "spec.frontend")
+	}
+	return nil
+}
+
+func (v *volumeValidator) validateProvisioningMode(volume *longhorn.Volume) error {
+	mode := volume.Spec.ProvisioningMode
+	if mode == "" && !types.IsDataEngineLocal(volume.Spec.DataEngine) {
+		// Only local volumes get a mode stamped; for the other engines the
+		// field stays empty.
+		return nil
+	}
+
+	switch mode {
+	case longhorn.ProvisioningModeThick,
+		longhorn.ProvisioningModeThin:
+	default:
+		return werror.NewInvalidError(fmt.Sprintf("invalid provisioning mode %q", mode), "spec.provisioningMode")
 	}
 	return nil
 }
@@ -799,8 +901,8 @@ func validateUblkNumberOfQueue(n int) error {
 }
 
 func (v *volumeValidator) canDisableRevisionCounter(image string, dataEngine longhorn.DataEngineType) (bool, error) {
-	if types.IsDataEngineV2(dataEngine) {
-		// v2 volume does not have revision counter
+	if types.IsDataEngineV2(dataEngine) || types.IsDataEngineLocal(dataEngine) {
+		// v2 and local volumes do not have a revision counter
 		return true, nil
 	}
 

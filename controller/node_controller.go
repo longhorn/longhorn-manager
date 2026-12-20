@@ -1097,7 +1097,11 @@ func (nc *NodeController) getImTypeDataEngines(node *longhorn.Node) map[longhorn
 		longhorn.InstanceManagerTypeReplica:  {},
 	}
 
-	for _, setting := range []types.SettingName{types.SettingNameV1DataEngine, types.SettingNameV2DataEngine} {
+	for _, setting := range []types.SettingName{
+		types.SettingNameV1DataEngine,
+		types.SettingNameV2DataEngine,
+		types.SettingNameLocalDataEngine,
+	} {
 		enabled, err := nc.ds.GetSettingAsBool(setting)
 		if err != nil {
 			log.WithError(err).Warnf("Failed to get %v setting", setting)
@@ -1120,6 +1124,8 @@ func (nc *NodeController) getImTypeDataEngines(node *longhorn.Node) map[longhorn
 			} else {
 				log.WithError(err).Warnf("Failed to validate %v setting", types.SettingNameV2DataEngine)
 			}
+		case types.SettingNameLocalDataEngine:
+			dataEngines[longhorn.InstanceManagerTypeAllInOne] = append(dataEngines[longhorn.InstanceManagerTypeAllInOne], longhorn.DataEngineTypeLocal)
 		}
 	}
 
@@ -1157,6 +1163,23 @@ func (nc *NodeController) isSystemManagedComponentsNodeSelectorMatching(nodeName
 		return false, err
 	}
 	return labels.SelectorFromSet(nodeSelector).Matches(labels.Set(kubeNode.Labels)), nil
+}
+
+// nodeHasLVMDisk reports whether the node spec has a disk of type lvm. The
+// local engine and its replica always share the node, so a node needs a local
+// instance manager only while it has an LVM disk. The spec alone decides:
+// removing a disk tears down its volume group through the instance manager's
+// disk service in alignDiskSpecAndStatus, earlier in the same reconcile, and
+// the status entry is dropped there whether or not that succeeded. A teardown
+// that fails because the instance manager is already gone is not retried, which
+// is the base behaviour for every disk type.
+func nodeHasLVMDisk(node *longhorn.Node) bool {
+	for _, disk := range node.Spec.Disks {
+		if disk.Type == longhorn.DiskTypeLVM {
+			return true
+		}
+	}
+	return false
 }
 
 func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
@@ -1246,6 +1269,16 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 					}
 				}
 			}
+			defaultLocalInstanceManagerRunning := false
+			if types.IsDataEngineLocal(dataEngine) {
+				for _, im := range imMap {
+					if im.Spec.Image == defaultInstanceManagerImage && im.DeletionTimestamp == nil &&
+						im.Status.CurrentState == longhorn.InstanceManagerStateRunning {
+						defaultLocalInstanceManagerRunning = true
+						break
+					}
+				}
+			}
 			for _, im := range imMap {
 				if im.Labels[types.GetLonghornLabelKey(types.LonghornLabelNode)] != im.Spec.NodeID {
 					return fmt.Errorf("instance manager %v nodeID %v is not consistent with the label %v=%v",
@@ -1299,9 +1332,15 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 							cleanupRequired = true
 						}
 					}
+
+					if types.IsDataEngineLocal(dataEngine) && !nodeHasLVMDisk(node) && !runningOrStartingInstanceFound {
+						log.Infof("Cleaning up instance manager %v since node %v has no LVM disk", im.Name, node.Name)
+						cleanupRequired = true
+					}
 				} else {
-					// Clean up old instance managers if there is no running instance.
-					if runningOrStartingInstanceFound {
+					// Local instances are kernel LVs discovered by every local instance manager,
+					// so an obsolete pod can report them after its replacement is ready.
+					if runningOrStartingInstanceFound && (!types.IsDataEngineLocal(dataEngine) || !defaultLocalInstanceManagerRunning) {
 						cleanupRequired = false
 					}
 
@@ -1350,6 +1389,10 @@ func (nc *NodeController) syncInstanceManagers(node *longhorn.Node) error {
 					if disabled {
 						continue
 					}
+				}
+				if types.IsDataEngineLocal(dataEngine) && !nodeHasLVMDisk(node) {
+					log.Debugf("Skipping local instance manager creation for node %v: the node has no LVM disk", node.Name)
+					continue
 				}
 
 				log.Infof("Creating default instance manager %v, image: %v, dataEngine: %v", imName, defaultInstanceManagerImage, dataEngine)
@@ -1924,19 +1967,17 @@ func (nc *NodeController) deleteDisk(nodeName string, diskType longhorn.DiskType
 func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) error {
 	nc.logger.Info("Cleaning up disks before node deletion")
 
-	if _, settingExist := types.GetSettingDefinition(types.SettingNameV2DataEngine); !settingExist {
-		nc.logger.Info("Skipping disk cleanup as v2 data engine setting not exist")
-		return nil
+	v2DataEngineEnabled := false
+	if _, settingExist := types.GetSettingDefinition(types.SettingNameV2DataEngine); settingExist {
+		enabled, err := nc.ds.GetSettingAsBool(types.SettingNameV2DataEngine)
+		if err != nil {
+			return errors.Wrapf(err, "failed to get v2 data engine setting")
+		}
+		v2DataEngineEnabled = enabled
 	}
-
-	v2DataEngineEnabled, err := nc.ds.GetSettingAsBool(types.SettingNameV2DataEngine)
+	localDataEngineEnabled, err := nc.ds.GetSettingAsBool(types.SettingNameLocalDataEngine)
 	if err != nil {
-		return errors.Wrapf(err, "failed to get v2 data engine setting")
-	}
-
-	if !v2DataEngineEnabled {
-		nc.logger.Info("Skipping disk cleanup as v2 data engine is not enabled")
-		return nil
+		return errors.Wrapf(err, "failed to get local data engine setting")
 	}
 
 	errs := multierr.NewMultiError()
@@ -1946,11 +1987,22 @@ func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) er
 		if diskStatus == nil {
 			continue
 		}
-		nc.logger.Infof("Cleaning up disk %s", diskName)
-		// Skip non-SPDK disks
-		if diskStatus.Type != longhorn.DiskTypeBlock {
+		// Only disks owned by a disk service hold state (an SPDK disk, or the
+		// volume group of an lvm disk) that the node deletion must release,
+		// and releasing it needs the matching engine's instance manager.
+		switch diskStatus.Type {
+		case longhorn.DiskTypeBlock:
+			if !v2DataEngineEnabled {
+				continue
+			}
+		case longhorn.DiskTypeLVM:
+			if !localDataEngineEnabled {
+				continue
+			}
+		default:
 			continue
 		}
+		nc.logger.Infof("Cleaning up disk %s", diskName)
 
 		if diskStatus.DiskDriver == longhorn.DiskDriverNone && diskStatus.DiskPath == "" {
 			continue
@@ -1960,8 +2012,8 @@ func (nc *NodeController) cleanupDisksBeforeNodeDeletion(node *longhorn.Node) er
 		//   diskName:        default-disk-block-1
 		//   diskStatus.Name: default-disk-block-1n1
 		if err := nc.deleteDisk(node.Name, diskStatus.Type, diskName, diskStatus.DiskUUID, diskStatus.DiskPath, string(diskStatus.DiskDriver)); err != nil {
-			nc.logger.WithError(err).Errorf("Failed to delete SPDK disk %v during node cleanup", diskStatus.DiskName)
-			errs.Append("errors", errors.Wrapf(err, "failed to delete SPDK disk %v during node cleanup", diskStatus.DiskName))
+			nc.logger.WithError(err).Errorf("Failed to delete %v disk %v during node cleanup", diskStatus.Type, diskStatus.DiskName)
+			errs.Append("errors", errors.Wrapf(err, "failed to delete %v disk %v during node cleanup", diskStatus.Type, diskStatus.DiskName))
 			continue
 		}
 	}

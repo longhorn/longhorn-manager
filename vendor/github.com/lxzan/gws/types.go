@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"runtime"
 	"unsafe"
@@ -114,14 +115,24 @@ type Event interface {
 
 type BuiltinEventHandler struct{}
 
+// OnOpen 默认连接建立事件回调
+// Default callback when a WebSocket connection is established
 func (b BuiltinEventHandler) OnOpen(socket *Conn) {}
 
+// OnClose 默认连接关闭事件回调
+// Default callback when a WebSocket connection is closed
 func (b BuiltinEventHandler) OnClose(socket *Conn, err error) {}
 
-func (b BuiltinEventHandler) OnPing(socket *Conn, payload []byte) { _ = socket.WritePong(nil) }
+// OnPing 默认心跳探测事件回调, 自动回复 Pong 帧
+// Default callback when a ping frame is received, automatically replies with a pong frame
+func (b BuiltinEventHandler) OnPing(socket *Conn, payload []byte) { _ = socket.WritePong(payload) }
 
+// OnPong 默认心跳响应事件回调
+// Default callback when a pong frame is received
 func (b BuiltinEventHandler) OnPong(socket *Conn, payload []byte) {}
 
+// OnMessage 默认消息事件回调
+// Default callback when a text/binary message is received
 func (b BuiltinEventHandler) OnMessage(socket *Conn, message *Message) {}
 
 type frameHeader [frameHeaderSize]byte
@@ -129,49 +140,49 @@ type frameHeader [frameHeaderSize]byte
 // GetFIN 返回 FIN 位的值
 // Returns the value of the FIN bit
 func (c *frameHeader) GetFIN() bool {
-	return ((*c)[0] >> 7) == 1
+	return (*c)[0]&0x80 != 0
 }
 
 // GetRSV1 返回 RSV1 位的值
 // Returns the value of the RSV1 bit
 func (c *frameHeader) GetRSV1() bool {
-	return ((*c)[0] << 1 >> 7) == 1
+	return (*c)[0]&0x40 != 0
 }
 
 // GetRSV2 返回 RSV2 位的值
 // Returns the value of the RSV2 bit
 func (c *frameHeader) GetRSV2() bool {
-	return ((*c)[0] << 2 >> 7) == 1
+	return (*c)[0]&0x20 != 0
 }
 
 // GetRSV3 返回 RSV3 位的值
 // Returns the value of the RSV3 bit
 func (c *frameHeader) GetRSV3() bool {
-	return ((*c)[0] << 3 >> 7) == 1
+	return (*c)[0]&0x10 != 0
 }
 
 // GetOpcode 返回操作码
 // Returns the opcode
 func (c *frameHeader) GetOpcode() Opcode {
-	return Opcode((*c)[0] << 4 >> 4)
+	return Opcode((*c)[0] & 0x0F)
 }
 
 // GetMask 返回掩码
 // Returns the value of the mask bytes
 func (c *frameHeader) GetMask() bool {
-	return ((*c)[1] >> 7) == 1
+	return (*c)[1]&0x80 != 0
 }
 
 // GetLengthCode 返回长度代码
 // Returns the length code
 func (c *frameHeader) GetLengthCode() uint8 {
-	return (*c)[1] << 1 >> 1
+	return (*c)[1] & 0x7F
 }
 
 // SetMask 设置 Mask 位为 1
 // Sets the Mask bit to 1
 func (c *frameHeader) SetMask() {
-	(*c)[1] |= uint8(128)
+	(*c)[1] |= 0x80
 }
 
 // SetLength 设置帧的长度，并返回偏移量
@@ -243,7 +254,11 @@ func (c *frameHeader) Parse(reader io.Reader) (int, error) {
 		if err := internal.ReadN(reader, (*c)[2:10]); err != nil {
 			return 0, err
 		}
-		payloadLength = int(binary.BigEndian.Uint64((*c)[2:10]))
+		val := binary.BigEndian.Uint64((*c)[2:10])
+		if val > math.MaxInt64 {
+			return 0, internal.CloseProtocolError
+		}
+		payloadLength = int(val)
 	default:
 		payloadLength = int(lengthCode)
 	}

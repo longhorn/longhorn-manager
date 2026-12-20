@@ -176,6 +176,59 @@ func TestValidateTopologyZonePin(t *testing.T) {
 	assert.NoError(t, validateTopologyZonePin(newVolume(nil, longhorn.ReplicaZoneSoftAntiAffinityDisabled)))
 }
 
+func TestValidateVolumeAntiAffinity(t *testing.T) {
+	newVolume := func(value longhorn.VolumeAntiAffinity, replicas int, fromPod *longhorn.InheritedVolumeAntiAffinity) *longhorn.Volume {
+		return &longhorn.Volume{
+			Spec: longhorn.VolumeSpec{
+				NumberOfReplicas:            replicas,
+				VolumeAntiAffinity:          value,
+				InheritedVolumeAntiAffinity: fromPod,
+			},
+		}
+	}
+	fromPod := func(operator metav1.LabelSelectorOperator) *longhorn.InheritedVolumeAntiAffinity {
+		return &longhorn.InheritedVolumeAntiAffinity{
+			Pod: "prod/kafka-0",
+			RequiredTerms: []longhorn.VolumeAntiAffinityTerm{{
+				Namespaces: []string{"prod"},
+				LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: operator, Values: []string{"kafka"}},
+				}},
+			}},
+		}
+	}
+
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume("", 3, nil)))
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityDisabled, 3, nil)))
+	assert.NoError(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 1, fromPod(metav1.LabelSelectorOpIn))))
+
+	err := validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 3, nil))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "replica count should be 1")
+
+	assert.Error(t, validateVolumeAntiAffinity(newVolume("required", 1, nil)))
+	assert.Error(t, validateVolumeAntiAffinity(newVolume(longhorn.VolumeAntiAffinityEnabled, 1, fromPod("Between"))))
+
+	// A linked-clone replica has to stay on a node of the source volume.
+	linkedClone := newVolume(longhorn.VolumeAntiAffinityEnabled, 1, nil)
+	linkedClone.Spec.CloneMode = longhorn.CloneModeLinkedClone
+	err = validateVolumeAntiAffinity(linkedClone)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "not supported for linked-clone volumes")
+	linkedClone.Spec.VolumeAntiAffinity = longhorn.VolumeAntiAffinityDisabled
+	assert.NoError(t, validateVolumeAntiAffinity(linkedClone))
+
+	// EC volumes place shards instead of replicas.
+	ec := newVolume(longhorn.VolumeAntiAffinityEnabled, 1, nil)
+	ec.Spec.DataLayout.Type = longhorn.VolumeDataLayoutTypeSharded
+	ec.Spec.DataLocality = longhorn.DataLocalityDisabled
+	err = validateShardedConstraints(ec)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.volumeAntiAffinity is not supported")
+	ec.Spec.VolumeAntiAffinity = longhorn.VolumeAntiAffinityDisabled
+	assert.NoError(t, validateShardedConstraints(ec))
+}
+
 const linkedCloneTestNamespace = "longhorn-system"
 
 // newLinkedCloneTestDataStore returns a datastore whose volume and snapshot
@@ -515,6 +568,62 @@ func TestValidateRestoreEncryption(t *testing.T) {
 				return
 			}
 			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestValidateLocalVolume(t *testing.T) {
+	base := func() *longhorn.Volume {
+		return &longhorn.Volume{
+			Spec: longhorn.VolumeSpec{
+				DataEngine:       longhorn.DataEngineTypeLocal,
+				NumberOfReplicas: 1,
+				DataLocality:     longhorn.DataLocalityStrictLocal,
+				AccessMode:       longhorn.AccessModeReadWriteOnce,
+			},
+		}
+	}
+
+	testCases := []struct {
+		name    string
+		mutate  func(*longhorn.Volume)
+		wantErr bool
+	}{
+		{name: "valid local volume", mutate: func(v *longhorn.Volume) {}},
+		{name: "non-local volume is ignored", mutate: func(v *longhorn.Volume) {
+			v.Spec.DataEngine = longhorn.DataEngineTypeV1
+			v.Spec.NumberOfReplicas = 3
+			v.Spec.DataLocality = longhorn.DataLocalityDisabled
+		}},
+		{name: "multiple replicas", mutate: func(v *longhorn.Volume) { v.Spec.NumberOfReplicas = 2 }, wantErr: true},
+		{name: "wrong data locality", mutate: func(v *longhorn.Volume) { v.Spec.DataLocality = longhorn.DataLocalityBestEffort }, wantErr: true},
+		{name: "rwx", mutate: func(v *longhorn.Volume) { v.Spec.AccessMode = longhorn.AccessModeReadWriteMany }, wantErr: true},
+		{name: "migratable", mutate: func(v *longhorn.Volume) { v.Spec.Migratable = true }, wantErr: true},
+		{name: "encrypted", mutate: func(v *longhorn.Volume) { v.Spec.Encrypted = true }, wantErr: true},
+		{name: "backing image", mutate: func(v *longhorn.Volume) { v.Spec.BackingImage = "bi" }, wantErr: true},
+		{name: "from backup", mutate: func(v *longhorn.Volume) { v.Spec.FromBackup = "s3://backup" }, wantErr: true},
+		{name: "non-local volume may record thin", mutate: func(v *longhorn.Volume) {
+			v.Spec.DataEngine = longhorn.DataEngineTypeV1
+			v.Spec.NumberOfReplicas = 3
+			v.Spec.DataLocality = longhorn.DataLocalityDisabled
+			v.Spec.ProvisioningMode = longhorn.ProvisioningModeThin
+		}},
+		{name: "non-local volume cannot be thick", mutate: func(v *longhorn.Volume) {
+			v.Spec.DataEngine = longhorn.DataEngineTypeV2
+			v.Spec.NumberOfReplicas = 3
+			v.Spec.DataLocality = longhorn.DataLocalityDisabled
+			v.Spec.ProvisioningMode = longhorn.ProvisioningModeThick
+		}, wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := base()
+			tc.mutate(v)
+			err := validateLocalVolume(v)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateLocalVolume() error = %v, wantErr %v", err, tc.wantErr)
+			}
 		})
 	}
 }

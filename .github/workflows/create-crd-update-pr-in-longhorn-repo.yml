@@ -1,8 +1,7 @@
 name: Create CRD and Manifest Update PR in Longhorn Repo
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches:
       - master
       - "v*"
@@ -20,8 +19,38 @@ on:
         type: string
 
 jobs:
+  pr-info:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      PR_NUMBER: ${{ steps.pr_info.outputs.PR_NUMBER }}
+      BASE_BRANCH: ${{ steps.pr_info.outputs.BASE_BRANCH }}
+    steps:
+      - name: Determine PR info
+        id: pr_info
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "PR_NUMBER=${{ inputs.pr_number }}" >> $GITHUB_OUTPUT
+            echo "BASE_BRANCH=${{ inputs.base_branch }}" >> $GITHUB_OUTPUT
+          else
+            # Find the merged PR that produced the pushed commit.
+            PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+              --jq '[.[] | select(.merged_at != null)][0].number // empty')
+            if [ -z "$PR_NUMBER" ]; then
+              echo "No merged PR is associated with commit ${GITHUB_SHA}, skipping"
+              exit 0
+            fi
+            echo "PR_NUMBER=${PR_NUMBER}" >> $GITHUB_OUTPUT
+            echo "BASE_BRANCH=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+          fi
+
   create-pull-request:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    needs: pr-info
+    if: needs.pr-info.outputs.PR_NUMBER != ''
     runs-on: ubuntu-latest
     steps:
       - name: Prepare Helm
@@ -30,21 +59,10 @@ jobs:
           chmod 700 get_helm.sh
           ./get_helm.sh
 
-      - name: Determine PR info
-        id: pr_info
-        run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "PR_NUMBER=${{ inputs.pr_number }}" >> $GITHUB_OUTPUT
-            echo "BASE_BRANCH=${{ inputs.base_branch }}" >> $GITHUB_OUTPUT
-          else
-            echo "PR_NUMBER=${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
-            echo "BASE_BRANCH=${{ github.event.pull_request.base.ref }}" >> $GITHUB_OUTPUT
-          fi
-
       - name: Log triggering PR information
         run: |
-          echo "Triggered by PR: #${{ steps.pr_info.outputs.PR_NUMBER }}"
-          echo "Base branch: ${{ steps.pr_info.outputs.BASE_BRANCH }}"
+          echo "Triggered by PR: #${{ needs.pr-info.outputs.PR_NUMBER }}"
+          echo "Base branch: ${{ needs.pr-info.outputs.BASE_BRANCH }}"
 
       - id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
@@ -59,11 +77,11 @@ jobs:
         with:
           repository: longhorn/longhorn
           token: ${{ steps.app-token.outputs.token }}
-          ref: ${{ steps.pr_info.outputs.BASE_BRANCH }}
+          ref: ${{ needs.pr-info.outputs.BASE_BRANCH }}
 
       - name: Update crds.yaml and manifests
         run: |
-          curl -fL "https://github.com/longhorn/longhorn-manager/raw/${{ steps.pr_info.outputs.BASE_BRANCH }}/k8s/crds.yaml" -o chart/templates/crds.yaml
+          curl -fL "https://github.com/longhorn/longhorn-manager/raw/${{ needs.pr-info.outputs.BASE_BRANCH }}/k8s/crds.yaml" -o chart/templates/crds.yaml
           bash scripts/generate-longhorn-yaml.sh
           bash scripts/helm-docs.sh
 
@@ -72,14 +90,14 @@ jobs:
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
           token: ${{ steps.app-token.outputs.token }}
-          branch: "update-crds-and-manifests-longhorn-manager-${{ steps.pr_info.outputs.PR_NUMBER }}"
+          branch: "update-crds-and-manifests-longhorn-manager-${{ needs.pr-info.outputs.PR_NUMBER }}"
           delete-branch: true
           sign-commits: true
           signoff: true
           author: Longhorn GitHub Bot <67932897+longhorn-io-github-bot@users.noreply.github.com>
           committer: Longhorn GitHub Bot <67932897+longhorn-io-github-bot@users.noreply.github.com>
-          commit-message: "chore(crd): update crds.yaml and manifests (PR longhorn/longhorn-manager#${{ steps.pr_info.outputs.PR_NUMBER }})"
-          title: "chore(crd): update crds.yaml and manifests (PR longhorn/longhorn-manager#${{ steps.pr_info.outputs.PR_NUMBER }})"
+          commit-message: "chore(crd): update crds.yaml and manifests (PR longhorn/longhorn-manager#${{ needs.pr-info.outputs.PR_NUMBER }})"
+          title: "chore(crd): update crds.yaml and manifests (PR longhorn/longhorn-manager#${{ needs.pr-info.outputs.PR_NUMBER }})"
           body: |
             This PR updates the crds.yaml and manifests.
-            It was triggered by longhorn/longhorn-manager#${{ steps.pr_info.outputs.PR_NUMBER }}.
+            It was triggered by longhorn/longhorn-manager#${{ needs.pr-info.outputs.PR_NUMBER }}.

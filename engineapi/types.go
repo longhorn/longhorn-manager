@@ -331,6 +331,11 @@ func GetEngineInstanceFrontend(dataEngine longhorn.DataEngineType, volumeFronten
 		if types.IsDataEngineV2(dataEngine) {
 			frontend = string(spdkdevtypes.FrontendSPDKTCPBlockdev)
 		}
+		if types.IsDataEngineLocal(dataEngine) {
+			// The replica LV is exposed directly as a kernel block device;
+			// no frontend process runs behind this name.
+			frontend = types.FrontendLocal
+		}
 	case longhorn.VolumeFrontendISCSI:
 		frontend = string(iscsidevtypes.FrontendTGTISCSI)
 	case longhorn.VolumeFrontendNvmf:
@@ -364,6 +369,10 @@ func GetEngineEndpoint(frontend string, endpoint, ip string) (string, error) {
 		formattedIPPort := net.JoinHostPort(ip, DefaultISCSIPort)
 		return EndpointISCSIPrefix + formattedIPPort + "/" + endpoint + "/" + DefaultISCSILUN, nil
 	case spdkdevtypes.FrontendSPDKTCPNvmf, spdkdevtypes.FrontendSPDKUblk:
+		return endpoint, nil
+	case types.FrontendLocal:
+		// The endpoint is the replica LV device path the instance manager
+		// reports.
 		return endpoint, nil
 	}
 
