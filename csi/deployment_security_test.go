@@ -23,19 +23,35 @@ func csiSecurityTestObjects(resources *corev1.ResourceRequirements) map[string]r
 	const rootDir = "/var/lib/kubelet"
 	tolerations := []corev1.Toleration{{Key: "storage", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}}
 	nodeSelector := map[string]string{"storage": "true"}
-	image := func(name string) string { return "registry.example/" + name + ":test" }
+	const controllerAccount = "controller-account"
+	const priority = "test-priority"
+	const registrySecret = "test-registry"
+	const registry = "registry.example/"
+	const tag = ":test"
+	const affinity = CSIPodAntiAffinityPresetHard
+	const pullPolicy = corev1.PullIfNotPresent
 
-	attacher := NewAttacherDeployment(namespace, "controller-account", image(types.CSIAttacherName), rootDir, 2, CSIPodAntiAffinityPresetHard, tolerations, "[]", "test-priority", "test-registry", corev1.PullIfNotPresent, nodeSelector, resources)
-	provisioner := NewProvisionerDeployment(namespace, "controller-account", image(types.CSIProvisionerName), rootDir, 2, CSIPodAntiAffinityPresetHard, tolerations, "[]", "test-priority", "test-registry", corev1.PullIfNotPresent, nodeSelector, resources)
-	resizer := NewResizerDeployment(namespace, "controller-account", image(types.CSIResizerName), rootDir, 2, CSIPodAntiAffinityPresetHard, tolerations, "[]", "test-priority", "test-registry", corev1.PullIfNotPresent, nodeSelector, resources)
-	snapshotter := NewSnapshotterDeployment(namespace, "controller-account", image(types.CSISnapshotterName), rootDir, 2, CSIPodAntiAffinityPresetHard, tolerations, "[]", "test-priority", "test-registry", corev1.PullIfNotPresent, nodeSelector, resources, true)
-	plugin := NewPluginDeployment(namespace, "node-account", image("node-driver-registrar"), image("longhorn-liveness-probe"), image(types.CSIPluginName), "http://manager.example:9500", rootDir, tolerations, "[]", "test-priority", "test-registry", corev1.PullIfNotPresent, nodeSelector,
-		&longhorn.Setting{Value: string(types.CniNetworkNone)}, &types.ComponentResourceLimits{CSIPlugin: resources, CSINodeDriverRegistrar: resources, CSILivenessProbe: resources}, true)
-	return map[string]runtime.Object{
-		types.CSIAttacherName: attacher.deployment, types.CSIProvisionerName: provisioner.deployment,
-		types.CSIResizerName: resizer.deployment, types.CSISnapshotterName: snapshotter.deployment,
-		types.CSIPluginName: plugin.daemonSet,
+	attacher := NewAttacherDeployment(namespace, controllerAccount, registry+types.CSIAttacherName+tag,
+		rootDir, 2, affinity, tolerations, "[]", priority, registrySecret, pullPolicy, nodeSelector, resources)
+	provisioner := NewProvisionerDeployment(namespace, controllerAccount, registry+types.CSIProvisionerName+tag,
+		rootDir, 2, affinity, tolerations, "[]", priority, registrySecret, pullPolicy, nodeSelector, resources)
+	resizer := NewResizerDeployment(namespace, controllerAccount, registry+types.CSIResizerName+tag,
+		rootDir, 2, affinity, tolerations, "[]", priority, registrySecret, pullPolicy, nodeSelector, resources)
+	snapshotter := NewSnapshotterDeployment(namespace, controllerAccount, registry+types.CSISnapshotterName+tag,
+		rootDir, 2, affinity, tolerations, "[]", priority, registrySecret, pullPolicy, nodeSelector, resources, true)
+	network := &longhorn.Setting{Value: string(types.CniNetworkNone)}
+	limits := &types.ComponentResourceLimits{CSIPlugin: resources, CSINodeDriverRegistrar: resources, CSILivenessProbe: resources}
+	plugin := NewPluginDeployment(namespace, "node-account", registry+"node-driver-registrar"+tag,
+		registry+"longhorn-liveness-probe"+tag, registry+types.CSIPluginName+tag, "http://manager.example:9500",
+		rootDir, tolerations, "[]", priority, registrySecret, pullPolicy, nodeSelector, network, limits, true)
+	workloads := map[string]runtime.Object{
+		types.CSIAttacherName:    attacher.deployment,
+		types.CSIProvisionerName: provisioner.deployment,
+		types.CSIResizerName:     resizer.deployment,
+		types.CSISnapshotterName: snapshotter.deployment,
+		types.CSIPluginName:      plugin.daemonSet,
 	}
+	return workloads
 }
 
 func TestCSIDeploymentSecurityContexts(t *testing.T) {
@@ -43,7 +59,8 @@ func TestCSIDeploymentSecurityContexts(t *testing.T) {
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("32Mi")},
 		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
 	}
-	for name, object := range csiSecurityTestObjects(resources) {
+	workloads := csiSecurityTestObjects(resources)
+	for name, object := range workloads {
 		t.Run(name, func(t *testing.T) {
 			var podSpec corev1.PodSpec
 			switch workload := object.(type) {
