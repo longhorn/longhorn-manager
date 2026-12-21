@@ -613,6 +613,222 @@ func (s *TestSuite) TestRetryFailedNodeSkipsDeletedSourceNode(c *C) {
 	c.Assert(imuc.Status.Nodes[TestNode1].RetryCount, Equals, imucMaxNodeRetries)
 }
 
+func newUnsupportedInstanceManagerUpgrade(name, nodeID string) *longhorn.InstanceManagerUpgrade {
+	imu := newInstanceManagerUpgrade(name, nodeID, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStateFailed)
+	imu.Status.AbortReason = instanceManagerUpgradeAbortReasonUnsupported
+	imu.Status.ErrorMsg = "upgrade requirement unsupported: node " + nodeID + " has sharded volume " + TestVolumeName
+	return imu
+}
+
+func (s *TestSuite) TestRetryFailedNodeRechecksUnsupportedWithoutChargingRetry(c *C) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	imuIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer()
+	control, err := newTestInstanceManagerUpgradeControlController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+	c.Assert(err, IsNil)
+
+	imu := newUnsupportedInstanceManagerUpgrade("imu-unsupported", TestNode1)
+	_, err = lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Create(context.TODO(), imu, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(imuIndexer.Add(imu), IsNil)
+
+	imuc := &longhorn.InstanceManagerUpgradeControl{
+		Spec: longhorn.InstanceManagerUpgradeControlSpec{TargetImage: TestExtraInstanceManagerImage},
+		Status: longhorn.InstanceManagerUpgradeControlStatus{
+			Nodes: map[string]longhorn.NodeUpgradeInfo{
+				TestNode1: {
+					State:       longhorn.NodeUpgradeStateFailed,
+					IMUName:     imu.Name,
+					RetryCount:  imucMaxNodeRetries,
+					CompletedAt: time.Now().Add(-2 * imucUnsupportedRecheckInterval).UTC().Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	queue := &delayRecordingQueue{
+		TypedRateLimitingInterface: control.queue,
+		delayed:                    map[any]time.Duration{},
+	}
+	control.queue = queue
+
+	active, err := control.retryFailedNode(imuc)
+	c.Assert(err, IsNil)
+	c.Assert(active, Equals, true)
+	c.Assert(imuc.Status.CurrentNode, Equals, TestNode1)
+	info := imuc.Status.Nodes[TestNode1]
+	c.Assert(info.State, Equals, longhorn.NodeUpgradeStateInProgress)
+	c.Assert(info.RetryCount, Equals, imucMaxNodeRetries)
+	// A resumed node is requeued by syncIMUC, not by a scheduled re-check.
+	c.Assert(queue.delayed, HasLen, 0)
+
+	// The reason and message stay until reconcilePending runs the checks again,
+	// so a lost control status write can still tell a re-check from a retry.
+	updated, err := lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Get(context.TODO(), imu.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(updated.Status.State, Equals, longhorn.InstanceManagerUpgradeStatePending)
+	c.Assert(updated.Status.AbortReason, Equals, instanceManagerUpgradeAbortReasonUnsupported)
+	c.Assert(updated.Status.ErrorMsg, Equals, imu.Status.ErrorMsg)
+}
+
+func (s *TestSuite) TestRetryFailedNodeDefersUnsupportedUntilRecheckInterval(c *C) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	imuIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer()
+	control, err := newTestInstanceManagerUpgradeControlController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+	c.Assert(err, IsNil)
+
+	imu := newUnsupportedInstanceManagerUpgrade("imu-unsupported", TestNode1)
+	_, err = lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Create(context.TODO(), imu, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(imuIndexer.Add(imu), IsNil)
+
+	imuc := &longhorn.InstanceManagerUpgradeControl{
+		ObjectMeta: metav1.ObjectMeta{Name: types.InstanceManagerUpgradeControlName},
+		Spec:       longhorn.InstanceManagerUpgradeControlSpec{TargetImage: TestExtraInstanceManagerImage},
+		Status: longhorn.InstanceManagerUpgradeControlStatus{
+			Nodes: map[string]longhorn.NodeUpgradeInfo{
+				TestNode1: {
+					State:       longhorn.NodeUpgradeStateFailed,
+					IMUName:     imu.Name,
+					CompletedAt: util.Now(),
+				},
+			},
+		},
+	}
+	queue := &delayRecordingQueue{
+		TypedRateLimitingInterface: control.queue,
+		delayed:                    map[any]time.Duration{},
+	}
+	control.queue = queue
+
+	active, err := control.retryFailedNode(imuc)
+	c.Assert(err, IsNil)
+	c.Assert(active, Equals, false)
+	c.Assert(imuc.Status.CurrentNode, Equals, "")
+	c.Assert(imuc.Status.Nodes[TestNode1].State, Equals, longhorn.NodeUpgradeStateFailed)
+	c.Assert(imuc.Status.Nodes[TestNode1].RetryCount, Equals, 0)
+	// No event fires when the volume is removed, so the re-check must be scheduled.
+	c.Assert(queue.delayed, HasLen, 1)
+	delay := queue.delayed[TestNamespace+"/"+types.InstanceManagerUpgradeControlName]
+	c.Assert(delay > 0 && delay <= imucUnsupportedRecheckInterval, Equals, true)
+
+	updated, err := lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Get(context.TODO(), imu.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(updated.Status.State, Equals, longhorn.InstanceManagerUpgradeStateFailed)
+	c.Assert(updated.Status.AbortReason, Equals, instanceManagerUpgradeAbortReasonUnsupported)
+}
+
+// A previous reconcile resumed the IMU but lost the control status write, so the
+// node still reads failed. The IMU's reason tells a re-check from a retry.
+func (s *TestSuite) TestRetryFailedNodeAdoptsResumedIMUAfterLostStatusUpdate(c *C) {
+	for _, tc := range []struct {
+		name               string
+		abortReason        string
+		retryCount         int
+		expectedRetryCount int
+	}{
+		{"re-check is not charged", instanceManagerUpgradeAbortReasonUnsupported, imucMaxNodeRetries, imucMaxNodeRetries},
+		{"retry is charged once", "", imucMaxNodeRetries - 1, imucMaxNodeRetries},
+	} {
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		imuIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer()
+		control, err := newTestInstanceManagerUpgradeControlController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil, Commentf(tc.name))
+
+		imu := newInstanceManagerUpgrade("imu-resumed", TestNode1, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStatePending)
+		imu.Status.StartedAt = TestTimeNow
+		imu.Status.AbortReason = tc.abortReason
+		_, err = lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Create(context.TODO(), imu, metav1.CreateOptions{})
+		c.Assert(err, IsNil, Commentf(tc.name))
+		c.Assert(imuIndexer.Add(imu), IsNil, Commentf(tc.name))
+
+		imuc := &longhorn.InstanceManagerUpgradeControl{
+			Spec: longhorn.InstanceManagerUpgradeControlSpec{TargetImage: TestExtraInstanceManagerImage},
+			Status: longhorn.InstanceManagerUpgradeControlStatus{
+				Nodes: map[string]longhorn.NodeUpgradeInfo{
+					TestNode1: {
+						State:       longhorn.NodeUpgradeStateFailed,
+						IMUName:     imu.Name,
+						RetryCount:  tc.retryCount,
+						CompletedAt: util.Now(),
+					},
+				},
+			},
+		}
+
+		active, err := control.retryFailedNode(imuc)
+		c.Assert(err, IsNil, Commentf(tc.name))
+		c.Assert(active, Equals, true, Commentf(tc.name))
+		c.Assert(imuc.Status.CurrentNode, Equals, TestNode1, Commentf(tc.name))
+		c.Assert(imuc.Status.Nodes[TestNode1].State, Equals, longhorn.NodeUpgradeStateInProgress, Commentf(tc.name))
+		c.Assert(imuc.Status.Nodes[TestNode1].RetryCount, Equals, tc.expectedRetryCount, Commentf(tc.name))
+
+		// The IMU is adopted as is: no second resume, and its timeout window is kept.
+		c.Assert(lhClient.Actions(), HasLen, 1, Commentf(tc.name))
+		updated, err := lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Get(context.TODO(), imu.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil, Commentf(tc.name))
+		c.Assert(updated.Status.State, Equals, longhorn.InstanceManagerUpgradeStatePending, Commentf(tc.name))
+		c.Assert(updated.Status.StartedAt, Equals, TestTimeNow, Commentf(tc.name))
+	}
+}
+
+func (s *TestSuite) TestRetryFailedNodeDoesNotBlockOtherNodesOnUnsupported(c *C) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	imuIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer()
+	control, err := newTestInstanceManagerUpgradeControlController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+	c.Assert(err, IsNil)
+
+	unsupportedIMU := newUnsupportedInstanceManagerUpgrade("imu-unsupported", TestNode1)
+	timedOutIMU := newInstanceManagerUpgrade("imu-timeout", TestNode2, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStateFailed)
+	timedOutIMU.Status.AbortReason = "timeout"
+	timedOutIMU.Status.ErrorMsg = "upgrade timed out"
+	for _, imu := range []*longhorn.InstanceManagerUpgrade{unsupportedIMU, timedOutIMU} {
+		_, err = lhClient.LonghornV1beta2().InstanceManagerUpgrades(TestNamespace).Create(context.TODO(), imu, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(imuIndexer.Add(imu), IsNil)
+	}
+
+	imuc := &longhorn.InstanceManagerUpgradeControl{
+		Spec: longhorn.InstanceManagerUpgradeControlSpec{TargetImage: TestExtraInstanceManagerImage},
+		Status: longhorn.InstanceManagerUpgradeControlStatus{
+			Nodes: map[string]longhorn.NodeUpgradeInfo{
+				TestNode1: {
+					State:       longhorn.NodeUpgradeStateFailed,
+					IMUName:     unsupportedIMU.Name,
+					CompletedAt: util.Now(),
+				},
+				TestNode2: {
+					State:   longhorn.NodeUpgradeStateFailed,
+					IMUName: timedOutIMU.Name,
+				},
+			},
+		},
+	}
+
+	active, err := control.retryFailedNode(imuc)
+	c.Assert(err, IsNil)
+	c.Assert(active, Equals, true)
+	c.Assert(imuc.Status.CurrentNode, Equals, TestNode2)
+	c.Assert(imuc.Status.Nodes[TestNode2].State, Equals, longhorn.NodeUpgradeStateInProgress)
+	c.Assert(imuc.Status.Nodes[TestNode2].RetryCount, Equals, 1)
+	c.Assert(imuc.Status.Nodes[TestNode1].State, Equals, longhorn.NodeUpgradeStateFailed)
+	c.Assert(imuc.Status.Nodes[TestNode1].RetryCount, Equals, 0)
+}
+
 func (s *TestSuite) TestEnsureSourceIMUpgradeTriggered(c *C) {
 	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
 	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
@@ -948,10 +1164,15 @@ func (s *TestSuite) TestPendingPersistsPlannedDetachedReplicasBeforeDetach(c *C)
 	err = pIndexer.Add(sourcePod)
 	c.Assert(err, IsNil)
 
+	// A re-check arrives with the unsupported reason still set; passing checks clear it.
 	imu := newInstanceManagerUpgrade("imu-test", TestNode1, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStatePending)
+	imu.Status.AbortReason = instanceManagerUpgradeAbortReasonUnsupported
+	imu.Status.ErrorMsg = "upgrade requirement unsupported: node " + TestNode1 + " has sharded volume " + TestVolumeName
 	err = imuc.reconcilePending(imu, logrus.NewEntry(logrus.StandardLogger()))
 	c.Assert(err, IsNil)
 	c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStatePending)
+	c.Assert(imu.Status.AbortReason, Equals, "")
+	c.Assert(imu.Status.ErrorMsg, Equals, "")
 	c.Assert(imu.Status.PlannedDetachedReplicas[TestVolumeName], HasLen, 1)
 	c.Assert(imu.Status.PlannedDetachedReplicas[TestVolumeName][0].Name, Equals, sourceReplica.Name)
 
@@ -961,6 +1182,111 @@ func (s *TestSuite) TestPendingPersistsPlannedDetachedReplicasBeforeDetach(c *C)
 	updatedIM, err := imuc.ds.GetInstanceManagerRO(sourceIM.Name)
 	c.Assert(err, IsNil)
 	c.Assert(updatedIM.Spec.Image, Equals, TestInstanceManagerImage)
+}
+
+// Each case hits one of the three places in reconcilePending that turn
+// errUpgradeUnsupported into a Failed IMU.
+func (s *TestSuite) TestPendingMarksUnsupportedFailure(c *C) {
+	newAttachedV2Volume := func(engineNodeID string) *longhorn.Volume {
+		volume := newVolume(TestVolumeName, 1)
+		volume.Namespace = TestNamespace
+		volume.Spec.DataEngine = longhorn.DataEngineTypeV2
+		volume.Spec.NodeID = engineNodeID
+		volume.Status.State = longhorn.VolumeStateAttached
+		volume.Status.CurrentImage = TestEngineImage
+		volume.Status.CurrentNodeID = engineNodeID
+		volume.Status.CurrentEngineNodeID = engineNodeID
+		volume.Status.Robustness = longhorn.VolumeRobustnessHealthy
+		return volume
+	}
+	newRunningV2Engine := func(volume *longhorn.Volume, nodeID string) *longhorn.Engine {
+		engine := newEngineForVolume(volume)
+		engine.Labels[types.LonghornNodeKey] = nodeID
+		engine.Spec.DataEngine = longhorn.DataEngineTypeV2
+		engine.Spec.NodeID = nodeID
+		engine.Status.CurrentState = longhorn.InstanceStateRunning
+		return engine
+	}
+
+	for _, tc := range []struct {
+		name     string
+		setup    func(c *C, factories *util.InformerFactories)
+		errorMsg string
+	}{
+		{
+			name: "sharded volume with a shard on the node",
+			setup: func(c *C, factories *util.InformerFactories) {
+				volume := newAttachedV2Volume(TestNode2)
+				volume.Spec.DataLayout.Type = longhorn.VolumeDataLayoutTypeSharded
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Add(volume), IsNil)
+				shard := &longhorn.Shard{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-shard",
+						Namespace: TestNamespace,
+						Labels: map[string]string{
+							types.LonghornNodeKey:     TestNode1,
+							types.LonghornLabelVolume: volume.Name,
+						},
+					},
+					Spec: longhorn.ShardSpec{NodeID: TestNode1},
+				}
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Shards().Informer().GetIndexer().Add(shard), IsNil)
+			},
+			errorMsg: ".*has sharded volume.*",
+		},
+		{
+			name: "engine on the node with no replica elsewhere",
+			setup: func(c *C, factories *util.InformerFactories) {
+				volume := newAttachedV2Volume(TestNode1)
+				engine := newRunningV2Engine(volume, TestNode1)
+				replica := newReplicaForVolume(volume, engine, TestNode1, TestDiskID1)
+				replica.Namespace = TestNamespace
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Add(volume), IsNil)
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer().Add(engine), IsNil)
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Replicas().Informer().GetIndexer().Add(replica), IsNil)
+			},
+			errorMsg: ".*no replica exists on nodes other than source node.*",
+		},
+		{
+			name: "replica on the node with no replica elsewhere",
+			setup: func(c *C, factories *util.InformerFactories) {
+				volume := newAttachedV2Volume(TestNode2)
+				engine := newRunningV2Engine(volume, TestNode2)
+				replica := newReplicaForVolume(volume, engine, TestNode1, TestDiskID1)
+				replica.Namespace = TestNamespace
+				engine.Spec.ReplicaAddressMap = map[string]string{replica.Name: "tcp://10.0.0.1:10000"}
+				engine.Status.CurrentReplicaAddressMap = engine.Spec.ReplicaAddressMap
+				engine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{replica.Name: longhorn.ReplicaModeRW}
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Add(volume), IsNil)
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer().Add(engine), IsNil)
+				c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().Replicas().Informer().GetIndexer().Add(replica), IsNil)
+			},
+			errorMsg: ".*has no replica outside upgrade node.*",
+		},
+	} {
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		factories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		imuc, err := newTestInstanceManagerUpgradeController(lhClient, kubeClient, extensionsClient, factories, TestNode1)
+		c.Assert(err, IsNil, Commentf(tc.name))
+
+		sourceIM := newInstanceManager("im-source", longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1, nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		sourcePod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, sourceIM.Name, TestNamespace, TestNode1)
+		c.Assert(factories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(sourceIM), IsNil, Commentf(tc.name))
+		c.Assert(factories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(sourcePod), IsNil, Commentf(tc.name))
+		tc.setup(c, factories)
+
+		imu := newInstanceManagerUpgrade("imu-test", TestNode1, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStatePending)
+		err = imuc.reconcilePending(imu, logrus.NewEntry(logrus.StandardLogger()))
+		c.Assert(err, IsNil, Commentf(tc.name))
+		c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStateFailed, Commentf(tc.name))
+		c.Assert(imu.Status.AbortReason, Equals, instanceManagerUpgradeAbortReasonUnsupported, Commentf(tc.name))
+		c.Assert(imu.Status.AbortRequested, Equals, false, Commentf(tc.name))
+		c.Assert(imu.Status.ErrorMsg, Matches, tc.errorMsg, Commentf(tc.name))
+		c.Assert(imu.Status.Engines, HasLen, 0, Commentf(tc.name))
+		c.Assert(imu.Status.PlannedDetachedReplicas, HasLen, 0, Commentf(tc.name))
+	}
 }
 
 func (s *TestSuite) TestPendingResumesPersistedPlanAfterTargetImageConverges(c *C) {

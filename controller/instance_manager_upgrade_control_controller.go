@@ -36,6 +36,9 @@ const (
 	imucMaxNodeRetries = 5
 	// imuCreateMaxAttempts bounds retries when a generated IMU name already exists.
 	imuCreateMaxAttempts = 3
+	// imucUnsupportedRecheckInterval is how long a node blocked by an unsupported
+	// volume waits before its upgrade requirements are checked again.
+	imucUnsupportedRecheckInterval = time.Minute
 )
 
 // InstanceManagerUpgradeControlController reconciles the singleton
@@ -428,12 +431,13 @@ func (c *InstanceManagerUpgradeControlController) retryFailedNode(imuc *longhorn
 
 	var failedNodes []string
 	for nodeID, info := range imuc.Status.Nodes {
-		if info.State == longhorn.NodeUpgradeStateFailed && info.RetryCount < imucMaxNodeRetries {
+		if info.State == longhorn.NodeUpgradeStateFailed {
 			failedNodes = append(failedNodes, nodeID)
 		}
 	}
 	sort.Strings(failedNodes)
 
+	var earliestRecheck time.Time
 	for _, nodeID := range failedNodes {
 		info := imuc.Status.Nodes[nodeID]
 		if info.IMUName == "" {
@@ -443,9 +447,11 @@ func (c *InstanceManagerUpgradeControlController) retryFailedNode(imuc *longhorn
 		imu, err := c.ds.GetInstanceManagerUpgrade(info.IMUName)
 		if err != nil {
 			if datastore.ErrorIsNotFound(err) {
-				log.Warnf("Cannot retry node %v: failed IMU %v no longer exists", nodeID, info.IMUName)
-				info.RetryCount = imucMaxNodeRetries
-				imuc.Status.Nodes[nodeID] = info
+				if info.RetryCount < imucMaxNodeRetries {
+					log.Warnf("Cannot retry node %v: failed IMU %v no longer exists", nodeID, info.IMUName)
+					info.RetryCount = imucMaxNodeRetries
+					imuc.Status.Nodes[nodeID] = info
+				}
 				continue
 			}
 			return false, err
@@ -460,6 +466,28 @@ func (c *InstanceManagerUpgradeControlController) retryFailedNode(imuc *longhorn
 		if imu.Spec.TargetImage != imuc.Spec.TargetImage {
 			continue
 		}
+
+		// A non-Failed IMU was resumed by a reconcile whose control status write was
+		// lost. Mark the node in-progress instead of resuming it again or skipping it.
+		resumed := imu.Status.State == longhorn.InstanceManagerUpgradeStatePending ||
+			types.IsActiveInstanceManagerUpgradeState(imu.Status.State)
+		unsupported := !resumed && imu.Status.AbortReason == instanceManagerUpgradeAbortReasonUnsupported
+		if !resumed && !unsupported && info.RetryCount >= imucMaxNodeRetries {
+			continue
+		}
+		if unsupported {
+			// An unsupported volume blocks the upgrade until the user detaches or
+			// deletes it, so the node is re-checked on a timer instead of spending
+			// the retry budget. The budget stays reserved for failed attempts.
+			recheckAt := unsupportedRecheckTime(info)
+			if time.Now().Before(recheckAt) {
+				if earliestRecheck.IsZero() || recheckAt.Before(earliestRecheck) {
+					earliestRecheck = recheckAt
+				}
+				continue
+			}
+		}
+
 		expanding, err := c.hasPendingV2VolumeExpansionInRetainedPlan(imu)
 		if err != nil {
 			return false, err
@@ -472,33 +500,79 @@ func (c *InstanceManagerUpgradeControlController) retryFailedNode(imuc *longhorn
 			continue
 		}
 
-		imu = imu.DeepCopy()
-		imu.Status.AbortRequested = false
-		imu.Status.AbortReason = ""
-		imu.Status.ErrorMsg = ""
-		imu.Status.StartedAt = util.Now()
-		if len(imu.Status.Engines) > 0 {
-			// Re-enter relocation so already-relocated engines and planned replica
-			// detachment are reconciled from the persisted plan.
-			imu.Status.State = longhorn.InstanceManagerUpgradeStateRelocatingEngines
-		} else {
-			imu.Status.State = longhorn.InstanceManagerUpgradeStatePending
+		if !resumed {
+			imu = imu.DeepCopy()
+			imu.Status.AbortRequested = false
+			if !unsupported {
+				// An unsupported re-check keeps its reason and error until reconcilePending
+				// runs the checks again. If the control status write is lost, the reason
+				// identifies this attempt as a re-check rather than a retry.
+				imu.Status.AbortReason = ""
+				imu.Status.ErrorMsg = ""
+			}
+			imu.Status.StartedAt = util.Now()
+			if len(imu.Status.Engines) > 0 {
+				// Re-enter relocation so already-relocated engines and planned replica
+				// detachment are reconciled from the persisted plan.
+				imu.Status.State = longhorn.InstanceManagerUpgradeStateRelocatingEngines
+			} else {
+				imu.Status.State = longhorn.InstanceManagerUpgradeStatePending
+			}
+			if _, err := c.ds.UpdateInstanceManagerUpgradeStatus(imu); err != nil {
+				return false, errors.Wrapf(err, "failed to resume IMU %v for node %v", imu.Name, nodeID)
+			}
 		}
-		if _, err := c.ds.UpdateInstanceManagerUpgradeStatus(imu); err != nil {
-			return false, errors.Wrapf(err, "failed to resume IMU %v for node %v", imu.Name, nodeID)
+		if !unsupported && shouldIncrementNodeRetryCount(imu, info) {
+			// Add this attempt once, so a repeated lost write cannot count it twice.
+			info.RetryCount++
+			imuc.Status.Nodes[nodeID] = info
 		}
-
-		info.RetryCount++
-		imuc.Status.Nodes[nodeID] = info
 		if err := c.startNodeInProgress(imuc, nodeID, imu.Name); err != nil {
 			return false, err
 		}
 
-		log.Warnf("Retrying node %v upgrade with IMU %v (retry %d/%d)", nodeID, imu.Name, info.RetryCount, imucMaxNodeRetries)
+		switch {
+		case resumed:
+			log.Warnf("Node %v is failed but IMU %v is already %v, marking the node in-progress", nodeID, imu.Name, imu.Status.State)
+		case unsupported:
+			log.Infof("Rechecking node %v upgrade requirements with IMU %v", nodeID, imu.Name)
+		default:
+			log.Warnf("Retrying node %v upgrade with IMU %v (retry %d/%d)", nodeID, imu.Name, info.RetryCount, imucMaxNodeRetries)
+		}
 		return true, nil
 	}
 
+	if !earliestRecheck.IsZero() {
+		// No event fires when the blocking volume is removed, so requeue for the
+		// next re-check ourselves.
+		c.queue.AddAfter(c.namespace+"/"+imuc.Name, time.Until(earliestRecheck))
+	}
 	return false, nil
+}
+
+// shouldIncrementNodeRetryCount reports whether this attempt should increase
+// NodeUpgradeInfo.RetryCount. Unsupported rechecks and attempts at the limit do
+// not count, and neither does any state a resume cannot produce.
+func shouldIncrementNodeRetryCount(imu *longhorn.InstanceManagerUpgrade, info longhorn.NodeUpgradeInfo) bool {
+	if info.RetryCount >= imucMaxNodeRetries {
+		return false
+	}
+	if imu.Status.AbortReason == instanceManagerUpgradeAbortReasonUnsupported {
+		return false
+	}
+	return imu.Status.State == longhorn.InstanceManagerUpgradeStatePending ||
+		imu.Status.State == longhorn.InstanceManagerUpgradeStateRelocatingEngines
+}
+
+// unsupportedRecheckTime returns when the node is next due for a re-check. If
+// CompletedAt cannot be parsed, it returns the zero time so the node is
+// re-checked immediately instead of being skipped forever.
+func unsupportedRecheckTime(info longhorn.NodeUpgradeInfo) time.Time {
+	completedAt, err := util.ParseTime(info.CompletedAt)
+	if err != nil {
+		return time.Time{}
+	}
+	return completedAt.Add(imucUnsupportedRecheckInterval)
 }
 
 // hasPendingV2VolumeExpansionInRetainedPlan reports whether resuming an IMU's
