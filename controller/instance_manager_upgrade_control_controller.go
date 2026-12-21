@@ -535,7 +535,7 @@ func (c *InstanceManagerUpgradeControlController) retryFailedNode(imuc *longhorn
 		case resumed:
 			log.Warnf("Node %v is failed but IMU %v is already %v, marking the node in-progress", nodeID, imu.Name, imu.Status.State)
 		case unsupported:
-			log.Infof("Rechecking node %v upgrade requirements with IMU %v", nodeID, imu.Name)
+			log.Debugf("Rechecking node %v upgrade requirements with IMU %v", nodeID, imu.Name)
 		default:
 			log.Warnf("Retrying node %v upgrade with IMU %v (retry %d/%d)", nodeID, imu.Name, info.RetryCount, imucMaxNodeRetries)
 		}
