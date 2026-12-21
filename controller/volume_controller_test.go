@@ -3936,7 +3936,7 @@ func (s *TestSuite) TestProcessMigrationV2CreatesMigrationEngineFrontend(c *C) {
 		currentEngineFrontend.Name: currentEngineFrontend,
 	}
 
-	err = vc.processMigration(v, es, rs, efs)
+	_, err = vc.processMigration(v, es, rs, efs)
 	c.Assert(err, IsNil)
 	c.Assert(v.Status.CurrentMigrationNodeID, Equals, TestNode2)
 
@@ -4005,14 +4005,147 @@ func (s *TestSuite) TestProcessMigrationV2RollbackCleanupRemovesExtraEngineFront
 		extraEngineFrontend.Name:   extraEngineFrontend,
 	}
 
-	err = vc.processMigration(v, es, rs, efs)
+	waiting, err := vc.processMigration(v, es, rs, efs)
 	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, true)
+	waiting, err = vc.processMigration(v, es, rs, efs)
+	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, false)
 	c.Assert(v.Status.CurrentMigrationNodeID, Equals, "")
 	c.Assert(efs[currentEngineFrontend.Name], NotNil)
 	c.Assert(efs[extraEngineFrontend.Name], IsNil)
 
 	_, err = lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Get(context.TODO(), extraEngineFrontend.Name, metav1.GetOptions{})
 	c.Assert(err, NotNil)
+}
+
+// The extra engine must stay untouched until its engine frontend is gone, otherwise the NVMe-oF target disappears under
+// a connected initiator. Ref: https://github.com/longhorn/longhorn/issues/14817
+func (s *TestSuite) TestMigrationV2DeletesExtraEngineFrontendBeforeExtraEngine(c *C) {
+	datastore.SkipListerCheck = true
+
+	// The volume is migrated from TestNode1 to TestNode2.
+	testCases := map[string]struct {
+		specNodeID      string // the node the volume ends up on
+		expectOldRemain bool
+	}{
+		"confirmation": {specNodeID: TestNode2, expectOldRemain: false},
+		"rollback":     {specNodeID: TestNode1, expectOldRemain: true},
+	}
+
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+		c.Assert(err, IsNil)
+		lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+		v := newVolume(TestVolumeName, 1)
+		v.Spec.DataEngine = longhorn.DataEngineTypeV2
+		v.Spec.Migratable = true
+		v.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+		v.Spec.NodeID = tc.specNodeID
+		v.Status.CurrentNodeID = TestNode1
+		v.Status.CurrentEngineNodeID = TestNode1
+		v.Status.CurrentImage = TestEngineImage
+		v.Status.CurrentMigrationNodeID = TestNode2
+
+		es := map[string]*longhorn.Engine{}
+		rs := map[string]*longhorn.Replica{}
+		efs := map[string]*longhorn.EngineFrontend{}
+		addInstances := func(nodeID, currentEngineName, currentEFName string) (*longhorn.Engine, *longhorn.EngineFrontend) {
+			e := newEngineForVolume(v)
+			e.Name = types.GenerateEngineNameForVolume(v.Name, currentEngineName)
+			e.Spec.Active = currentEngineName == ""
+			e.Spec.NodeID = nodeID
+			e.Spec.DesireState = longhorn.InstanceStateRunning
+			e, err := lhClient.LonghornV1beta2().Engines(TestNamespace).Create(context.TODO(), e, metav1.CreateOptions{})
+			c.Assert(err, IsNil)
+			c.Assert(lhInformers.Engines().Informer().GetIndexer().Add(e), IsNil)
+			es[e.Name] = e
+
+			ef := newEngineFrontendForVolume(v, e.Name, nodeID, currentEFName)
+			ef.Spec.DesireState = longhorn.InstanceStateRunning
+			ef.Status.CurrentState = longhorn.InstanceStateRunning
+			ef, err = lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Create(context.TODO(), ef, metav1.CreateOptions{})
+			c.Assert(err, IsNil)
+			c.Assert(lhInformers.EngineFrontends().Informer().GetIndexer().Add(ef), IsNil)
+			efs[ef.Name] = ef
+			return e, ef
+		}
+		oldEngine, oldEF := addInstances(TestNode1, "", "")
+		newEngine, newEF := addInstances(TestNode2, oldEngine.Name, oldEF.Name)
+		remainEngine, remainEF, extraEngine, extraEF := newEngine, newEF, oldEngine, oldEF
+		if tc.expectOldRemain {
+			remainEngine, remainEF, extraEngine, extraEF = oldEngine, oldEF, newEngine, newEF
+		}
+
+		// The first sync deletes the extra engine frontend only.
+		statusBefore := v.Status.DeepCopy()
+		waiting, err := vc.processMigration(v, es, rs, efs)
+		c.Assert(err, IsNil)
+		c.Assert(waiting, Equals, true)
+		_, err = lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Get(context.TODO(), extraEF.Name, metav1.GetOptions{})
+		c.Assert(apierrors.IsNotFound(err), Equals, true)
+
+		// The next syncs wait while the finalizer still holds the extra engine frontend.
+		now := metav1.Now()
+		extraEF.DeletionTimestamp = &now
+		efs[extraEF.Name] = extraEF
+		waiting, err = vc.processMigration(v, es, rs, efs)
+		c.Assert(err, IsNil)
+		c.Assert(waiting, Equals, true)
+		c.Assert(v.Status, DeepEquals, *statusBefore)
+		e, err := lhClient.LonghornV1beta2().Engines(TestNamespace).Get(context.TODO(), extraEngine.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(e.Spec.DesireState, Equals, longhorn.InstanceStateRunning)
+
+		// The extra engine is deleted once the extra engine frontend is gone.
+		delete(efs, extraEF.Name)
+		waiting, err = vc.processMigration(v, es, rs, efs)
+		c.Assert(err, IsNil)
+		c.Assert(waiting, Equals, false)
+		_, err = lhClient.LonghornV1beta2().Engines(TestNamespace).Get(context.TODO(), extraEngine.Name, metav1.GetOptions{})
+		c.Assert(apierrors.IsNotFound(err), Equals, true)
+		c.Assert(remainEngine.Spec.Active, Equals, true)
+		c.Assert(remainEF.Spec.Active, Equals, true)
+		c.Assert(v.Status.CurrentNodeID, Equals, tc.specNodeID)
+		c.Assert(v.Status.CurrentMigrationNodeID, Equals, "")
+	}
+}
+
+// A migration that is still running, or was never started, must not be affected.
+func (s *TestSuite) TestProcessMigrationV2KeepsEngineFrontendsOfOngoingMigration(c *C) {
+	vc := &VolumeController{baseController: newBaseController("test", logrus.StandardLogger())}
+
+	v := newVolume(TestVolumeName, 1)
+	v.Spec.DataEngine = longhorn.DataEngineTypeV2
+	v.Spec.Migratable = true
+	v.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+	v.Spec.NodeID = TestNode1
+	v.Status.CurrentNodeID = TestNode1
+
+	e := newEngineForVolume(v)
+	es := map[string]*longhorn.Engine{e.Name: e}
+	rs := map[string]*longhorn.Replica{}
+	oldEF := newEngineFrontendForVolume(v, e.Name, TestNode1, "")
+	efs := map[string]*longhorn.EngineFrontend{oldEF.Name: oldEF}
+	waiting, err := vc.processMigration(v, es, rs, efs)
+	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, false)
+
+	v.Spec.MigrationNodeID = TestNode2
+	v.Status.CurrentMigrationNodeID = TestNode2
+	newEF := newEngineFrontendForVolume(v, "e-1", TestNode2, oldEF.Name)
+	efs[newEF.Name] = newEF
+	waiting, err = vc.processMigration(v, es, rs, efs)
+	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, false)
+	c.Assert(efs, HasLen, 2)
 }
 
 func (s *TestSuite) TestShouldRejectEngineNodeMismatch(c *C) {
