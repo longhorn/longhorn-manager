@@ -668,7 +668,7 @@ func (c *VolumeController) syncVolume(key string) (err error) {
 		return err
 	}
 
-	if err := c.processMigration(volume, engines, replicas, engineFrontends); err != nil {
+	if waiting, err := c.processMigration(volume, engines, replicas, engineFrontends); err != nil || waiting {
 		return err
 	}
 
@@ -6571,13 +6571,57 @@ func (c *VolumeController) switchActiveReplicas(rs map[string]*longhorn.Replica,
 	}
 }
 
-func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*longhorn.Engine, rs map[string]*longhorn.Replica, efs map[string]*longhorn.EngineFrontend) (err error) {
+// cleanupMigrationEngineFrontends deletes the extra engine frontends of a v2 volume when its migration is confirmed or
+// rolled back, and returns true until they are gone. Deleting the extra engine first removes the NVMe-oF target under a
+// connected initiator, and the kernel then retries the connection until ctrl_loss_tmo.
+// Ref: https://github.com/longhorn/longhorn/issues/14817
+func (c *VolumeController) cleanupMigrationEngineFrontends(v *longhorn.Volume, efs map[string]*longhorn.EngineFrontend, log *logrus.Entry) (waiting bool, err error) {
+	if !types.IsDataEngineV2(v.Spec.DataEngine) || len(efs) < 2 {
+		return false, nil
+	}
+
+	for _, ef := range efs {
+		if ef.DeletionTimestamp != nil {
+			waiting = true
+		}
+	}
+	// Spec.NodeID is the target node after a confirmation and the source node after a rollback.
+	// v.Status.CurrentNodeID is not switched yet at this point.
+	nodeID := v.Spec.NodeID
+	if nodeID == "" {
+		nodeID = v.Status.CurrentNodeID
+	}
+	current, err := getEngineFrontendForNode(efs, nodeID)
+	if err != nil || current == nil {
+		return waiting, err
+	}
+
+	for _, ef := range efs {
+		if ef == current || ef.DeletionTimestamp != nil {
+			continue
+		}
+		ef.Spec.Active = false
+		ef.Spec.DesireState = longhorn.InstanceStateStopped
+		ef.Spec.NodeID = ""
+		if err := c.deleteEngineFrontend(ef, efs); err != nil {
+			return false, err
+		}
+		log.Infof("Removing extra engine frontend %v before the extra engine, the current engine frontend is %v", ef.Name, current.Name)
+		waiting = true
+	}
+	return waiting, nil
+}
+
+// processMigration returns waiting=true while the extra engine frontends of a finished migration are being removed. The
+// caller must stop the sync then: the volume status and the active engine are not switched yet, so the rest of the sync
+// would point the remaining engine frontend to the engine that is about to be deleted.
+func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*longhorn.Engine, rs map[string]*longhorn.Replica, efs map[string]*longhorn.EngineFrontend) (waiting bool, err error) {
 	defer func() {
 		err = errors.Wrapf(err, "failed to process migration for %v", v.Name)
 	}()
 
 	if !util.IsMigratableVolume(v) {
-		return nil
+		return false, nil
 	}
 
 	log := getLoggerForVolume(c.logger, v).WithField("migrationNodeID", v.Spec.MigrationNodeID)
@@ -6585,7 +6629,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 	// cannot process migrate when upgrading
 	if isV1VolumeUpgrading(v) {
 		log.Warn("Skip the migration processing since the volume is being upgraded")
-		return nil
+		return false, nil
 	}
 
 	if v.Spec.MigrationNodeID == "" {
@@ -6595,7 +6639,11 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		// The only time there should be more then one engines is when we are migrating. If there are more then one and
 		// we no longer have a MigrationNodeID set we can cleanup the extra engine.
 		if len(es) < 2 && len(efs) < 2 && v.Status.CurrentMigrationNodeID == "" {
-			return nil // There is nothing to do.
+			return false, nil // There is nothing to do.
+		}
+
+		if waiting, err := c.cleanupMigrationEngineFrontends(v, efs, log); err != nil || waiting {
+			return waiting, err
 		}
 
 		// The volume is no longer attached or should no longer be attached. We will clean up the migration below by
@@ -6625,7 +6673,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		currentEngine, extras, err := datastore.GetNewCurrentEngineAndExtras(v, es)
 		if err != nil {
 			log.WithError(err).Warn("Failed to finalize the migration")
-			return nil
+			return false, nil
 		}
 		// The cleanup can be done only after the new current engine is found.
 		for i := range extras {
@@ -6639,7 +6687,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 					e.Spec.NodeID = ""
 				}
 				if err := c.deleteEngine(e, es); err != nil {
-					return err
+					return false, err
 				}
 				log.Infof("Removing extra engine %v after switching the current engine to %v", e.Name, currentEngine.Name)
 			}
@@ -6653,22 +6701,11 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 			// v.Status.CurrentNodeID was already switched to the migration
 			// node above, so GetNewCurrentEngineFrontendAndExtras correctly
 			// picks the migration EF on the new node as the current one.
-			currentEngineFrontend, extraEngineFrontends, err := datastore.GetNewCurrentEngineFrontendAndExtras(v, efs)
+			// The extra EFs are already gone, see cleanupMigrationEngineFrontends.
+			currentEngineFrontend, _, err := datastore.GetNewCurrentEngineFrontendAndExtras(v, efs)
 			if err != nil {
 				log.WithError(err).Warn("Failed to finalize the migration engine frontend state")
 			} else {
-				for i := range extraEngineFrontends {
-					ef := extraEngineFrontends[i]
-					if ef.DeletionTimestamp == nil {
-						ef.Spec.Active = false
-						ef.Spec.DesireState = longhorn.InstanceStateStopped
-						ef.Spec.NodeID = ""
-						if err := c.deleteEngineFrontend(ef, efs); err != nil {
-							return err
-						}
-						log.Infof("Removing extra engine frontend %v after switching the current engine frontend to %v", ef.Name, currentEngineFrontend.Name)
-					}
-				}
 				currentEngineFrontend.Spec.Active = true
 			}
 		}
@@ -6688,17 +6725,17 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		// migration rollback or confirmation finished
 		v.Status.CurrentMigrationNodeID = ""
 
-		return nil
+		return false, nil
 	}
 
 	// Only enter the migration flow when the volume is attached and running. Otherwise, the volume attachment
 	// controller will detach the volume soon and not reattach it until we resolve the migration above.
 	if v.Spec.NodeID == "" || v.Status.CurrentNodeID == "" || len(es) == 0 {
-		return nil
+		return false, nil
 	}
 	if v.Status.Robustness != longhorn.VolumeRobustnessDegraded && v.Status.Robustness != longhorn.VolumeRobustnessHealthy {
 		log.Warnf("Skip the migration processing since the volume current robustness is %v", v.Status.Robustness)
-		return nil
+		return false, nil
 	}
 
 	// init the volume migration
@@ -6765,13 +6802,13 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 
 	currentEngine, extras, err := datastore.PickAndPromoteCurrentEngine(v, es)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if currentEngine.Status.CurrentState != longhorn.InstanceStateRunning {
 		revertRequired = true
 		log.Warnf("Need to revert the migration since the current engine %v is state %v", currentEngine.Name, currentEngine.Status.CurrentState)
-		return nil
+		return false, nil
 	}
 
 	var availableEngines int
@@ -6798,13 +6835,13 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		revertRequired = true
 		log.Warnf("Unexpected state for migration, current engine count %v has invalid migration engine %v",
 			len(es), invalidMigrationEngine)
-		return nil
+		return false, nil
 	}
 
 	if migrationEngine == nil {
 		migrationEngine, err = c.createEngine(v, currentEngine.Name)
 		if err != nil {
-			return err
+			return false, err
 		}
 		es[migrationEngine.Name] = migrationEngine
 	}
@@ -6814,23 +6851,23 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 	var migrationEngineFrontend *longhorn.EngineFrontend
 	if types.IsDataEngineV2(v.Spec.DataEngine) {
 		if migrationEngineFrontend, err = getEngineFrontendForNode(efs, v.Spec.MigrationNodeID); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	ready := false
 	if ready, revertRequired, err = c.prepareReplicasAndEngineForTargetNode(v, v.Spec.MigrationNodeID, currentEngine, migrationEngine, migrationEngineFrontend, rs); err != nil {
-		return err
+		return false, err
 	}
 	if !ready || revertRequired {
-		return nil
+		return false, nil
 	}
 
 	if types.IsDataEngineV2(v.Spec.DataEngine) {
 		if migrationEngineFrontend == nil {
 			currentEngineFrontend, err := pickCurrentEngineFrontend(v, efs)
 			if err != nil {
-				return err
+				return false, err
 			}
 			currentEngineFrontendName := ""
 			if currentEngineFrontend != nil {
@@ -6838,7 +6875,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 			}
 			migrationEngineFrontend, err = c.createEngineFrontend(v, migrationEngine, currentEngineFrontendName, migrationEngine.Name, v.Spec.MigrationNodeID)
 			if err != nil {
-				return err
+				return false, err
 			}
 			efs[migrationEngineFrontend.Name] = migrationEngineFrontend
 		}
@@ -6865,12 +6902,12 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 					migrationEngineFrontend.Status.TargetPort != migrationEngineFrontend.Spec.TargetPort)) {
 			log.WithField("migrationEngineFrontend", migrationEngineFrontend.Name).
 				Info("Volume migration engine frontend is not ready yet")
-			return nil
+			return false, nil
 		}
 	}
 
 	log.Info("Volume migration engine is ready")
-	return nil
+	return false, nil
 }
 
 func (c *VolumeController) processEngineSwitchover(v *longhorn.Volume, es map[string]*longhorn.Engine, rs map[string]*longhorn.Replica, efs map[string]*longhorn.EngineFrontend) (err error) {
