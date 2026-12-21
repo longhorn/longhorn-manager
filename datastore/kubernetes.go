@@ -498,14 +498,18 @@ func (s *DataStore) CreateDaemonSet(daemonSet *appsv1.DaemonSet) (*appsv1.Daemon
 	return s.kubeClient.AppsV1().DaemonSets(s.namespace).Create(context.TODO(), daemonSet, metav1.CreateOptions{})
 }
 
-// GetDaemonSet gets the DaemonSet for the given name and namespace
+// GetDaemonSet gets a copy of the DaemonSet for the given name and namespace
 func (s *DataStore) GetDaemonSet(name string) (*appsv1.DaemonSet, error) {
-	return s.daemonSetLister.DaemonSets(s.namespace).Get(name)
+	resultRO, err := s.daemonSetLister.DaemonSets(s.namespace).Get(name)
+	if err != nil {
+		return nil, err
+	}
+	return resultRO.DeepCopy(), nil
 }
 
-// ListDaemonSet gets a list of all DaemonSet for the given namespace
+// ListDaemonSet gets a copy of all DaemonSets for the given namespace
 func (s *DataStore) ListDaemonSet() ([]*appsv1.DaemonSet, error) {
-	return s.daemonSetLister.DaemonSets(s.namespace).List(labels.Everything())
+	return s.listDaemonSetsBySelector(labels.Everything())
 }
 
 func (s *DataStore) ListDaemonSetWithLabels(labels map[string]string) ([]*appsv1.DaemonSet, error) {
@@ -513,7 +517,19 @@ func (s *DataStore) ListDaemonSetWithLabels(labels map[string]string) ([]*appsv1
 	if err != nil {
 		return nil, err
 	}
-	return s.daemonSetLister.DaemonSets(s.namespace).List(selector)
+	return s.listDaemonSetsBySelector(selector)
+}
+
+func (s *DataStore) listDaemonSetsBySelector(selector labels.Selector) ([]*appsv1.DaemonSet, error) {
+	daemonSetsRO, err := s.daemonSetLister.DaemonSets(s.namespace).List(selector)
+	if err != nil {
+		return nil, err
+	}
+	daemonSets := make([]*appsv1.DaemonSet, len(daemonSetsRO))
+	for i, daemonSetRO := range daemonSetsRO {
+		daemonSets[i] = daemonSetRO.DeepCopy()
+	}
+	return daemonSets, nil
 }
 
 // UpdateDaemonSet updates the DaemonSet for the given DaemonSet object and namespace
@@ -533,14 +549,18 @@ func (s *DataStore) CreateDeployment(obj *appsv1.Deployment) (*appsv1.Deployment
 	return s.kubeClient.AppsV1().Deployments(s.namespace).Create(context.TODO(), obj, metav1.CreateOptions{})
 }
 
-// GetDeployment gets the Deployment for the given name and namespace
+// GetDeployment gets a copy of the Deployment for the given name and namespace
 func (s *DataStore) GetDeployment(name string) (*appsv1.Deployment, error) {
-	return s.deploymentLister.Deployments(s.namespace).Get(name)
+	resultRO, err := s.deploymentLister.Deployments(s.namespace).Get(name)
+	if err != nil {
+		return nil, err
+	}
+	return resultRO.DeepCopy(), nil
 }
 
-// ListDeployment gets a list of all Deployment for the given namespace
+// ListDeployment gets a copy of all Deployments for the given namespace
 func (s *DataStore) ListDeployment() ([]*appsv1.Deployment, error) {
-	return s.deploymentLister.Deployments(s.namespace).List(labels.Everything())
+	return s.listDeploymentsBySelector(labels.Everything())
 }
 
 func (s *DataStore) ListDeploymentWithLabels(labels map[string]string) ([]*appsv1.Deployment, error) {
@@ -548,7 +568,19 @@ func (s *DataStore) ListDeploymentWithLabels(labels map[string]string) ([]*appsv
 	if err != nil {
 		return nil, err
 	}
-	return s.deploymentLister.Deployments(s.namespace).List(selector)
+	return s.listDeploymentsBySelector(selector)
+}
+
+func (s *DataStore) listDeploymentsBySelector(selector labels.Selector) ([]*appsv1.Deployment, error) {
+	deploymentsRO, err := s.deploymentLister.Deployments(s.namespace).List(selector)
+	if err != nil {
+		return nil, err
+	}
+	deployments := make([]*appsv1.Deployment, len(deploymentsRO))
+	for i, deploymentRO := range deploymentsRO {
+		deployments[i] = deploymentRO.DeepCopy()
+	}
+	return deployments, nil
 }
 
 // UpdateDeployment updates Deployment for the given Deployment object and namespace
