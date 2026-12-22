@@ -43,6 +43,11 @@ const (
 	// to the new instance manager.
 	MinProxyAPIVersionForBackupSignAcceptEncoding = 8
 
+	// MinProxyAPIVersionForBackupEncryption is the minimum proxy API version whose backup env
+	// allowlist accepts the request-scoped backup encryption entries. Older proxies reject the
+	// whole request, so encrypted backups wait until engines move to the new instance manager.
+	MinProxyAPIVersionForBackupEncryption = 9
+
 	DefaultEnginePortCount = 1
 
 	DefaultReplicaPortCountV1 = 10

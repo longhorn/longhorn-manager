@@ -57,6 +57,9 @@ type BackupVolumeStatusApplyConfiguration struct {
 	LinkedCloneSourceSnapshot *string `json:"linkedCloneSourceSnapshot,omitempty"`
 	// The last time that the backup volume was synced into the cluster.
 	LastSyncedAt *v1.Time `json:"lastSyncedAt,omitempty"`
+	// The Secret name recorded in volume.cfg for this backup chain.
+	// Empty means the chain is unencrypted.
+	BackupEncryptionSecret *string `json:"backupEncryptionSecret,omitempty"`
 }
 
 // BackupVolumeStatusApplyConfiguration constructs a declarative configuration of the BackupVolumeStatus type for use with
@@ -194,5 +197,13 @@ func (b *BackupVolumeStatusApplyConfiguration) WithLinkedCloneSourceSnapshot(val
 // If called multiple times, the LastSyncedAt field is set to the value of the last call.
 func (b *BackupVolumeStatusApplyConfiguration) WithLastSyncedAt(value v1.Time) *BackupVolumeStatusApplyConfiguration {
 	b.LastSyncedAt = &value
+	return b
+}
+
+// WithBackupEncryptionSecret sets the BackupEncryptionSecret field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BackupEncryptionSecret field is set to the value of the last call.
+func (b *BackupVolumeStatusApplyConfiguration) WithBackupEncryptionSecret(value string) *BackupVolumeStatusApplyConfiguration {
+	b.BackupEncryptionSecret = &value
 	return b
 }

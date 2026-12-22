@@ -11,6 +11,8 @@ type BackupVolume struct {
 
 	BackingImageName string `json:"backingImageName,omitempty" yaml:"backing_image_name,omitempty"`
 
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty" yaml:"backup_encryption_secret,omitempty"`
+
 	BackupTargetName string `json:"backupTargetName,omitempty" yaml:"backup_target_name,omitempty"`
 
 	Created string `json:"created,omitempty" yaml:"created,omitempty"`
