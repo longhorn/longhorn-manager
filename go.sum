@@ -2,6 +2,8 @@ github.com/0xPolygon/polygon-edge v1.3.3 h1:uk59QLnEGijKdK0dUbBl4/yh5xnUBbLRS/am
 github.com/0xPolygon/polygon-edge v1.3.3/go.mod h1:c3kqmV9xWHTQD8jRCvsYEkcIdMeeKIEkZ0xSkj4H2Gk=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c h1:udKWzYgxTojEKWjV8V+WSxDXJ4NFATAsZjh8iIbsQIg=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c/go.mod h1:xomTg63KZ2rFqZQzSB4Vz2SUXa1BpHTVz9L5PTmPC4E=
+github.com/COLDTURNIP/longhorn-instance-manager v0.0.0-20261224043745-c85ae5e67640 h1:RBTtQcn8mYPwky2NhSccJGnFTkNrGv4YZhrwHBGD5V0=
+github.com/COLDTURNIP/longhorn-instance-manager v0.0.0-20261224043745-c85ae5e67640/go.mod h1:pThYu1NCtEWVKRnmpOeuOwtguNqS9f6N5qYwA2FLqA0=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=
 github.com/RoaringBitmap/roaring v1.9.4 h1:yhEIoH4YezLYT04s1nHehNO64EKFTop/wBhxv2QzDdQ=
@@ -174,8 +176,6 @@ github.com/longhorn/go-spdk-helper v0.16.0 h1:hWlN27bqWHFlNbdqEHrb3ELgQsgTnHxZsY
 github.com/longhorn/go-spdk-helper v0.16.0/go.mod h1:HQPpkGqM+akYI8z7GNRBgrNwVVwrRx9xnuF12p4Uw9I=
 github.com/longhorn/longhorn-engine v1.14.0-dev-20261213.0.20261223000932-df10bb76958c h1:PXsGi1lnqIoUgev9OCa0H0frz1ojS79Ljw+1NrFobMM=
 github.com/longhorn/longhorn-engine v1.14.0-dev-20261213.0.20261223000932-df10bb76958c/go.mod h1:SxtU0wT7aPFUcfgCHDBfUUX1mGPXG45WRkXUZLDG9f4=
-github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261213.0.20261224014254-411b4f11da6e h1:PchHCn8FjfxKRUxVHQKKFrVcvQDOe80+MBGPpdKvQ4A=
-github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261213.0.20261224014254-411b4f11da6e/go.mod h1:pThYu1NCtEWVKRnmpOeuOwtguNqS9f6N5qYwA2FLqA0=
 github.com/longhorn/longhorn-share-manager v1.13.0-rc2 h1:Itz5C+srwGJn3DiLJ/CEDoh4rhfnTQ+TEb9ovhRLiCs=
 github.com/longhorn/longhorn-share-manager v1.13.0-rc2/go.mod h1:puc8OIzvERoJiOCQ1+ZpwLHMhRg7+fw06GGUr27W8I0=
 github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261213.0.20261223000908-27b8fd6952ec h1:yjLfnZguHzg3//0TPcVyAGNTBZ+8nsSJKPhXhjNLvnE=
