@@ -446,3 +446,65 @@ func TestValidateExpansionSizeV2EncryptedHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateVolumeNameWithoutReplicaName(t *testing.T) {
+	testCases := map[string]struct {
+		name       string
+		dataEngine longhorn.DataEngineType
+		wantErr    bool
+	}{
+		"v2 dynamically provisioned":         {"pvc-0b7c5c0e-4a43-4c41-9b0b-3f0f7f9d3a11", longhorn.DataEngineTypeV2, false},
+		"v2 plain name":                      {"vol", longhorn.DataEngineTypeV2, false},
+		"v2 engine-like name":                {"vol-e-0", longhorn.DataEngineTypeV2, false},
+		"v2 non-hexadecimal ID":              {"vol-r-database", longhorn.DataEngineTypeV2, false},
+		"v2 longer ID":                       {"vol-r-111111112", longhorn.DataEngineTypeV2, false},
+		"v2 replica name":                    {"vol-r-1a2b3c4d", longhorn.DataEngineTypeV2, true},
+		"v2 replica name with a suffix":      {"vol-r-1a2b3c4d-copy", longhorn.DataEngineTypeV2, true},
+		"v2 replica name with a snap suffix": {"vol-r-1a2b3c4d-snap-foo", longhorn.DataEngineTypeV2, true},
+		"v2 generated replica name":          {types.GenerateReplicaNameForVolume("vol"), longhorn.DataEngineTypeV2, true},
+		"v1 replica name with a suffix":      {"vol-r-1a2b3c4d-copy", longhorn.DataEngineTypeV1, false},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			volume := &longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name},
+				Spec:       longhorn.VolumeSpec{DataEngine: tc.dataEngine},
+			}
+			err := validateVolumeNameWithoutReplicaName(volume)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateVolumeNameWithoutReplicaName(%q) error = %v, wantErr %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// The name is checked at creation only, so that an existing volume with such a name can still be updated.
+func TestReplicaNameInVolumeNameIsRejectedAtCreationOnly(t *testing.T) {
+	v := &volumeValidator{ds: newLinkedCloneTestDataStore(t, nil, nil)}
+	volume := &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: "vol-r-1a2b3c4d-copy", Namespace: linkedCloneTestNamespace},
+		Spec: longhorn.VolumeSpec{
+			Size:                        1 << 30,
+			NumberOfReplicas:            1,
+			AccessMode:                  longhorn.AccessModeReadWriteMany,
+			DataLocality:                longhorn.DataLocalityDisabled,
+			ReplicaAutoBalance:          longhorn.ReplicaAutoBalanceIgnored,
+			ReplicaSoftAntiAffinity:     longhorn.ReplicaSoftAntiAffinityDefault,
+			ReplicaZoneSoftAntiAffinity: longhorn.ReplicaZoneSoftAntiAffinityDefault,
+			ReplicaDiskSoftAntiAffinity: longhorn.ReplicaDiskSoftAntiAffinityDefault,
+			OfflineRebuilding:           longhorn.VolumeOfflineRebuildingIgnored,
+		},
+	}
+	volume.Spec.DataEngine = longhorn.DataEngineTypeV2
+	volume.Spec.UnmapMarkSnapChainRemoved = longhorn.UnmapMarkSnapChainRemovedDisabled
+	volume.Spec.BackupBlockSize = types.BackupBlockSize2Mi
+	volume.Spec.SnapshotMaxCount = types.MaxSnapshotNum
+	volume.Spec.BackupTargetName = types.DefaultBackupTargetName
+
+	err := v.Create(nil, volume)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot contain a replica name")
+
+	require.NoError(t, v.Update(nil, volume, volume.DeepCopy()))
+}
