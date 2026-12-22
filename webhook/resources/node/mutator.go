@@ -44,15 +44,19 @@ func (n *nodeMutator) Resource() admission.Resource {
 }
 
 func (n *nodeMutator) Create(request *admission.Request, newObj runtime.Object) (admission.PatchOps, error) {
-	return mutate(newObj)
+	return mutate(nil, newObj)
 }
 
 func (n *nodeMutator) Update(request *admission.Request, oldObj runtime.Object, newObj runtime.Object) (admission.PatchOps, error) {
-	return mutate(newObj)
+	oldNode, ok := oldObj.(*longhorn.Node)
+	if !ok {
+		return nil, werror.NewInvalidError(fmt.Sprintf("%v is not a *longhorn.Node", oldObj), "")
+	}
+	return mutate(oldNode.Spec.Disks, newObj)
 }
 
 // mutate contains functionality shared by Create and Update.
-func mutate(newObj runtime.Object) (admission.PatchOps, error) {
+func mutate(oldDisks map[string]longhorn.DiskSpec, newObj runtime.Object) (admission.PatchOps, error) {
 	node, ok := newObj.(*longhorn.Node)
 	if !ok {
 		return nil, werror.NewInvalidError(fmt.Sprintf("%v is not a *longhorn.Node", newObj), "")
@@ -108,7 +112,11 @@ func mutate(newObj runtime.Object) (admission.PatchOps, error) {
 			// has no key in the stored object and a replace would be rejected
 			// when the patch is applied.
 			if disk.ProvisioningMode == "" && disk.Type == longhorn.DiskTypeLVM {
-				patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/disks/%s/provisioningMode", "value": "%s"}`, name, types.DefaultLocalDataEngineProvisioningMode))
+				mode := oldDisks[name].ProvisioningMode
+				if mode == "" {
+					mode = types.DefaultLocalDataEngineProvisioningMode
+				}
+				patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/disks/%s/provisioningMode", "value": "%s"}`, name, mode))
 			}
 		}
 	}
