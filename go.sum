@@ -166,8 +166,8 @@ github.com/longhorn/backupstore v0.0.0-20261222033042-beceb3f441c6 h1:Emv3x/PBOQ
 github.com/longhorn/backupstore v0.0.0-20261222033042-beceb3f441c6/go.mod h1:I8CXacJVwNycQ2D76dZ/hRQT6DwTYrIjQNPrtu8PQQw=
 github.com/longhorn/beszel v0.16.2-0.20261218121543-28940293236f h1:T6N/ciyJrmTWy3ckuHbWxUe1EdlMu15dE7mHTTof2TI=
 github.com/longhorn/beszel v0.16.2-0.20261218121543-28940293236f/go.mod h1:P9uR1mh+JQLNH7c6yelKo1OyiqozntKZszL29AZh5F8=
-github.com/longhorn/go-common-libs v0.0.0-20261218042725-9a348eac49b2 h1:Vl5qnWC7NzvzYdx6qwxMbKjHmYuUAFHhilQUvO75neE=
-github.com/longhorn/go-common-libs v0.0.0-20261218042725-9a348eac49b2/go.mod h1:s/eaXTTSu/6dAQrYFwubdaJOhHPpQzbrm/w0eEYybwM=
+github.com/longhorn/go-common-libs v0.0.0-20261224064213-9cf5eb2c566d h1:A7HQnXgebG8BREz4UsinaSrtdBJXnZBVu3iWl9ZeO0E=
+github.com/longhorn/go-common-libs v0.0.0-20261224064213-9cf5eb2c566d/go.mod h1:NHPPnbEMlVjeyStTDSgEJCYnFkKfCpAVVziglfaPtmM=
 github.com/longhorn/go-iscsi-helper v0.0.0-20261218113708-8bd21c5ba9c6 h1:igYzLTAjMa1M8A1YcCxkwHK3F6yQPo5hI4FVlk60PN8=
 github.com/longhorn/go-iscsi-helper v0.0.0-20261218113708-8bd21c5ba9c6/go.mod h1:AdYE/1wu7p1FuKUw+TeC4na3IwbSAB1gf5OphdWalUs=
 github.com/longhorn/go-spdk-helper v0.16.0 h1:hWlN27bqWHFlNbdqEHrb3ELgQsgTnHxZsYyo4ClroWw=

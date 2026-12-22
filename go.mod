@@ -68,7 +68,7 @@ require (
 	github.com/kubernetes-csi/csi-lib-utils v0.25.0
 	github.com/longhorn/backing-image-manager v1.12.0-dev-20260503
 	github.com/longhorn/backupstore v0.0.0-20261222033042-beceb3f441c6
-	github.com/longhorn/go-common-libs v0.0.0-20261218042725-9a348eac49b2
+	github.com/longhorn/go-common-libs v0.0.0-20261224064213-9cf5eb2c566d
 	github.com/longhorn/go-iscsi-helper v0.0.0-20261218113708-8bd21c5ba9c6
 	github.com/longhorn/go-spdk-helper v0.16.0
 	github.com/longhorn/longhorn-engine v1.14.0-dev-20261213.0.20261223000932-df10bb76958c
