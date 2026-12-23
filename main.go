@@ -11,8 +11,11 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
 
+	"k8s.io/klog/v2"
+
 	"github.com/longhorn/longhorn-manager/app"
 	"github.com/longhorn/longhorn-manager/meta"
+	"github.com/longhorn/longhorn-manager/util"
 )
 
 // Keep the main goroutine on the main thread so no other goroutine can be
@@ -45,6 +48,9 @@ func main() {
 			if cmd.Bool("log-json") {
 				logrus.SetFormatter(&logrus.JSONFormatter{})
 			}
+			// Route klog (used by client-go) through logrus, so its output
+			// follows the same formatter and level.
+			klog.SetLogger(util.NewLogrusLogger(logrus.StandardLogger()))
 			return ctx, nil
 		},
 		Flags: []cli.Flag{

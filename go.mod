@@ -59,6 +59,7 @@ require (
 	github.com/container-storage-interface/spec v1.14.0
 	github.com/docker/go-connections v0.8.2
 	github.com/go-co-op/gocron/v2 v2.23.2
+	github.com/go-logr/logr v1.4.4
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/handlers v1.5.2
 	github.com/gorilla/mux v1.8.1
@@ -102,6 +103,7 @@ require (
 	k8s.io/apimachinery v0.37.3
 	k8s.io/cli-runtime v0.37.3
 	k8s.io/client-go v0.37.3
+	k8s.io/klog/v2 v2.140.0
 	k8s.io/kubernetes v1.37.3
 	k8s.io/metrics v0.37.3
 	k8s.io/mount-utils v0.37.3
@@ -139,7 +141,6 @@ require (
 	github.com/gammazero/workerpool v1.3.0 // indirect
 	github.com/getsentry/sentry-go v0.46.0 // indirect
 	github.com/gliderlabs/ssh v0.3.8 // indirect
-	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/go-openapi/jsonpointer v1.0.0 // indirect
 	github.com/go-openapi/jsonreference v1.0.1 // indirect
@@ -218,7 +219,6 @@ require (
 	k8s.io/component-base v0.37.3 // indirect
 	k8s.io/component-helpers v0.33.0 // indirect
 	k8s.io/controller-manager v0.33.0 // indirect
-	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-aggregator v0.37.2 // indirect
 	k8s.io/kube-openapi v0.0.0-20260821135717-be32def86098 // indirect
 	k8s.io/kubelet v0.0.0 // indirect
