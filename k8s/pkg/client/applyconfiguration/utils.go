@@ -286,6 +286,10 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &longhornv1beta2.VolumeHookPolicyRefApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("VolumeHookPolicySpec"):
 		return &longhornv1beta2.VolumeHookPolicySpecApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("VolumeReservation"):
+		return &longhornv1beta2.VolumeReservationApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("VolumeReservationRegistrant"):
+		return &longhornv1beta2.VolumeReservationRegistrantApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("VolumeSpec"):
 		return &longhornv1beta2.VolumeSpecApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("VolumeStatus"):
