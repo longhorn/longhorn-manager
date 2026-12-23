@@ -648,7 +648,7 @@ func TestCollectDiskDataKeepsUnknownReplicaDataStoresOfBlockDisk(t *testing.T) {
 	assert := require.New(t)
 
 	m := newTestDiskMonitor(t, getReadyBlockDiskConfig,
-		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
+		func(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDriver string, provisioningMode longhorn.ProvisioningMode, client *DiskServiceClient, ds *datastore.DataStore) (*util.DiskConfig, error) {
 			return nil, errors.New("unexpected disk config generation")
 		},
 	)
