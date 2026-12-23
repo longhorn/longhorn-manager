@@ -508,3 +508,76 @@ func TestReplicaNameInVolumeNameIsRejectedAtCreationOnly(t *testing.T) {
 
 	require.NoError(t, v.Update(nil, volume, volume.DeepCopy()))
 }
+
+// TestValidateEncryptedVolMigrationEngineImage covers the CLI API version check that starts a migration of an encrypted volume.
+// The check is about the engine image of a V1 volume. A V2 volume has no engine image, so it must not be rejected for it,
+// with or without the label of the extended LUKS2 header (longhorn/longhorn#14812).
+// The datastore is nil: a V2 volume must return before it reads anything.
+func TestValidateEncryptedVolMigrationEngineImage(t *testing.T) {
+	vol := func(dataEngine longhorn.DataEngineType, encrypted bool, migrationNodeID string) *longhorn.Volume {
+		return &longhorn.Volume{
+			Spec: longhorn.VolumeSpec{
+				DataEngine:      dataEngine,
+				Encrypted:       encrypted,
+				MigrationNodeID: migrationNodeID,
+			},
+		}
+	}
+	withLuksLabel := func(v *longhorn.Volume) *longhorn.Volume {
+		v.Labels = map[string]string{types.LonghornLabelV2EncryptedVolumeWithLuksHeader: longhorn.TrueValue}
+		return v
+	}
+
+	testCases := []struct {
+		name     string
+		oldVol   *longhorn.Volume
+		newVol   *longhorn.Volume
+		errMatch string
+	}{
+		{
+			name:   "v2 encrypted volume can start a migration",
+			oldVol: withLuksLabel(vol(longhorn.DataEngineTypeV2, true, "")),
+			newVol: withLuksLabel(vol(longhorn.DataEngineTypeV2, true, "node-2")),
+		},
+		{
+			name:   "v2 encrypted volume created before the luks header label can start a migration",
+			oldVol: vol(longhorn.DataEngineTypeV2, true, ""),
+			newVol: vol(longhorn.DataEngineTypeV2, true, "node-2"),
+		},
+		{
+			name:     "v1 encrypted volume without an engine image is still checked",
+			oldVol:   vol(longhorn.DataEngineTypeV1, true, ""),
+			newVol:   vol(longhorn.DataEngineTypeV1, true, "node-2"),
+			errMatch: "empty image name",
+		},
+		{
+			name:     "volume with an unset data engine is v1 and still checked",
+			oldVol:   vol("", true, ""),
+			newVol:   vol("", true, "node-2"),
+			errMatch: "empty image name",
+		},
+		{
+			name:   "v1 volume that is not encrypted is not checked",
+			oldVol: vol(longhorn.DataEngineTypeV1, false, ""),
+			newVol: vol(longhorn.DataEngineTypeV1, false, "node-2"),
+		},
+		{
+			name:   "v1 encrypted volume that is already migrating is not checked again",
+			oldVol: vol(longhorn.DataEngineTypeV1, true, "node-2"),
+			newVol: vol(longhorn.DataEngineTypeV1, true, "node-2"),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &volumeValidator{}
+			err := v.validateEncryptedVolMigrationEngineImage(tc.oldVol, tc.newVol)
+			if tc.errMatch == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.errMatch)
+		})
+	}
+}

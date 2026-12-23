@@ -11,13 +11,14 @@ import (
 
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
 
+	lhtypes "github.com/longhorn/go-common-libs/types"
+
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 	"github.com/longhorn/longhorn-manager/webhook/admission"
 	"github.com/longhorn/longhorn-manager/webhook/common"
 
-	lhtypes "github.com/longhorn/go-common-libs/types"
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 	werror "github.com/longhorn/longhorn-manager/webhook/error"
 )
@@ -133,6 +134,12 @@ func (v *volumeAttachmentValidator) verifyTicketCountForMigratableVolume(va *lon
 		}
 
 		if !vol.Spec.Encrypted {
+			return nil
+		}
+
+		// The CLI API version is a property of a V1 engine image. A V2 volume has no engine image (GetDataEngineImageCLIAPIVersion returns 0 for it),
+		// so the check does not apply to it and must not reject it.
+		if !types.IsDataEngineV1(vol.Spec.DataEngine) {
 			return nil
 		}
 
