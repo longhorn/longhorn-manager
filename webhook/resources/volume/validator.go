@@ -1384,6 +1384,12 @@ func (v *volumeValidator) validateEncryptedVolMigrationEngineImage(oldVolume *lo
 		return nil
 	}
 
+	// The CLI API version is a property of a V1 engine image. A V2 volume has no engine image (GetDataEngineImageCLIAPIVersion returns 0 for it),
+	// so the check does not apply to it and must not reject it.
+	if !types.IsDataEngineV1(newVolume.Spec.DataEngine) {
+		return nil
+	}
+
 	engineImage := newVolume.Status.CurrentImage
 	if engineImage == "" {
 		engineImage = newVolume.Spec.Image
