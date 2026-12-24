@@ -1002,7 +1002,7 @@ var (
 	}
 
 	SettingDefinitionAutoSalvage = SettingDefinition{
-		DisplayName:        "Automatic salvage",
+		DisplayName:        "Automatic Salvage",
 		Description:        "If enabled, volumes will be automatically salvaged when all the replicas become faulty e.g. due to network disconnection. Longhorn will try to figure out which replica(s) are usable, then use them for the volume.",
 		Category:           SettingCategoryGeneral,
 		Type:               SettingTypeBool,
@@ -1041,7 +1041,7 @@ var (
 	}
 
 	SettingDefinitionRegistrySecret = SettingDefinition{
-		DisplayName:        "Registry secret",
+		DisplayName:        "Registry Secret",
 		Description:        "The Kubernetes Secret name",
 		Category:           SettingCategoryGeneral,
 		Type:               SettingTypeString,
