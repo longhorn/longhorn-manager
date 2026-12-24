@@ -374,14 +374,16 @@ var replacedSettingNames = map[SettingName]bool{
 type SettingCategory string
 
 const (
-	SettingCategorySystemInfo = SettingCategory("system info")
-	SettingCategoryGeneral    = SettingCategory("general")
-	SettingCategoryUpgrade    = SettingCategory("upgrade")
-	SettingCategoryBackup     = SettingCategory("backup")
-	SettingCategoryOrphan     = SettingCategory("orphan")
-	SettingCategoryScheduling = SettingCategory("scheduling")
-	SettingCategoryDangerZone = SettingCategory("danger Zone")
-	SettingCategorySnapshot   = SettingCategory("snapshot")
+	SettingCategorySystemInfo   = SettingCategory("system info")
+	SettingCategoryGeneral      = SettingCategory("general")
+	SettingCategoryUpgrade      = SettingCategory("upgrade")
+	SettingCategoryBackup       = SettingCategory("backup")
+	SettingCategoryOrphan       = SettingCategory("orphan")
+	SettingCategoryScheduling   = SettingCategory("scheduling")
+	SettingCategoryDangerZone   = SettingCategory("danger Zone")
+	SettingCategorySnapshot     = SettingCategory("snapshot")
+	SettingCategoryBackingImage = SettingCategory("backing image")
+	SettingCategoryRebuilding   = SettingCategory("rebuilding")
 )
 
 type SettingDefinition struct {
@@ -889,7 +891,7 @@ var (
 			"- **disabled**. This is the default option. There may or may not be a replica on the same node as the attached volume (workload)\n" +
 			"- **best-effort**. This option instructs Longhorn to try to keep a replica on the same node as the attached volume (workload). Longhorn will not stop the volume, even if it cannot keep a replica local to the attached volume (workload) due to environment limitation, e.g. not enough disk space, incompatible disk tags, etc.\n" +
 			"- **strict-local**. This option enforces Longhorn keep the only one replica on the same node as the attached volume.\n",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryScheduling,
 		Type:               SettingTypeString,
 		Required:           true,
 		ReadOnly:           false,
@@ -1202,10 +1204,10 @@ var (
 	}
 
 	SettingDefinitionReplicaRebuildConcurrentSyncLimit = SettingDefinition{
-		DisplayName: "Replica Rebuild Concurrent Sync Limit",
+		DisplayName: "Replica Rebuilding Concurrent Sync Limit",
 		Description: "This setting controls the maximum number of file synchronization operations that can run concurrently during a single replica rebuild. \n\n" +
 			"Right now, it's for v1 data engine only.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -1318,7 +1320,7 @@ var (
 	SettingDefinitionBackingImageCleanupWaitInterval = SettingDefinition{
 		DisplayName:        "Backing Image Cleanup Wait Interval",
 		Description:        "In minutes. The interval determines how long Longhorn will wait before cleaning up the backing image file when there is no replica in the disk using it.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryBackingImage,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -1335,7 +1337,7 @@ var (
 			"WARNING: \n\n" +
 			"  - This recovery only works for the backing image of which the creation type is \"download\". \n\n" +
 			"  - File state \"unknown\" means the related manager pods on the pod is not running or the node itself is down/disconnected.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryBackingImage,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -1646,7 +1648,7 @@ var (
 		Description: "This setting allows Longhorn filesystem trim feature to automatically mark the latest snapshot and its ancestors as removed and stops at the snapshot containing multiple children.\n\n" +
 			"Since Longhorn filesystem trim feature can be applied to the volume head and the followed continuous removed or system snapshots only, trying to trim a removed file from a valid snapshot will do nothing but the filesystem will discard this kind of in-memory trimmable file info. " +
 			"Later on if you mark the snapshot as removed and want to retry the trim, you may need to unmount and remount the filesystem so that the filesystem can recollect the trimmable file info.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategorySnapshot,
 		Type:               SettingTypeBool,
 		Required:           true,
 		ReadOnly:           false,
@@ -1657,7 +1659,7 @@ var (
 	SettingDefinitionFastReplicaRebuildEnabled = SettingDefinition{
 		DisplayName:        "Fast Replica Rebuild Enabled",
 		Description:        "This setting enables the fast replica rebuilding feature. It relies on the checksums of snapshot disk files, so setting the snapshot-data-integrity to **enable** or **fast-check** is a prerequisite.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeBool,
 		Required:           true,
 		ReadOnly:           false,
@@ -2158,7 +2160,7 @@ var (
 		Description: "Applies only to the V2 Data Engine. Specifies the default write bandwidth limit, in megabytes per second (MB/s), for volume replica rebuilding." +
 			"If this value is set to 0, there will be no write bandwidth limitation. " +
 			"Individual volumes can override this setting by specifying their own rebuilding bandwidth limit.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeInt,
 		Required:           false,
 		ReadOnly:           false,
@@ -2234,7 +2236,7 @@ var (
 	SettingDefinitionDefaultMinNumberOfBackingImageCopies = SettingDefinition{
 		DisplayName:        "Default Minimum Number of BackingImage Copies",
 		Description:        "The default minimum number of backing image copies Longhorn maintains",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryBackingImage,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -2281,7 +2283,7 @@ var (
 			"- **true**: Enables offline replica rebuilding for all detached volumes, unless overridden by individual volume settings. \n\n" +
 			"- **false**: Disables offline replica rebuilding globally, unless overridden by individual volume settings. \n\n" +
 			"**Note:** Offline rebuilding applies only when a volume is detached. Volumes in a faulted state will not trigger offline rebuilding.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeBool,
 		Required:           true,
 		ReadOnly:           false,
@@ -2319,7 +2321,7 @@ var (
 		Description: "This setting controls how many snapshot heavy task operations (such as purge and clone) can run concurrently per node. " +
 			"This is a best-effort mechanism: due to the distributed nature of the system, temporary oversubscription may occur. " +
 			"The limiter reduces worst-case overload but does not guarantee perfect enforcement.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategorySnapshot,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
