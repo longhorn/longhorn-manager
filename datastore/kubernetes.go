@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	patchtypes "k8s.io/apimachinery/pkg/types"
+
+	commonnet "github.com/longhorn/go-common-libs/net"
 
 	"github.com/longhorn/longhorn-manager/types"
 
@@ -1242,6 +1245,71 @@ func NewPVCManifest(size int64, pvName, ns, pvcName, storageClassName string, ac
 	}
 }
 
+// selectIPForFamily returns the first address of ips that is usable in the family.
+func selectIPForFamily(ips []string, family string) (string, bool) {
+	for _, ip := range ips {
+		if commonnet.IsUsableIPForFamily(net.ParseIP(ip), commonnet.IPFamily(family)) {
+			return ip, true
+		}
+	}
+	return "", false
+}
+
+// GetPodIPForIPFamily returns the first usable Pod IP of an explicit family, or
+// an invalid-state error if there is none. Without a family (""), it returns the
+// primary Pod IP.
+func GetPodIPForIPFamily(pod *corev1.Pod, family string) (string, error) {
+	if pod == nil {
+		return "", &types.ErrorInvalidState{Reason: "pod is nil"}
+	}
+	if family == "" {
+		return pod.Status.PodIP, nil
+	}
+
+	podIPs := make([]string, 0, len(pod.Status.PodIPs))
+	for _, podIP := range pod.Status.PodIPs {
+		podIPs = append(podIPs, podIP.IP)
+	}
+	if ip, ok := selectIPForFamily(podIPs, family); ok {
+		return ip, nil
+	}
+	return "", &types.ErrorInvalidState{
+		Reason: fmt.Sprintf("pod %s/%s cannot provide an address in family %s", pod.Namespace, pod.Name, family),
+	}
+}
+
+// GetStorageIPFromPodForIPFamily returns the first usable address of an explicit
+// family on the storage network (or of the Pod without a storage network), or an
+// invalid-state error if there is none. Without a family (""), it returns
+// GetIPFromPodByCNISetting, which falls back to the primary Pod IP.
+func (s *DataStore) GetStorageIPFromPodForIPFamily(pod *corev1.Pod, family string) (string, error) {
+	if pod == nil {
+		return "", &types.ErrorInvalidState{Reason: "pod is nil"}
+	}
+	if family == "" {
+		return s.GetIPFromPodByCNISetting(pod, types.SettingNameStorageNetwork), nil
+	}
+
+	setting, err := s.GetSettingWithAutoFillingRO(types.SettingNameStorageNetwork)
+	if err != nil {
+		return "", err
+	}
+	if setting.Value == types.CniNetworkNone {
+		return GetPodIPForIPFamily(pod, family)
+	}
+
+	reason := fmt.Sprintf("storage network %s cannot provide an address in family %s for pod %s/%s",
+		setting.Value, family, pod.Namespace, pod.Name)
+	ips, err := getPodIPsOnNetwork(pod, setting.Value)
+	if err != nil {
+		return "", &types.ErrorInvalidState{Reason: fmt.Sprintf("%s: %v", reason, err)}
+	}
+	if ip, ok := selectIPForFamily(ips, family); ok {
+		return ip, nil
+	}
+	return "", &types.ErrorInvalidState{Reason: reason}
+}
+
 // GetIPFromPodByCNISetting returns the given pod network-status IP of the name matching the setting value.
 // If the setting value is empty or encountered an error, return the pod IP instead.
 func (s *DataStore) GetIPFromPodByCNISetting(pod *corev1.Pod, settingName types.SettingName) string {
@@ -1298,19 +1366,29 @@ func (s *DataStore) GetIPFromPodByCNISetting(pod *corev1.Pod, settingName types.
 //	  	  "dns": {}
 //	    }]
 func GetPodIPOnNetwork(pod *corev1.Pod, network string) (string, error) {
+	ips, err := getPodIPsOnNetwork(pod, network)
+	if err != nil {
+		return "", err
+	}
+	return ips[0], nil
+}
+
+// getPodIPsOnNetwork returns the sorted IPs of the pod on the given CNI network,
+// or an error if there is none.
+func getPodIPsOnNetwork(pod *corev1.Pod, network string) ([]string, error) {
 	// Check if the network-status annotation exists.
 	status, ok := pod.Annotations[string(types.CNIAnnotationNetworkStatus)]
 	if !ok {
 		// If the network-status annotation is missing, check the deprecated annotation.
 		status, ok = pod.Annotations[string(types.CNIAnnotationNetworksStatus)]
 		if !ok {
-			return "", fmt.Errorf("pod %v is missing the %v annotation", pod.Name, types.CNIAnnotationNetworkStatus)
+			return nil, fmt.Errorf("pod %v is missing the %v annotation", pod.Name, types.CNIAnnotationNetworkStatus)
 		}
 	}
 
 	nets := []types.CniNetwork{}
 	if err := json.Unmarshal([]byte(status), &nets); err != nil {
-		return "", errors.Wrapf(err, "failed to unmarshal the %v annotation of pod %v", types.CNIAnnotationNetworkStatus, pod.Name)
+		return nil, errors.Wrapf(err, "failed to unmarshal the %v annotation of pod %v", types.CNIAnnotationNetworkStatus, pod.Name)
 	}
 
 	for _, net := range nets {
@@ -1320,11 +1398,11 @@ func GetPodIPOnNetwork(pod *corev1.Pod, network string) (string, error) {
 
 		sort.Strings(net.IPs)
 		if len(net.IPs) > 0 {
-			return net.IPs[0], nil
+			return net.IPs, nil
 		}
 	}
 
-	return "", fmt.Errorf("pod %v has no IP on network %v", pod.Name, network)
+	return nil, fmt.Errorf("pod %v has no IP on network %v", pod.Name, network)
 }
 
 func (s *DataStore) UpdatePVAnnotation(volume *longhorn.Volume, annotationKey, annotationVal string) error {

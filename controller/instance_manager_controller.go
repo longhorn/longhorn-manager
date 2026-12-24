@@ -55,6 +55,8 @@ import (
 
 const (
 	livenessProbeScript = "/usr/local/bin/instance-manager-liveness-probe"
+
+	instanceManagerContainerName = "instance-manager"
 )
 
 var (
@@ -273,7 +275,8 @@ func (imc *InstanceManagerController) isResponsibleForSetting(obj interface{}) b
 		types.SettingName(setting.Name) == types.SettingNameDataEngineMemorySize ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineInterruptModeEnabled ||
 		types.SettingName(setting.Name) == types.SettingNameDataEngineCPUIsolationEnabled ||
-		types.SettingName(setting.Name) == types.SettingNameDataEngineDedicatedMainCoreEnabled
+		types.SettingName(setting.Name) == types.SettingNameDataEngineDedicatedMainCoreEnabled ||
+		types.SettingName(setting.Name) == types.SettingNameDataPlaneIPFamily
 }
 
 func isInstanceManagerPod(obj interface{}) bool {
@@ -558,8 +561,45 @@ func shouldRecreateInstanceManagerPodDuringInstanceManagerUpgrade(pod *corev1.Po
 	return !isInstanceManagerUpgradeTransientPodState(pod)
 }
 
-// syncStatusWithPod updates the InstanceManager based on the pod current phase and, for a
-// ready pod, its storage network attachment, regardless of the InstanceManager previous status.
+// getIPFamilyFromPod returns the --ip-family value of the named container, or ""
+// without the argument or the container.
+func getIPFamilyFromPod(pod *corev1.Pod, containerName string) string {
+	for _, container := range pod.Spec.Containers {
+		if container.Name == containerName {
+			// Backing image pods set Command, instance manager pods set Args.
+			return getContainerArgValue(slices.Concat(container.Command, container.Args), "--ip-family")
+		}
+	}
+	return ""
+}
+
+// getInstanceManagerIPFromPod returns the Pod IP of the family of the
+// --ip-family argument of the Pod. If the Pod has no usable IP of that family,
+// it returns the primary Pod IP and logs a warning, unless the instance manager
+// is already running with that IP.
+func (imc *InstanceManagerController) getInstanceManagerIPFromPod(log logrus.FieldLogger, im *longhorn.InstanceManager, pod *corev1.Pod) string {
+	ip, err := datastore.GetPodIPForIPFamily(pod, im.Status.IPFamily)
+	if err == nil {
+		return ip
+	}
+	if im.Status.CurrentState != longhorn.InstanceManagerStateRunning || im.Status.IP != pod.Status.PodIP {
+		log.WithError(err).Warnf("Using primary IP %v of instance manager pod %v", pod.Status.PodIP, pod.Name)
+	}
+	return pod.Status.PodIP
+}
+
+// appendIPFamilyArgs adds the --ip-family argument of an explicit family to the
+// arguments of an instance-manager or backing-image-manager process.
+func appendIPFamilyArgs(args []string, family string) []string {
+	if family != "" {
+		return append(args, "--ip-family", family)
+	}
+	return args
+}
+
+// syncStatusWithPod updates the InstanceManager based on the pod current phase, the observed
+// process configuration and, for a ready pod, its storage network attachment, regardless of
+// the InstanceManager previous status.
 func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceManager) error {
 	log := getLoggerForInstanceManager(imc.logger, im)
 
@@ -586,6 +626,7 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 	}
 
 	if pod == nil {
+		im.Status.IPFamily = ""
 		if imu != nil {
 			im.Status.CurrentState = longhorn.InstanceManagerStateUpgrading
 			im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypePodReady,
@@ -603,6 +644,8 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 		im.Status.CurrentState = longhorn.InstanceManagerStateError
 		return nil
 	}
+
+	im.Status.IPFamily = getIPFamilyFromPod(pod, instanceManagerContainerName)
 
 	// By design instance manager pods should not be terminated.
 	if pod.DeletionTimestamp != nil {
@@ -637,7 +680,7 @@ func (imc *InstanceManagerController) syncStatusWithPod(im *longhorn.InstanceMan
 		}
 
 		if isReady {
-			im.Status.IP = pod.Status.PodIP
+			im.Status.IP = imc.getInstanceManagerIPFromPod(log, im, pod)
 
 			needsReplacement, err := imc.syncStorageNetworkAttachment(im, pod)
 			if err != nil {
@@ -1112,6 +1155,8 @@ func (imc *InstanceManagerController) areDangerZoneSettingsSyncedToIMPod(im *lon
 			isSettingSynced, err = imc.isSettingPriorityClassSynced(setting, pod)
 		case types.SettingNameStorageNetwork:
 			isSettingSynced, err = imc.isSettingStorageNetworkSynced(setting, pod)
+		case types.SettingNameDataPlaneIPFamily:
+			isSettingSynced = imc.isSettingDataPlaneIPFamilySynced(setting, im, pod)
 		case types.SettingNameV1DataEngine, types.SettingNameV2DataEngine, types.SettingNameLocalDataEngine:
 			isSettingSynced, err = imc.isSettingDataEngineSynced(settingName, im)
 		case types.SettingNameInstanceManagerPodLivenessProbeTimeout:
@@ -1148,6 +1193,16 @@ func (imc *InstanceManagerController) areDangerZoneSettingsSyncedToIMPod(im *lon
 	im.Status.Conditions = types.SetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeSettingSynced,
 		longhorn.ConditionStatusTrue, "", "")
 	return true, nil, false, false, nil
+}
+
+// isSettingDataPlaneIPFamilySynced compares the --ip-family argument of a V1 or V2
+// instance manager pod with the setting, and always passes a local instance manager. A pod
+// without the argument matches the default setting.
+func (imc *InstanceManagerController) isSettingDataPlaneIPFamilySynced(setting *longhorn.Setting, im *longhorn.InstanceManager, pod *corev1.Pod) bool {
+	if types.IsDataEngineLocal(im.Spec.DataEngine) {
+		return true
+	}
+	return getIPFamilyFromPod(pod, instanceManagerContainerName) == types.NormalizeDataPlaneIPFamily(setting.Value)
 }
 
 func (imc *InstanceManagerController) isSettingTaintTolerationSynced(setting *longhorn.Setting, pod *corev1.Pod) (bool, error) {
@@ -2451,6 +2506,13 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 	if err != nil {
 		return nil, err
 	}
+	// The local data engine has no network data path, so it gets no IP family.
+	ipFamily := ""
+	if !types.IsDataEngineLocal(dataEngine) {
+		if ipFamily, err = imc.ds.GetSettingDataEngineIPFamily(); err != nil {
+			return nil, err
+		}
+	}
 
 	if types.IsDataEngineV2(dataEngine) {
 		// spdk_tgt doesn't support log level option, so we don't need to pass the log level to the instance manager.
@@ -2554,6 +2616,7 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 			"daemon",
 			"--spdk-enabled",
 			"--listen", fmt.Sprintf("0.0.0.0:%d", engineapi.InstanceManagerProcessManagerServiceDefaultPort))
+		args = appendIPFamilyArgs(args, ipFamily)
 
 		interruptMode, err := imc.ds.GetSettingValueExistedByDataEngine(types.SettingNameDataEngineInterruptModeEnabled, dataEngine)
 		if err != nil {
@@ -2616,6 +2679,7 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		podSpec.Spec.Containers[0].Args = []string{
 			"instance-manager", "--debug", "daemon", "--listen", fmt.Sprintf(":%d", engineapi.InstanceManagerProcessManagerServiceDefaultPort),
 		}
+		podSpec.Spec.Containers[0].Args = appendIPFamilyArgs(podSpec.Spec.Containers[0].Args, ipFamily)
 		if types.IsDataEngineLocal(dataEngine) {
 			podSpec.Spec.Containers[0].Args = append(podSpec.Spec.Containers[0].Args, "--local-data-engine-enabled")
 		}
