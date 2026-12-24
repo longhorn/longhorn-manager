@@ -422,12 +422,92 @@ func ResolveBlockDeviceToPhysicalDevice(
 	)
 }
 
-// deviceRegexp matches "block/<device>" or "nvme/<device>".
+// deviceRegexp matches "block/<device>", "nvme/<device>" or "nvme-fabrics/ctl/<device>".
 // The second capturing group ([^/]+) isolates the device name.
+//
+// The last form is the controller of an NVMe-oF namespace that has no multipath head
+// (e.g., with nvme_core.multipath=N, or a subsystem with one controller),
+// such as /sys/devices/virtual/nvme-fabrics/ctl/nvme4/nvme4n1.
+// A namespace head is not matched here; see nvmeSubsystemController.
 //
 // Note: This regex may need to be updated if additional device types are
 // required.
-var deviceRegexp = regexp.MustCompile(`(block|nvme)/([^/]+)`)
+var deviceRegexp = regexp.MustCompile(`(block|nvme|nvme-fabrics/ctl)/([^/]+)`)
+
+// nvmeSubsystemRegexp matches the sysfs path of a native-multipath namespace head, or of a partition below it.
+//
+// For /sys/devices/virtual/nvme-subsystem/nvme-subsys1/nvme1n1/nvme1n1p1, FindStringSubmatch returns:
+//
+//	m[0] = the whole match (the path up to and including the head name, "/nvme1n1" here)
+//	m[1] = the subsystem directory, "/sys/devices/virtual/nvme-subsystem/nvme-subsys1"
+//	m[2] = the first part of the head name, "nvme1": "nvme" and the subsystem instance number
+//	m[3] = the second part of the head name, "n1": "n" and the namespace number
+//	m[4] = the end of the head name, "/" or the end of the path (not used)
+//
+// The caller indexes m[1] to m[3]. None of the groups is optional, so a match has all of them,
+// and the caller still checks len(m) so a later edit of this expression cannot make it panic.
+var nvmeSubsystemRegexp = regexp.MustCompile(`^(.*/nvme-subsystem/nvme-subsys\d+)/(nvme\d+)(n\d+)(/|$)`)
+
+// nvmeControllerRegexp matches the controller entries in a subsystem directory.
+var nvmeControllerRegexp = regexp.MustCompile(`^nvme(\d+)$`)
+
+// nvmeSubsystemController prefers the lowest-numbered live controller with a path to the head, falling back to the lowest attached controller.
+//
+// It returns a controller rather than the head because longhorn-manager selects SMART devices by the names
+// that "smartctl --scan" lists, which are controllers only. The result can change when paths fail over.
+//
+// The arguments come from nvmeSubsystemRegexp:
+//
+//	subsysDir is m[1] (the subsystem directory),
+//	headPrefix is m[2] (e.g., "nvme1") and
+//	headSuffix is m[3] (e.g., "n1").
+//
+// A controller counts only if it has the hidden path disk headPrefix + "c" + <controller number> + headSuffix (e.g., "nvme1c2n1").
+func nvmeSubsystemController(subsysDir, headPrefix, headSuffix string) (string, error) {
+	entries, err := os.ReadDir(subsysDir)
+	if err != nil {
+		return "", errors.Wrap(err, "failed to list NVMe controllers")
+	}
+
+	type controller struct {
+		name string
+		num  int
+	}
+	var controllers []controller
+	for _, e := range entries {
+		cm := nvmeControllerRegexp.FindStringSubmatch(e.Name())
+		if cm == nil {
+			continue
+		}
+		// The kernel registers a hidden nvme<subsys>c<ctrl>n<head> disk under each controller that exposes this namespace.
+		_, err := os.Stat(filepath.Join(subsysDir, e.Name(), headPrefix+"c"+cm[1]+headSuffix))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", errors.Wrap(err, "failed to inspect NVMe namespace path")
+		}
+		num, err := strconv.Atoi(cm[1])
+		if err != nil {
+			continue
+		}
+		controllers = append(controllers, controller{name: e.Name(), num: num})
+	}
+
+	if len(controllers) == 0 {
+		return "", fmt.Errorf("no controller in %s exposes namespace %s%s", subsysDir, headPrefix, headSuffix)
+	}
+	slices.SortFunc(controllers, func(a, b controller) int { return a.num - b.num })
+
+	for _, c := range controllers {
+		state, err := os.ReadFile(filepath.Join(subsysDir, c.name, "state"))
+		if err == nil && strings.TrimSpace(string(state)) == "live" {
+			return c.name, nil
+		}
+	}
+
+	return controllers[0].name, nil
+}
 
 // findBlockDeviceByMajorMinor finds the actual device in /sys/class/block that matches
 // the given device's major:minor numbers. This is primarily used as a fallback for
@@ -516,6 +596,21 @@ func resolveBlockDeviceToPhysicalDeviceWithDeps(
 	// Extract all device layers from the sysfs path.
 	matches := deviceRegexp.FindAllStringSubmatch(realSysPath, -1)
 	if len(matches) == 0 {
+		// A native-multipath namespace head is registered under the NVMe subsystem,
+		// not under a controller, so its sysfs path has no "nvme/" or "block/" component.
+		// 	- m[1] is subsysDir (the subsystem directory),
+		//	- m[2] is headPrefix (e.g., "nvme1") and
+		//	- m[3] is headSuffix (e.g., "n1").
+		// They are used to find the hidden path disk "nvme1c<controller>n1" under each controller.
+		// FindStringSubmatch returns nil or a full match, so len(m) > 3 only fails for no match;
+		// it is kept so the indexes below stay safe if the expression changes.
+		if m := nvmeSubsystemRegexp.FindStringSubmatch(realSysPath); len(m) > 3 {
+			controller, err := nvmeSubsystemController(m[1], m[2], m[3])
+			if err != nil {
+				return "", errors.Wrapf(err, "failed to resolve %q", blockDevice)
+			}
+			return filepath.Join("/dev/", controller), nil
+		}
 		return "", fmt.Errorf("failed to parse device layers for %q (resolved %s)", blockDevice, realDev)
 	}
 
