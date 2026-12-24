@@ -2317,7 +2317,32 @@ func (m *EngineMonitor) restoreBackup(volume *longhorn.Volume, engine *longhorn.
 			needCorrectEncryptedVolumeSize = true
 		}
 	}
-	if err = engineClientProxy.BackupRestore(engine, backupTargetClient.URL, engine.Spec.RequestedBackupRestore, backupVolume.Spec.VolumeName, lastRestoredBackup, backupTargetClient.Credential, int(concurrentLimit), needCorrectEncryptedVolumeSize); err != nil {
+
+	// The chain secret is recorded on the backup volume when LastBackupName is
+	// updated. A DR restore can start before the backup controller fills the
+	// Backup CR status, so the Backup CR secret is used only after that sync.
+	requestedBackup, err := m.ds.GetBackupRO(engine.Spec.RequestedBackupRestore)
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to get backup %v for backup restoration of engine %v", engine.Spec.RequestedBackupRestore, engine.Name)
+	}
+	encryptionSecret := backupVolume.Status.BackupEncryptionSecret
+	if encryptionSecret == "" && !requestedBackup.Status.LastSyncedAt.IsZero() {
+		encryptionSecret = requestedBackup.Status.BackupEncryptionSecret
+	}
+	credential := backupTargetClient.Credential
+	if encryptionSecret != "" {
+		if err := engineapi.CheckEngineSupportsBackupEncryption(cliAPIVersion, engine.Spec.DataEngine, engine.Spec.Image); err != nil {
+			return false, err
+		}
+		if err := engineapi.CheckVolumeInstanceManagersSupportBackupEncryption(m.ds, volume, engine); err != nil {
+			return false, err
+		}
+		if credential, err = engineapi.BuildRestoreRequestCredential(m.ds, backupTargetClient.Credential, encryptionSecret); err != nil {
+			return false, err
+		}
+	}
+
+	if err = engineClientProxy.BackupRestore(engine, backupTargetClient.URL, engine.Spec.RequestedBackupRestore, backupVolume.Spec.VolumeName, lastRestoredBackup, credential, int(concurrentLimit), needCorrectEncryptedVolumeSize); err != nil {
 		if extraErr := restoreErrorHandler(mlog, engine, rsMap, m.restoreBackoff, err); extraErr != nil {
 			return false, extraErr
 		}

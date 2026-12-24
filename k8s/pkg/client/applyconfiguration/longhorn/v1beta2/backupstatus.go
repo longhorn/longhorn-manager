@@ -65,6 +65,9 @@ type BackupStatusApplyConfiguration struct {
 	LastSyncedAt *v1.Time `json:"lastSyncedAt,omitempty"`
 	// Compression method
 	CompressionMethod *longhornv1beta2.BackupCompressionMethod `json:"compressionMethod,omitempty"`
+	// BackupEncryptionSecret is the Secret name recorded in the backup's metadata in the backup target.
+	// It is populated during backup synchronization and is the authoritative value for restore.
+	BackupEncryptionSecret *string `json:"backupEncryptionSecret,omitempty"`
 	// Size in bytes of newly uploaded data
 	NewlyUploadedDataSize *string `json:"newlyUploadDataSize,omitempty"`
 	// Size in bytes of reuploaded data
@@ -232,6 +235,14 @@ func (b *BackupStatusApplyConfiguration) WithLastSyncedAt(value v1.Time) *Backup
 // If called multiple times, the CompressionMethod field is set to the value of the last call.
 func (b *BackupStatusApplyConfiguration) WithCompressionMethod(value longhornv1beta2.BackupCompressionMethod) *BackupStatusApplyConfiguration {
 	b.CompressionMethod = &value
+	return b
+}
+
+// WithBackupEncryptionSecret sets the BackupEncryptionSecret field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BackupEncryptionSecret field is set to the value of the last call.
+func (b *BackupStatusApplyConfiguration) WithBackupEncryptionSecret(value string) *BackupStatusApplyConfiguration {
+	b.BackupEncryptionSecret = &value
 	return b
 }
 

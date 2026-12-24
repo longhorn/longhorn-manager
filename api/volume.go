@@ -227,6 +227,7 @@ func (s *Server) VolumeCreate(rw http.ResponseWriter, req *http.Request) error {
 		NvmeTcpNrIoQueues:               volume.NvmeTcpNrIoQueues,
 		BackupCompressionMethod:         volume.BackupCompressionMethod,
 		BackupBlockSize:                 backupBlockSize,
+		BackupEncryptionSecret:          volume.BackupEncryptionSecret,
 		UnmapMarkSnapChainRemoved:       volume.UnmapMarkSnapChainRemoved,
 		ReplicaSoftAntiAffinity:         volume.ReplicaSoftAntiAffinity,
 		ReplicaZoneSoftAntiAffinity:     volume.ReplicaZoneSoftAntiAffinity,
@@ -444,6 +445,29 @@ func (s *Server) VolumeUpdateBackupCompressionMethod(rw http.ResponseWriter, req
 
 	obj, err := util.RetryOnConflictCause(func() (interface{}, error) {
 		return s.m.UpdateBackupCompressionMethod(id, input.BackupCompressionMethod)
+	})
+	if err != nil {
+		return err
+	}
+	v, ok := obj.(*longhorn.Volume)
+	if !ok {
+		return fmt.Errorf("failed to convert to volume %v object", id)
+	}
+
+	return s.responseWithVolume(rw, req, "", v)
+}
+
+func (s *Server) VolumeUpdateBackupEncryptionSecret(rw http.ResponseWriter, req *http.Request) error {
+	var input UpdateBackupEncryptionSecretInput
+	id := mux.Vars(req)["name"]
+
+	apiContext := api.GetApiContext(req)
+	if err := apiContext.Read(&input); err != nil {
+		return errors.Wrap(err, "failed to read backupEncryptionSecret")
+	}
+
+	obj, err := util.RetryOnConflictCause(func() (interface{}, error) {
+		return s.m.UpdateBackupEncryptionSecret(id, input.BackupEncryptionSecret)
 	})
 	if err != nil {
 		return err
