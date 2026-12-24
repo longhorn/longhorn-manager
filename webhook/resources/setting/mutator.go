@@ -2,6 +2,7 @@ package setting
 
 import (
 	"fmt"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -58,7 +59,7 @@ func (s *settingMutator) mutate(newObj runtime.Object) (admission.PatchOps, erro
 		return nil, werror.NewInvalidError(fmt.Sprintf("setting %s does not exist", setting.Name), "metadata.name")
 	}
 
-	preparedValue, err := types.PrepareSettingValue(types.SettingName(setting.Name), setting.Value)
+	preparedValue, err := types.PrepareSettingValue(types.SettingName(setting.Name), strings.TrimSpace(setting.Value))
 	if err != nil {
 		return nil, werror.NewInvalidError(fmt.Sprintf("failed to convert legacy value for setting %s: %v", setting.Name, err), "value")
 	}
