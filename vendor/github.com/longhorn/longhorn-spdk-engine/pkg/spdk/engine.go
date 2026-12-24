@@ -128,6 +128,7 @@ type Engine struct {
 	SpecSize   uint64
 	ActualSize uint64
 	Frontend   string
+	ipFamily   commonnet.IPFamily
 
 	ctrlrLossTimeout     int
 	fastIOFailTimeoutSec int
@@ -183,7 +184,7 @@ type Engine struct {
 	newServiceClient ServiceClientFactory
 }
 
-func NewEngine(engineName, volumeName, frontend string, specSize uint64, engineUpdateCh chan interface{}, snapshotMaxCount int32, newServiceClient ServiceClientFactory) *Engine {
+func NewEngine(engineName, volumeName, frontend string, ipFamily commonnet.IPFamily, specSize uint64, engineUpdateCh chan interface{}, snapshotMaxCount int32, newServiceClient ServiceClientFactory) *Engine {
 	log := logrus.StandardLogger().WithFields(logrus.Fields{
 		"engineName": engineName,
 		"volumeName": volumeName,
@@ -208,6 +209,7 @@ func NewEngine(engineName, volumeName, frontend string, specSize uint64, engineU
 		Name:       engineName,
 		VolumeName: volumeName,
 		Frontend:   frontend,
+		ipFamily:   ipFamily,
 		SpecSize:   specSize,
 
 		// TODO: support user-defined values
@@ -336,8 +338,7 @@ func (e *Engine) Create(spdkClient *spdkclient.Client, replicaAddressMap map[str
 // kernel multipath layer does not route I/O to the new path until explicitly
 // promoted.
 func (e *Engine) createNVMeTCPTarget(spdkClient *spdkclient.Client, superiorPortAllocator *commonbitmap.Bitmap, portCount int32, initialANAState NvmeTCPANAState) error {
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	podIP, err := commonnet.GetIPForPod()
+	podIP, err := commonnet.GetIPForPodByNetworkAndFamily(e.ipFamily)
 	if err != nil {
 		return err
 	}
@@ -2451,6 +2452,12 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 		return resp, nil, err
 	}
 
+	encryption, err := backupstore.NewEncryptionConfig(credential)
+	if err != nil {
+		e.recordBackupRestoreStartErrorLocked(spdkClient, backupUrl, "", superiorPortAllocator, err)
+		return resp, nil, err
+	}
+
 	prevRestore := e.restore
 	var prevRestoreStatus *EngineRestore
 	if prevRestore != nil {
@@ -2485,7 +2492,7 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 	// forever in waitForRestoreComplete (goroutine leak).
 	if isFullRestore {
 		e.log.Infof("Starting a new full restore for backup %v", backupUrl)
-		if err := e.backupRestore(backupUrl, concurrentLimit); err != nil {
+		if err := e.backupRestore(backupUrl, concurrentLimit, encryption); err != nil {
 			err = errors.Wrapf(err, "failed to start full backup restore")
 			e.handleBackupRestoreStartErrorLocked(resp, prevRestore, prevRestoreStatus, err)
 			return resp, nil, err
@@ -2493,7 +2500,7 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 		e.log.Infof("Successfully initiated full restore for %v to %v", backupUrl, e.Name)
 	} else {
 		e.log.Infof("Starting an incremental restore for backup %v", backupUrl)
-		if err := e.backupRestoreIncrementally(backupUrl, lastRestored, concurrentLimit); err != nil {
+		if err := e.backupRestoreIncrementally(backupUrl, lastRestored, concurrentLimit, encryption); err != nil {
 			err = errors.Wrapf(err, "failed to start incremental backup restore")
 			e.handleBackupRestoreStartErrorLocked(resp, prevRestore, prevRestoreStatus, err)
 			return resp, nil, err
@@ -2754,7 +2761,14 @@ func (e *Engine) revertRestoreBaselineBlockerLocked() error {
 	return nil
 }
 
-func (e *Engine) backupRestore(backupURL string, concurrentLimit int32) error {
+// Overridable in tests so a restore helper can be checked for the encryption
+// config it forwards, without contacting a backup target.
+var (
+	restoreDeltaBlockBackupFn              = backupstore.RestoreDeltaBlockBackup
+	restoreDeltaBlockBackupIncrementallyFn = backupstore.RestoreDeltaBlockBackupIncrementally
+)
+
+func (e *Engine) backupRestore(backupURL string, concurrentLimit int32, encryption *backupstore.EncryptionConfig) error {
 	backupURL = butil.UnescapeURL(backupURL)
 
 	e.log.WithFields(logrus.Fields{
@@ -2765,15 +2779,16 @@ func (e *Engine) backupRestore(backupURL string, concurrentLimit int32) error {
 	// The restore cycle's own context, not the engine's: FinalizeRestore and
 	// signalStop cancel it, so an aborted restore also ends the backupstore
 	// block producers, not just the workers.
-	return backupstore.RestoreDeltaBlockBackup(e.restore.Context(), &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupFn(e.restore.Context(), &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        e.restore,
 		Filename:        "",
 		ConcurrentLimit: concurrentLimit,
+		Encryption:      encryption,
 	})
 }
 
-func (e *Engine) backupRestoreIncrementally(backupURL, lastRestored string, concurrentLimit int32) error {
+func (e *Engine) backupRestoreIncrementally(backupURL, lastRestored string, concurrentLimit int32, encryption *backupstore.EncryptionConfig) error {
 	backupURL = butil.UnescapeURL(backupURL)
 
 	e.log.WithFields(logrus.Fields{
@@ -2783,12 +2798,13 @@ func (e *Engine) backupRestoreIncrementally(backupURL, lastRestored string, conc
 	}).Info("Starting incremental backup restore")
 
 	// See backupRestore for why this passes the restore cycle's context.
-	return backupstore.RestoreDeltaBlockBackupIncrementally(e.restore.Context(), &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupIncrementallyFn(e.restore.Context(), &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        e.restore,
 		LastBackupName:  lastRestored,
 		Filename:        "",
 		ConcurrentLimit: concurrentLimit,
+		Encryption:      encryption,
 	})
 }
 

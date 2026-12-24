@@ -203,8 +203,7 @@ func (s *Server) EngineFrontendReplicaAdd(ctx context.Context, req *spdkrpc.Engi
 
 	// Resolve the local node IP so Engine can call back to this EF
 	// for suspend/resume during the finish step.
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	localIP, err := commonnet.GetIPForPod()
+	localIP, err := commonnet.GetIPForPodByNetworkAndFamily(s.ipFamily)
 	if err != nil {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to get local IP for engine frontend %s: %v", ef.Name, err)
 	}
@@ -291,10 +290,13 @@ func (s *Server) EngineFrontendCreate(ctx context.Context, req *spdkrpc.EngineFr
 	// co-located on the same instance-manager pod, derive the address from
 	// the pod IP.
 	if targetAddress == "" {
-		// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-		if podIP, ipErr := commonnet.GetIPForPod(); ipErr == nil && podIP != "" {
-			targetAddress = net.JoinHostPort(podIP, strconv.Itoa(types.SPDKServicePort))
+		podIP, ipErr := commonnet.GetIPForPodByNetworkAndFamily(s.ipFamily)
+		if ipErr != nil {
+			return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to resolve local IP for engine frontend %s: %v", req.Name, ipErr)
 		}
+		targetAddress = net.JoinHostPort(podIP, strconv.Itoa(types.SPDKServicePort))
+	} else if familyErr := validateAddressFamily(targetAddress, s.ipFamily); familyErr != nil {
+		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "invalid target address %v: %v", targetAddress, familyErr)
 	}
 	// Validate the address format. ef.Create() would reject this with a hard
 	// error (ErrEngineFrontendCreateInvalidArgument), but at that point we
