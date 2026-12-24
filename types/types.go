@@ -469,6 +469,12 @@ const (
 	InstanceManagerSuffixChecksumLength = 32
 )
 
+const (
+	DataPlaneIPFamilyDefault = ""
+	DataPlaneIPFamilyIPv4    = "ipv4"
+	DataPlaneIPFamilyIPv6    = "ipv6"
+)
+
 // SettingsRelatedToVolume should match the items in datastore.GetLabelsForVolumesFollowsGlobalSettings
 //
 //	TODO: May need to add the data locality check
