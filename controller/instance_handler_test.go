@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
+	"github.com/sirupsen/logrus"
 
 	. "gopkg.in/check.v1"
 
@@ -1292,4 +1293,41 @@ func (s *TestSuite) TestReconcileInstanceStateKeepsSalvageRequestedWhenReapingSt
 	c.Assert(h.ReconcileInstanceState(engine, &engine.Spec.InstanceSpec, &engine.Status.InstanceStatus), IsNil)
 	c.Assert(registry.calls, DeepEquals, []string{"delete", "create"})
 	c.Assert(engine.Status.SalvageExecuted, Equals, true)
+}
+
+func (s *TestSuite) TestSyncStatusWithInstanceManager(c *C) {
+	// The instance manager has the IPv6 family and its pod has only an IPv4
+	// address, so the storage address does not resolve. The process runs, but
+	// the instance does not change: it becomes Running only when its addresses
+	// are usable.
+	testCases := map[string]struct {
+		current longhorn.InstanceState
+		ip      string
+	}{
+		"starting instance stays Starting": {current: longhorn.InstanceStateStarting},
+		"running instance keeps its state": {current: longhorn.InstanceStateRunning, ip: TestIP2},
+	}
+	for name, tc := range testCases {
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1,
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Status.IPFamily = types.DataPlaneIPFamilyIPv6
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+		pod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning, PodIP: TestIP1, PodIPs: []corev1.PodIP{{IP: TestIP1}}}, im.Name, im.Namespace, im.Spec.NodeID)
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod), IsNil)
+
+		h := newTestInstanceHandler(lhClient, kubeClient, extensionsClient, informerFactories)
+		spec := &longhorn.InstanceSpec{VolumeName: TestVolumeName, NodeID: TestNode1, DataEngine: longhorn.DataEngineTypeV2}
+		status := &longhorn.InstanceStatus{CurrentState: tc.current, IP: tc.ip, StorageIP: tc.ip}
+		instances := map[string]longhorn.InstanceProcess{
+			TestEngineName: {Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStateRunning}},
+		}
+		h.syncStatusWithInstanceManager(logrus.StandardLogger().WithField("instance", TestEngineName), im, TestEngineName, spec, status, instances)
+		c.Assert(status.CurrentState, Equals, tc.current, Commentf(name))
+		c.Assert(status.IP, Equals, tc.ip, Commentf(name))
+		c.Assert(status.StorageIP, Equals, tc.ip, Commentf(name))
+	}
 }
