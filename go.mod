@@ -67,14 +67,14 @@ require (
 	github.com/jinzhu/copier v0.4.0
 	github.com/kubernetes-csi/csi-lib-utils v0.25.0
 	github.com/longhorn/backing-image-manager v1.12.0-dev-20260503
-	github.com/longhorn/backupstore v0.0.0-20261126014319-1a59e1ebb9d9
-	github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1
-	github.com/longhorn/go-iscsi-helper v0.0.0-20261111091915-a9bc4284e8cf
+	github.com/longhorn/backupstore v0.0.0-20261222033042-beceb3f441c6
+	github.com/longhorn/go-common-libs v0.0.0-20261218042725-9a348eac49b2
+	github.com/longhorn/go-iscsi-helper v0.0.0-20261218113708-8bd21c5ba9c6
 	github.com/longhorn/go-spdk-helper v0.16.0
-	github.com/longhorn/longhorn-engine v1.14.0-dev-20261129
-	github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261129.0.20261204063402-ac870f0cdb62
+	github.com/longhorn/longhorn-engine v1.14.0-dev-20261213.0.20261223000932-df10bb76958c
+	github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261213.0.20261224014254-411b4f11da6e
 	github.com/longhorn/longhorn-share-manager v1.13.0-rc2
-	github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261129
+	github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261213.0.20261223000908-27b8fd6952ec
 	github.com/longhorn/types v0.0.0-20261204020559-88ed1dde3045
 	github.com/moby/sys/mountinfo v0.7.2
 	github.com/prometheus/client_golang v1.25.0
@@ -173,6 +173,7 @@ require (
 	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.8.0 // indirect
 	github.com/mdlayher/wifi v0.10.0 // indirect
+	github.com/minio/sio v0.5.1 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect
@@ -183,7 +184,7 @@ require (
 	github.com/mschoch/smat v0.2.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
-	github.com/pierrec/lz4/v4 v4.1.33 // indirect
+	github.com/pierrec/lz4/v4 v4.1.34 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0 // indirect
