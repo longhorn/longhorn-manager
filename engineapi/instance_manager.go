@@ -48,6 +48,9 @@ const (
 	// whole request, so encrypted backups wait until engines move to the new instance manager.
 	MinProxyAPIVersionForBackupEncryption = 9
 
+	// MinCLIAPIVersionForIPFamily is the first V1 engine CLI that accepts --ip-family.
+	MinCLIAPIVersionForIPFamily = 13
+
 	DefaultEnginePortCount = 1
 
 	DefaultReplicaPortCountV1 = 10
@@ -324,7 +327,7 @@ func getTypeForProcess(name string) longhorn.InstanceType {
 
 func getBinaryAndArgsForEngineProcessCreation(e *longhorn.Engine,
 	frontend string, engineReplicaTimeout, replicaFileSyncHTTPClientTimeout int64,
-	dataLocality longhorn.DataLocality, engineCLIAPIVersion int, encrypted bool) (string, []string, error) {
+	dataLocality longhorn.DataLocality, engineCLIAPIVersion int, encrypted bool, ipFamily string) (string, []string, error) {
 
 	args := []string{"controller", e.Spec.VolumeName,
 		"--frontend", frontend,
@@ -382,6 +385,11 @@ func getBinaryAndArgsForEngineProcessCreation(e *longhorn.Engine,
 	for _, addr := range e.Status.CurrentReplicaAddressMap {
 		args = append(args, "--replica", GetBackendReplicaURL(addr))
 	}
+	familyArgs, err := getEngineIPFamilyArgs(ipFamily, engineCLIAPIVersion, e.Spec.Image)
+	if err != nil {
+		return "", nil, err
+	}
+	args = append(args, familyArgs...)
 	binary := filepath.Join(types.GetEngineBinaryDirectoryForEngineManagerContainer(e.Spec.Image), types.EngineBinaryName)
 
 	return binary, args, nil
@@ -455,9 +463,24 @@ type EngineInstanceCreateRequest struct {
 	DataLocality                     longhorn.DataLocality
 	DataLayoutType                   imrpc.DataLayoutType
 	EngineCLIAPIVersion              int
+	IPFamily                         string
 	UpgradeRequired                  bool
 	InitiatorAddress                 string
 	TargetAddress                    string
+}
+
+// getEngineIPFamilyArgs returns the --ip-family argument of a V1 engine binary,
+// or nil when the family is not set.
+func getEngineIPFamilyArgs(family string, cliAPIVersion int, image string) ([]string, error) {
+	if family == "" {
+		return nil, nil
+	}
+	if cliAPIVersion < MinCLIAPIVersionForIPFamily {
+		return nil, errors.Errorf("%s=%s requires engine CLI API version %d or later, but engine image %s reports CLI API version %d; upgrade the engine image, or detach all volumes and set %s to default",
+			types.SettingNameDataPlaneIPFamily, family, MinCLIAPIVersionForIPFamily, image, cliAPIVersion,
+			types.SettingNameDataPlaneIPFamily)
+	}
+	return []string{"--ip-family", family}, nil
 }
 
 // EngineInstanceCreate creates a new engine instance
@@ -480,7 +503,7 @@ func (c *InstanceManagerClient) EngineInstanceCreate(req *EngineInstanceCreateRe
 	volumeSize := req.Engine.Spec.VolumeSize
 	switch req.Engine.Spec.DataEngine {
 	case longhorn.DataEngineTypeV1:
-		binary, args, err = getBinaryAndArgsForEngineProcessCreation(req.Engine, frontend, req.EngineReplicaTimeout, req.ReplicaFileSyncHTTPClientTimeout, req.DataLocality, req.EngineCLIAPIVersion, req.Encrypted)
+		binary, args, err = getBinaryAndArgsForEngineProcessCreation(req.Engine, frontend, req.EngineReplicaTimeout, req.ReplicaFileSyncHTTPClientTimeout, req.DataLocality, req.EngineCLIAPIVersion, req.Encrypted, req.IPFamily)
 		if err != nil {
 			return nil, err
 		}
@@ -957,6 +980,7 @@ type EngineInstanceUpgradeRequest struct {
 	ReplicaFileSyncHTTPClientTimeout int64
 	DataLocality                     longhorn.DataLocality
 	EngineCLIAPIVersion              int
+	IPFamily                         string
 }
 
 // EngineInstanceUpgrade upgrades the engine process
@@ -973,14 +997,15 @@ func (c *InstanceManagerClient) EngineInstanceUpgrade(req *EngineInstanceUpgrade
 	}
 }
 
-func (c *InstanceManagerClient) engineInstanceUpgrade(req *EngineInstanceUpgradeRequest) (*longhorn.InstanceProcess, error) {
-	if err := CheckInstanceManagerCompatibility(c.apiMinVersion, c.apiVersion); err != nil {
-		return nil, err
+func getBinaryAndArgsForEngineProcessUpgrade(req *EngineInstanceUpgradeRequest) (string, []string, error) {
+	familyArgs, err := getEngineIPFamilyArgs(req.IPFamily, req.EngineCLIAPIVersion, req.Engine.Spec.Image)
+	if err != nil {
+		return "", nil, err
 	}
 
 	frontend, err := GetEngineInstanceFrontend(req.Engine.Spec.DataEngine, req.VolumeFrontend)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	args := []string{"controller", req.Engine.Spec.VolumeName, "--frontend", frontend, "--upgrade"}
 	for _, addr := range req.Engine.Spec.UpgradedReplicaAddressMap {
@@ -997,7 +1022,7 @@ func (c *InstanceManagerClient) engineInstanceUpgrade(req *EngineInstanceUpgrade
 		if req.Encrypted {
 			is16MiBHeaderPkgVersion, err := util.IsCryptsetupVerWithFixed16MiBHeaderSize()
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			if is16MiBHeaderPkgVersion {
 				requestSize = lhtypes.GetBackendSize(req.Engine.Spec.VolumeSize, req.Encrypted, req.EngineCLIAPIVersion)
@@ -1029,6 +1054,18 @@ func (c *InstanceManagerClient) engineInstanceUpgrade(req *EngineInstanceUpgrade
 	}
 
 	binary := filepath.Join(types.GetEngineBinaryDirectoryForEngineManagerContainer(req.Engine.Spec.Image), types.EngineBinaryName)
+	return binary, append(args, familyArgs...), nil
+}
+
+func (c *InstanceManagerClient) engineInstanceUpgrade(req *EngineInstanceUpgradeRequest) (*longhorn.InstanceProcess, error) {
+	if err := CheckInstanceManagerCompatibility(c.apiMinVersion, c.apiVersion); err != nil {
+		return nil, err
+	}
+
+	binary, args, err := getBinaryAndArgsForEngineProcessUpgrade(req)
+	if err != nil {
+		return nil, err
+	}
 
 	if c.GetAPIVersion() < 4 {
 		process, err := c.processManagerGrpcClient.ProcessReplace(
