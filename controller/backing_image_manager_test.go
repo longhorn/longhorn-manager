@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -485,6 +486,184 @@ func TestBackingImageManagerKeptFailedFileIsNotRefetched(t *testing.T) {
 				require.Zero(t, backoff.Get(biName), "no fetch attempt means no backoff step")
 				require.Empty(t, eventRecorder.Events, "neither a delete nor a fetch must happen")
 			}
+		})
+	}
+}
+
+func TestSyncBackingImageManagerPod(t *testing.T) {
+	const (
+		podIPv4 = "192.0.2.10"
+		podIPv6 = "2001:db8::10"
+	)
+	for _, tc := range []struct {
+		name          string
+		initialState  longhorn.BackingImageManagerState
+		podFamily     string
+		podPhase      corev1.PodPhase
+		podIPs        []string
+		expectState   longhorn.BackingImageManagerState
+		expectIP      string
+		expectDeleted bool
+	}{
+		{
+			name:         "pending pod with the IP family of the setting is retained",
+			initialState: longhorn.BackingImageManagerStateStarting,
+			podFamily:    types.DataEngineIPFamilyIPv6,
+			podPhase:     corev1.PodPending,
+			expectState:  longhorn.BackingImageManagerStateStarting,
+		},
+		{
+			name:          "pending pod with another IP family is deleted",
+			initialState:  longhorn.BackingImageManagerStateStarting,
+			podFamily:     types.DataEngineIPFamilyIPv4,
+			podPhase:      corev1.PodPending,
+			expectState:   longhorn.BackingImageManagerStateError,
+			expectDeleted: true,
+		},
+		{
+			name:          "running pod with another IP family stops running and is deleted",
+			initialState:  longhorn.BackingImageManagerStateRunning,
+			podFamily:     types.DataEngineIPFamilyIPv4,
+			podPhase:      corev1.PodRunning,
+			podIPs:        []string{podIPv4, podIPv6},
+			expectState:   longhorn.BackingImageManagerStateError,
+			expectIP:      podIPv4,
+			expectDeleted: true,
+		},
+		{
+			name:          "running pod without an address of the IP family stops running",
+			initialState:  longhorn.BackingImageManagerStateRunning,
+			podFamily:     types.DataEngineIPFamilyIPv6,
+			podPhase:      corev1.PodRunning,
+			podIPs:        []string{podIPv4},
+			expectState:   longhorn.BackingImageManagerStateError,
+			expectIP:      podIPv4,
+			expectDeleted: true,
+		},
+		{
+			name:         "running pod with the IP family of the setting reports the address of the family",
+			initialState: longhorn.BackingImageManagerStateRunning,
+			podFamily:    types.DataEngineIPFamilyIPv6,
+			podPhase:     corev1.PodRunning,
+			podIPs:       []string{podIPv4, podIPv6},
+			expectState:  longhorn.BackingImageManagerStateRunning,
+			expectIP:     podIPv6,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()
+			lhClient := lhfake.NewClientset()
+			extensionsClient := apiextensionsfake.NewSimpleClientset()
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			require.NoError(t, ds.SettingInformer.GetStore().Add(newSetting(string(types.SettingNameDataPlaneIPFamily), types.DataEngineIPFamilyIPv6)))
+
+			bim := &longhorn.BackingImageManager{
+				ObjectMeta: metav1.ObjectMeta{Name: "bim-family-test", Namespace: TestNamespace},
+				Spec:       longhorn.BackingImageManagerSpec{NodeID: "node-1", DiskUUID: "disk-1"},
+				Status: longhorn.BackingImageManagerStatus{
+					CurrentState: tc.initialState,
+					IP:           podIPv4,
+					StorageIP:    podIPv4,
+					APIVersion:   engineapi.CurrentBackingImageManagerAPIVersion,
+					BackingImageFileMap: map[string]longhorn.BackingImageFileInfo{
+						"bi-1": {State: longhorn.BackingImageStateReady},
+					},
+				},
+			}
+			args := appendIPFamilyArgs([]string{"backing-image-manager", "--debug", "daemon"}, tc.podFamily)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: bim.Name, Namespace: TestNamespace, Labels: map[string]string{types.GetLonghornLabelComponentKey(): types.LonghornLabelBackingImageManager}},
+				Spec:       corev1.PodSpec{NodeName: bim.Spec.NodeID, Containers: []corev1.Container{{Name: BackingImageManagerPodContainerName, Args: args}}},
+				Status: corev1.PodStatus{
+					Phase:             tc.podPhase,
+					ContainerStatuses: []corev1.ContainerStatus{{Name: BackingImageManagerPodContainerName, Ready: tc.podPhase == corev1.PodRunning}},
+				},
+			}
+			for _, ip := range tc.podIPs {
+				pod.Status.PodIPs = append(pod.Status.PodIPs, corev1.PodIP{IP: ip})
+			}
+			if len(tc.podIPs) > 0 {
+				pod.Status.PodIP = tc.podIPs[0]
+			}
+			_, err := kubeClient.CoreV1().Pods(TestNamespace).Create(t.Context(), pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, ds.PodInformer.GetStore().Add(pod))
+			bimc := &BackingImageManagerController{
+				baseController:     newBaseController("test", logrus.New()),
+				namespace:          TestNamespace,
+				ds:                 ds,
+				eventRecorder:      record.NewFakeRecorder(100),
+				lock:               &sync.RWMutex{},
+				monitorMap:         map[string]chan struct{}{},
+				podRecreateBackoff: flowcontrol.NewBackOff(time.Minute, time.Minute),
+			}
+			t.Cleanup(bimc.queue.ShutDown)
+			if tc.initialState == longhorn.BackingImageManagerStateRunning {
+				// The monitor already runs, so the sync does not start a new one.
+				bimc.monitorMap[bim.Name] = make(chan struct{})
+				t.Cleanup(func() { bimc.stopMonitoring(bim.Name) })
+			}
+
+			require.NoError(t, bimc.syncBackingImageManagerPod(bim, "", flowcontrol.NewBackOff(time.Minute, time.Minute)))
+
+			require.Equal(t, tc.expectState, bim.Status.CurrentState)
+			if tc.expectIP != "" {
+				require.Equal(t, tc.expectIP, bim.Status.IP)
+				require.Equal(t, tc.expectIP, bim.Status.StorageIP)
+			}
+			_, err = kubeClient.CoreV1().Pods(TestNamespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			if tc.expectDeleted {
+				require.True(t, apierrors.IsNotFound(err), "expected pod deletion, got %v", err)
+				require.Equal(t, longhorn.BackingImageStateUnknown, bim.Status.BackingImageFileMap["bi-1"].State)
+				require.False(t, bimc.isMonitoring(bim.Name))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, longhorn.BackingImageStateReady, bim.Status.BackingImageFileMap["bi-1"].State)
+			}
+		})
+	}
+}
+
+func TestGenerateBackingImageManagerPodManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		setting       string
+		expectCommand []string
+	}{
+		{
+			name:    "default keeps the upstream listeners",
+			setting: types.DataEngineIPFamilyDefault,
+			expectCommand: []string{"backing-image-manager", "--debug", "daemon",
+				"--listen", fmt.Sprintf(":%d", engineapi.BackingImageManagerDefaultPort),
+				"--sync-listen", fmt.Sprintf(":%d", engineapi.BackingImageSyncServerDefaultPort)},
+		},
+		{
+			name:    "ipv6 adds the argument",
+			setting: types.DataEngineIPFamilyIPv6,
+			expectCommand: []string{"backing-image-manager", "--debug", "daemon",
+				"--listen", fmt.Sprintf(":%d", engineapi.BackingImageManagerDefaultPort),
+				"--sync-listen", fmt.Sprintf(":%d", engineapi.BackingImageSyncServerDefaultPort),
+				"--ip-family", "ipv6"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()
+			lhClient := lhfake.NewClientset()
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, apiextensionsfake.NewSimpleClientset(), informerFactories)
+			require.NoError(t, ds.SettingInformer.GetStore().Add(newSetting(string(types.SettingNameDataPlaneIPFamily), tc.setting)))
+			bimc := &BackingImageManagerController{baseController: newBaseController("test", logrus.New()), namespace: TestNamespace, ds: ds}
+			t.Cleanup(bimc.queue.ShutDown)
+			bim := &longhorn.BackingImageManager{
+				ObjectMeta: metav1.ObjectMeta{Name: "bim-manifest-test", Namespace: TestNamespace},
+				Spec:       longhorn.BackingImageManagerSpec{NodeID: "node-1", DiskUUID: "disk-1", DiskPath: "/var/lib/longhorn"},
+			}
+
+			pod, err := bimc.generateBackingImageManagerPodManifest(bim, nil, "", nil, "")
+			require.NoError(t, err)
+			require.Len(t, pod.Spec.Containers, 1)
+			require.Equal(t, tc.expectCommand, pod.Spec.Containers[0].Command)
 		})
 	}
 }
