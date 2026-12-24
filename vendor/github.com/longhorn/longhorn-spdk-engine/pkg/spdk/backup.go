@@ -78,7 +78,7 @@ type Backup struct {
 var _ backupstore.DeltaBlockBackupOperations = (*Backup)(nil)
 
 // NewBackup creates a new backup instance
-func NewBackup(spdkClient *spdkclient.Client, backupName, volumeName, snapshotName string, replica *Replica, superiorPortAllocator *commonbitmap.Bitmap, onTerminal func()) (*Backup, error) {
+func NewBackup(spdkClient *spdkclient.Client, backupName, volumeName, snapshotName string, replica *Replica, superiorPortAllocator *commonbitmap.Bitmap, ipFamily commonnet.IPFamily, onTerminal func()) (*Backup, error) {
 	log := logrus.WithFields(logrus.Fields{
 		"backupName":   backupName,
 		"volumeName":   volumeName,
@@ -92,8 +92,7 @@ func NewBackup(spdkClient *spdkclient.Client, backupName, volumeName, snapshotNa
 		replicaAddress = replica.GetAddress()
 	}
 
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	podIP, err := commonnet.GetIPForPod()
+	podIP, err := backupGetIPForPod(ipFamily)
 	if err != nil {
 		return nil, err
 	}
@@ -128,11 +127,17 @@ func NewBackup(spdkClient *spdkclient.Client, backupName, volumeName, snapshotNa
 	}, nil
 }
 
+// Overridable in tests so ReplicaBackupCreate can be checked without SPDK or POD_IP.
+var newBackupFn = NewBackup
+
+// Overridable in tests so backup creation can be checked for the encryption config it forwards.
+var createDeltaBlockBackupFn = backupstore.CreateDeltaBlockBackup
+
 // BackupCreate creates the backup
 func (b *Backup) BackupCreate(config *backupstore.DeltaBackupConfig) error {
 	b.log.Info("Creating backup")
 
-	isIncremental, err := backupstore.CreateDeltaBlockBackup(b.Name, config)
+	isIncremental, err := createDeltaBlockBackupFn(b.Name, config)
 	if err != nil {
 		return err
 	}
