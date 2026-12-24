@@ -1473,3 +1473,79 @@ func TestValidateRecurringJob(t *testing.T) {
 		})
 	}
 }
+
+// newIPFamilyGateDataStore returns a data store with one volume in the given
+// state. A non-empty family also stores the data plane IP family
+// setting with that value.
+func newIPFamilyGateDataStore(t *testing.T, volumeState longhorn.VolumeState, family string) *DataStore {
+	t.Helper()
+	const namespace = "longhorn-system"
+	objects := []runtime.Object{
+		&longhorn.Volume{ObjectMeta: metav1.ObjectMeta{Name: "volume-1", Namespace: namespace}, Status: longhorn.VolumeStatus{State: volumeState}},
+	}
+	if family != "" {
+		objects = append(objects, &longhorn.Setting{ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataPlaneIPFamily), Namespace: namespace}, Value: family})
+	}
+	lhClient := lhfake.NewClientset(objects...)
+	kubeClient := fake.NewSimpleClientset()
+	informerFactories := util.NewInformerFactories(namespace, kubeClient, lhClient, 0)
+	ds := NewDataStoreForGlobal(namespace, lhClient, kubeClient, apiextensionsfake.NewSimpleClientset(), informerFactories)
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	informerFactories.Start(stopCh)
+	require.True(t, cache.WaitForCacheSync(stopCh, ds.SettingInformer.HasSynced, ds.VolumeInformer.HasSynced))
+	return ds
+}
+
+func TestValidateDataPlaneIPFamilyChange(t *testing.T) {
+	name := string(types.SettingNameDataPlaneIPFamily)
+	for _, tc := range []struct {
+		desc        string
+		volumeState longhorn.VolumeState
+		stored      string
+		value       string
+		wantError   bool
+	}{
+		{desc: "missing setting, explicit family, attached", volumeState: longhorn.VolumeStateAttached, value: types.DataEngineIPFamilyIPv4, wantError: true},
+		{desc: "missing setting, explicit family, detached", volumeState: longhorn.VolumeStateDetached, value: types.DataEngineIPFamilyIPv4},
+		{desc: "missing setting, default, attached", volumeState: longhorn.VolumeStateAttached, value: types.DataEngineIPFamilyDefault},
+		{desc: "unchanged explicit family, attached", volumeState: longhorn.VolumeStateAttached, stored: types.DataEngineIPFamilyIPv6, value: types.DataEngineIPFamilyIPv6},
+		{desc: "explicit to explicit family, attached", volumeState: longhorn.VolumeStateAttached, stored: types.DataEngineIPFamilyIPv4, value: types.DataEngineIPFamilyIPv6, wantError: true},
+		{desc: "explicit family to default, detaching", volumeState: longhorn.VolumeStateDetaching, stored: types.DataEngineIPFamilyIPv4, value: types.DataEngineIPFamilyDefault, wantError: true},
+		{desc: "explicit to explicit family, detached", volumeState: longhorn.VolumeStateDetached, stored: types.DataEngineIPFamilyIPv4, value: types.DataEngineIPFamilyIPv6},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			ds := newIPFamilyGateDataStore(t, tc.volumeState, tc.stored)
+			err := ds.ValidateSetting(name, tc.value)
+			if !tc.wantError {
+				require.NoError(t, err)
+				return
+			}
+			var invalidState *types.ErrorInvalidState
+			require.ErrorAs(t, err, &invalidState)
+		})
+	}
+
+	ds := newIPFamilyGateDataStore(t, longhorn.VolumeStateDetached, "")
+	require.ErrorContains(t, ds.ValidateSetting(name, "IPv6"), "not a valid choice")
+}
+
+func TestGetSettingDataEngineIPFamily(t *testing.T) {
+	for _, tc := range []struct {
+		desc     string
+		stored   string
+		expected string
+	}{
+		{desc: "missing setting gives no family", expected: ""},
+		{desc: "default gives no family", stored: types.DataEngineIPFamilyDefault, expected: ""},
+		{desc: "ipv4", stored: types.DataEngineIPFamilyIPv4, expected: types.DataEngineIPFamilyIPv4},
+		{desc: "ipv6", stored: types.DataEngineIPFamilyIPv6, expected: types.DataEngineIPFamilyIPv6},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			ds := newIPFamilyGateDataStore(t, longhorn.VolumeStateDetached, tc.stored)
+			family, err := ds.GetSettingDataEngineIPFamily()
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, family)
+		})
+	}
+}

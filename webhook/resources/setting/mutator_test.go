@@ -68,3 +68,13 @@ func TestMutateBroadcastsSingleValueForOtherSettings(t *testing.T) {
 		longhorn.DataEngineTypeLocal: "20",
 	}, mutatedValue(t, types.SettingNameGuaranteedInstanceManagerCPU, "20"))
 }
+
+func TestMutateTrimsValue(t *testing.T) {
+	patchOps, err := (&settingMutator{}).Create(nil, &longhorn.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataPlaneIPFamily)},
+		Value:      " ipv6 ",
+	})
+	require.NoError(t, err)
+	require.Len(t, patchOps, 1)
+	require.Contains(t, patchOps[0], `"value": "ipv6"`)
+}
