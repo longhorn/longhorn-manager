@@ -6756,8 +6756,13 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 
 	// cannot process migrate when upgrading
 	if isV1VolumeUpgrading(v) {
-		log.Warn("Skip the migration processing since the volume is being upgraded")
-		return false, nil
+		migrationInProgress := v.Spec.MigrationNodeID != "" || v.Status.CurrentMigrationNodeID != ""
+		hasLeftoverEngines := len(es) > 1 || len(efs) > 1
+		if migrationInProgress || !hasLeftoverEngines {
+			log.Warn("Skip the migration processing since the volume is being upgraded")
+			return false, nil
+		}
+		log.Warn("Cleaning up leftover extra engines while the volume is being upgraded")
 	}
 
 	if v.Spec.MigrationNodeID == "" {
