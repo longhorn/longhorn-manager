@@ -863,7 +863,10 @@ func (ec *EngineController) CreateInstance(obj interface{}) (*longhorn.InstanceP
 		return nil, errors.Wrapf(err, "failed to get pod for instance manager %v", im.Name)
 	}
 
-	instanceManagerStorageIP := ec.ds.GetIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
+	instanceManagerStorageIP, err := ec.ds.GetStorageIPFromPodForIPFamily(instanceManagerPod, im.Status.IPFamily)
+	if err != nil {
+		return nil, err
+	}
 	dataLayoutType := toIMRPCDataLayoutType(v.Spec.DataLayout.Type)
 
 	e.Status.Starting = true
@@ -884,6 +887,7 @@ func (ec *EngineController) CreateInstance(obj interface{}) (*longhorn.InstanceP
 		DataLocality:                     v.Spec.DataLocality,
 		DataLayoutType:                   dataLayoutType,
 		EngineCLIAPIVersion:              cliAPIVersion,
+		IPFamily:                         im.Status.IPFamily,
 		UpgradeRequired:                  false,
 		InitiatorAddress:                 instanceManagerStorageIP,
 		TargetAddress:                    instanceManagerStorageIP,
@@ -3478,6 +3482,7 @@ func (ec *EngineController) UpgradeEngineInstance(e *longhorn.Engine, log *logru
 		ReplicaFileSyncHTTPClientTimeout: fileSyncHTTPClientTimeout,
 		DataLocality:                     v.Spec.DataLocality,
 		EngineCLIAPIVersion:              cliAPIVersion,
+		IPFamily:                         im.Status.IPFamily,
 	})
 	if err != nil {
 		return err

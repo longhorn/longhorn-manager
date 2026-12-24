@@ -961,3 +961,46 @@ func (s *ShardGroupControllerSuite) TestTriggerShardReplaceAddress(c *C) {
 		c.Assert(spdkClient.lastReq.ShardAddress, Equals, expectedHost+":20001")
 	}
 }
+
+// TestRefreshShardGroupProcessStatus verifies that the ShardGroup records the
+// identity of its process also when the instance manager pod cannot give a
+// storage IP of its IP family. syncProcess reads HeadLvolUUID to decide
+// salvage, and the teardown needs InstanceManagerName.
+func (s *ShardGroupControllerSuite) TestRefreshShardGroupProcessStatus(c *C) {
+	testCases := map[string]struct {
+		podIPs          []corev1.PodIP
+		expectStorageIP string
+	}{
+		"pod with an IPv6 address gives the storage IP": {
+			podIPs:          []corev1.PodIP{{IP: "192.0.2.10"}, {IP: "2001:db8::10"}},
+			expectStorageIP: "2001:db8::10",
+		},
+		"pod without an IPv6 address keeps the process identity": {
+			podIPs:          []corev1.PodIP{{IP: "192.0.2.10"}},
+			expectStorageIP: "",
+		},
+	}
+	podIndexer := s.informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+	for name, tc := range testCases {
+		im := newInstanceManager("im-sg", longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, "192.0.2.10",
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		pod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10", PodIPs: tc.podIPs}, im.Name, TestNamespace, TestNode1)
+		im.Status.IPFamily = types.DataPlaneIPFamilyIPv6
+		c.Assert(podIndexer.Add(pod), IsNil)
+
+		sg := newTestShardGroup("vol-refresh", 2, 1, TestNode1)
+		sg.Status.StorageIP = "2001:db8::99"
+		rctx := &sgReconcileCtx{shardGroup: sg, log: logrus.NewEntry(logrus.StandardLogger())}
+		instance := &longhorn.InstanceProcess{Status: longhorn.InstanceProcessStatus{
+			State: longhorn.InstanceStateRunning, PortStart: 20100, Endpoint: "nqn.test", UUID: "head-lvol-uuid",
+		}}
+
+		c.Assert(s.controller.refreshShardGroupProcessStatus(rctx, im, instance), IsNil, Commentf(name))
+		c.Assert(sg.Status.StorageIP, Equals, tc.expectStorageIP, Commentf(name))
+		c.Assert(sg.Status.InstanceManagerName, Equals, im.Name, Commentf(name))
+		c.Assert(sg.Status.HeadLvolUUID, Equals, "head-lvol-uuid", Commentf(name))
+		c.Assert(sg.Status.ProcessState, Equals, longhorn.InstanceStateRunning, Commentf(name))
+		c.Assert(sg.Status.Port, Equals, int32(20100), Commentf(name))
+		c.Assert(podIndexer.Delete(pod), IsNil)
+	}
+}
