@@ -26,9 +26,6 @@ import (
 // BackupSpecApplyConfiguration represents a declarative configuration of the BackupSpec type for use
 // with apply.
 //
-// The field-level immutability rule on backupEncryptionSecret only runs when the field is
-// present in both the old and new object, so the rule below also forbids adding or clearing
-// it after creation.
 // BackupSpec defines the desired state of the Longhorn backup
 type BackupSpecApplyConfiguration struct {
 	// The time to request run sync the remote backup.

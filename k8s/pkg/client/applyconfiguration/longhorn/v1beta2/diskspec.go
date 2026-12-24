@@ -32,12 +32,11 @@ type DiskSpecApplyConfiguration struct {
 	// once set.
 	Path       *string                     `json:"path,omitempty"`
 	DiskDriver *longhornv1beta2.DiskDriver `json:"diskDriver,omitempty"`
-	// ProvisioningMode is the immutable allocation mode of the disk's
-	// storage: thick (the default for lvm disks) or thin. A thin lvm disk's
-	// volume group carries the thin pool its replicas allocate from, and
-	// local volumes are scheduled onto disks of their own mode. For
-	// filesystem and block disks the field is informational and defaults to
-	// thin, matching how those data engines allocate.
+	// ProvisioningMode is the immutable allocation mode of an lvm disk's
+	// storage: thick (the default) or thin. A thin lvm disk's volume group
+	// carries the thin pool its replicas allocate from, and local volumes
+	// are scheduled onto disks of their own mode.
+	// It is empty for filesystem and block disks.
 	ProvisioningMode  *longhornv1beta2.ProvisioningMode `json:"provisioningMode,omitempty"`
 	AllowScheduling   *bool                             `json:"allowScheduling,omitempty"`
 	EvictionRequested *bool                             `json:"evictionRequested,omitempty"`

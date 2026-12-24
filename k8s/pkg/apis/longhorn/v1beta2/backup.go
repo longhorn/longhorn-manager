@@ -34,12 +34,7 @@ const (
 	BackupModeIncremental = BackupMode("incremental")
 )
 
-// The field-level immutability rule on backupEncryptionSecret only runs when the field is
-// present in both the old and new object, so the rule below also forbids adding or clearing
-// it after creation.
-
 // BackupSpec defines the desired state of the Longhorn backup
-// +kubebuilder:validation:XValidation:rule="has(self.backupEncryptionSecret) == has(oldSelf.backupEncryptionSecret)",message="BackupEncryptionSecret is immutable"
 type BackupSpec struct {
 	// The time to request run sync the remote backup.
 	// +optional
@@ -63,7 +58,6 @@ type BackupSpec struct {
 	// BackupEncryptionSecret is the Secret name resolved from the volume and global configuration when this
 	// backup was requested. An empty value means the backup is not encrypted. It is immutable, and it holds
 	// a Secret name only, never key material.
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="BackupEncryptionSecret is immutable"
 	// +optional
 	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty"`
 }
