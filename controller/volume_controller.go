@@ -666,12 +666,20 @@ func (c *VolumeController) syncVolume(key string) (err error) {
 		return err
 	}
 
+	wasUpgrading := isV1VolumeUpgrading(volume)
 	if err := c.upgradeEngineForVolume(volume, engines, replicas); err != nil {
 		return err
 	}
 
-	if waiting, err := c.processMigration(volume, engines, replicas, engineFrontends); err != nil || waiting {
-		return err
+	// A finished live upgrade is only recorded in memory until the volume status is updated at the end of the sync. Do not
+	// start a migration in the same sync: if that update is skipped by a conflict, the migration engine remains while the
+	// volume is still upgrading, and neither the upgrade nor the migration can continue.
+	// Ref: https://github.com/longhorn/longhorn/issues/14798
+	upgradeFinished := wasUpgrading && !isV1VolumeUpgrading(volume)
+	if !upgradeFinished {
+		if waiting, err := c.processMigration(volume, engines, replicas, engineFrontends); err != nil || waiting {
+			return err
+		}
 	}
 
 	if err := c.processEngineSwitchover(volume, engines, replicas, engineFrontends); err != nil {
@@ -5378,8 +5386,11 @@ func (c *VolumeController) finishLiveEngineUpgrade(v *longhorn.Volume, e *longho
 		return r.Spec.Image == image && r.DeletionTimestamp.IsZero()
 	}, v.Spec.Image)
 
-	e.Spec.ReplicaAddressMap = e.Spec.UpgradedReplicaAddressMap
-	e.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	// The map is empty if a previous sync already switched it but failed to update the volume status
+	if len(e.Spec.UpgradedReplicaAddressMap) != 0 {
+		e.Spec.ReplicaAddressMap = e.Spec.UpgradedReplicaAddressMap
+		e.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	}
 	// cleanupCorruptedOrStaleReplicas() will take care of old replicas
 	log.Infof("Engine %v has been upgraded from %v to %v", e.Name, v.Status.CurrentImage, v.Spec.Image)
 	v.Status.CurrentImage = v.Spec.Image
