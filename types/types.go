@@ -469,6 +469,21 @@ const (
 	InstanceManagerSuffixChecksumLength = 32
 )
 
+const (
+	DataEngineIPFamilyDefault = "default"
+	DataEngineIPFamilyIPv4    = "ipv4"
+	DataEngineIPFamilyIPv6    = "ipv6"
+)
+
+// NormalizeDataPlaneIPFamily converts a data-plane-ip-family value to an IP
+// family. It returns "" for "default".
+func NormalizeDataPlaneIPFamily(value string) string {
+	if value == DataEngineIPFamilyDefault {
+		return ""
+	}
+	return value
+}
+
 // SettingsRelatedToVolume should match the items in datastore.GetLabelsForVolumesFollowsGlobalSettings
 //
 //	TODO: May need to add the data locality check

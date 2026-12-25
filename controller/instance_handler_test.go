@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
+	"github.com/sirupsen/logrus"
 
 	. "gopkg.in/check.v1"
 
@@ -1257,4 +1258,31 @@ func (s *TestSuite) TestReconcileInstanceStateKeepsSalvageRequestedWhenReapingSt
 	c.Assert(h.ReconcileInstanceState(engine, &engine.Spec.InstanceSpec, &engine.Status.InstanceStatus), IsNil)
 	c.Assert(registry.calls, DeepEquals, []string{"delete", "create"})
 	c.Assert(engine.Status.SalvageExecuted, Equals, true)
+}
+
+func (s *TestSuite) TestSyncStatusWithInstanceManager(c *C) {
+	for _, state := range []longhorn.InstanceState{longhorn.InstanceStateRunning, longhorn.InstanceStateSuspended} {
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1,
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Status.IPFamily = types.DataEngineIPFamilyIPv6
+		c.Assert(informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+		// The pod has only an IPv4 address, so the instance keeps its addresses.
+		pod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning, PodIP: TestIP1, PodIPs: []corev1.PodIP{{IP: TestIP1}}}, im.Name, im.Namespace, im.Spec.NodeID)
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod), IsNil)
+
+		h := newTestInstanceHandler(lhClient, kubeClient, extensionsClient, informerFactories)
+		spec := &longhorn.InstanceSpec{VolumeName: TestVolumeName, NodeID: TestNode1, DataEngine: longhorn.DataEngineTypeV2}
+		status := &longhorn.InstanceStatus{CurrentState: longhorn.InstanceStateStarting, IP: TestIP2, StorageIP: TestIP2}
+		instances := map[string]longhorn.InstanceProcess{
+			TestEngineName: {Status: longhorn.InstanceProcessStatus{State: state}},
+		}
+		h.syncStatusWithInstanceManager(logrus.StandardLogger().WithField("instance", TestEngineName), im, TestEngineName, spec, status, instances)
+		c.Assert(status.CurrentState, Equals, state)
+		c.Assert(status.IP, Equals, TestIP2)
+		c.Assert(status.StorageIP, Equals, TestIP2)
+	}
 }

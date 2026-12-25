@@ -143,6 +143,7 @@ const (
 	SettingNameOrphanResourceAutoDeletion                               = SettingName("orphan-resource-auto-deletion")
 	SettingNameOrphanResourceAutoDeletionGracePeriod                    = SettingName("orphan-resource-auto-deletion-grace-period")
 	SettingNameStorageNetwork                                           = SettingName("storage-network")
+	SettingNameDataPlaneIPFamily                                        = SettingName("data-plane-ip-family")
 	SettingNameEndpointNetworkForRWXVolume                              = SettingName("endpoint-network-for-rwx-volume")
 	SettingNameFailedBackupTTL                                          = SettingName("failed-backup-ttl")
 	SettingNameRecurringSuccessfulJobsHistoryLimit                      = SettingName("recurring-successful-jobs-history-limit")
@@ -285,6 +286,7 @@ var (
 		SettingNameOrphanResourceAutoDeletion,
 		SettingNameOrphanResourceAutoDeletionGracePeriod,
 		SettingNameStorageNetwork,
+		SettingNameDataPlaneIPFamily,
 		SettingNameEndpointNetworkForRWXVolume,
 		SettingNameFailedBackupTTL,
 		SettingNameRecurringSuccessfulJobsHistoryLimit,
@@ -466,6 +468,7 @@ var (
 		SettingNameOrphanResourceAutoDeletion:                               SettingDefinitionOrphanResourceAutoDeletion,
 		SettingNameOrphanResourceAutoDeletionGracePeriod:                    SettingDefinitionOrphanResourceAutoDeletionGracePeriod,
 		SettingNameStorageNetwork:                                           SettingDefinitionStorageNetwork,
+		SettingNameDataPlaneIPFamily:                                        SettingDefinitionDataPlaneIPFamily,
 		SettingNameEndpointNetworkForRWXVolume:                              SettingDefinitionEndpointNetworkForRWXVolume,
 		SettingNameFailedBackupTTL:                                          SettingDefinitionFailedBackupTTL,
 		SettingNameRecurringSuccessfulJobsHistoryLimit:                      SettingDefinitionRecurringSuccessfulJobsHistoryLimit,
@@ -1443,6 +1446,27 @@ var (
 		ReadOnly:           false,
 		DataEngineSpecific: false,
 		Default:            CniNetworkNone,
+	}
+	SettingDefinitionDataPlaneIPFamily = SettingDefinition{
+		DisplayName: "Data Plane IP Family",
+		Description: "Selects the IP family that the Longhorn data plane uses. \n\n" +
+			"  - **default**: Keep the current address selection. \n\n" +
+			"  - **ipv4** or **ipv6**: Use only addresses of that family, without falling back to the other one. \n\n" +
+			"WARNING: \n\n" +
+			"  - All volumes must be detached before changing this setting. Longhorn will recreate the Instance Manager and Backing Image Manager pods to apply it. Running Backing Image Data Source pods keep their family until they finish. \n\n" +
+			"  - The setting does not apply to the local data engine. \n\n" +
+			"  - The pod network and the storage network, if configured, must both provide the selected family. Otherwise, the data plane may not work.",
+		Category: SettingCategoryDangerZone,
+		Type:     SettingTypeString,
+		Required: false,
+		ReadOnly: false,
+		Default:  DataEngineIPFamilyDefault,
+		Choices: []any{
+			DataEngineIPFamilyDefault,
+			DataEngineIPFamilyIPv4,
+			DataEngineIPFamilyIPv6,
+		},
+		DataEngineSpecific: false,
 	}
 
 	SettingDefinitionEndpointNetworkForRWXVolume = SettingDefinition{

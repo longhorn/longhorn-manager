@@ -338,7 +338,7 @@ github.com/longhorn/longhorn-engine/pkg/meta
 github.com/longhorn/longhorn-engine/pkg/replica/client
 github.com/longhorn/longhorn-engine/pkg/types
 github.com/longhorn/longhorn-engine/pkg/util
-# github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261213.0.20261224014254-411b4f11da6e
+# github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261213.0.20261224014254-411b4f11da6e => github.com/COLDTURNIP/longhorn-instance-manager v0.0.0-20261224043745-c85ae5e67640
 ## explicit; go 1.26.0
 github.com/longhorn/longhorn-instance-manager/pkg/api
 github.com/longhorn/longhorn-instance-manager/pkg/client
@@ -1478,3 +1478,4 @@ sigs.k8s.io/yaml/kyaml
 # k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.37.3
 # k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.37.3
 # k8s.io/sample-controller => k8s.io/sample-controller v0.37.3
+# github.com/longhorn/longhorn-instance-manager => github.com/COLDTURNIP/longhorn-instance-manager v0.0.0-20261224043745-c85ae5e67640

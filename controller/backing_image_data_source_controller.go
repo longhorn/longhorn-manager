@@ -477,12 +477,17 @@ func (c *BackingImageDataSourceController) syncBackingImageDataSourcePod(bids *l
 	}
 
 	if podReady {
-		storageIP := c.ds.GetIPFromPodByCNISetting(pod, types.SettingNameStorageNetwork)
+		// A running pod keeps the family that it was created with.
+		family := getIPFamilyFromPod(pod, BackingImageDataSourcePodContainerName)
+		storageIP, ip, err := getBackingImagePodIPs(c.ds, pod, family)
+		if err != nil {
+			return c.handlePodAddressError(bids, err)
+		}
 		if bids.Status.StorageIP != storageIP {
 			bids.Status.StorageIP = storageIP
 		}
-		if bids.Status.IP != pod.Status.PodIP {
-			bids.Status.IP = pod.Status.PodIP
+		if bids.Status.IP != ip {
+			bids.Status.IP = ip
 		}
 		if !c.isMonitoring(bids.Name) {
 			c.startMonitoring(bids)
@@ -574,6 +579,32 @@ func (c *BackingImageDataSourceController) syncBackingImageDataSourcePod(bids *l
 	}
 
 	return nil
+}
+
+// handlePodAddressError stops using the old pod addresses. It returns nil if
+// the data source already failed and its cleanup succeeds.
+func (c *BackingImageDataSourceController) handlePodAddressError(bids *longhorn.BackingImageDataSource, err error) error {
+	if bids.Status.CurrentState == longhorn.BackingImageStateFailed ||
+		bids.Status.CurrentState == longhorn.BackingImageStateFailedAndCleanUp {
+		// The cleanup of a failed data source does not need the
+		// address. If the cleanup fails, the addresses are cleared below.
+		cleanupErr := c.cleanup(bids)
+		if cleanupErr == nil {
+			return nil
+		}
+		err = errors.Wrapf(cleanupErr, "failed to clean up the failed data source after the address error %v", err)
+	} else if c.isMonitoring(bids.Name) {
+		// The monitor uses the old address.
+		c.stopMonitoring(bids.Name)
+	}
+	if bids.Status.StorageIP != "" || bids.Status.IP != "" {
+		bids.Status.StorageIP = ""
+		bids.Status.IP = ""
+		if _, updateErr := c.ds.UpdateBackingImageDataSourceStatus(bids); updateErr != nil {
+			return errors.Wrapf(updateErr, "failed to clear the addresses after the error %v", err)
+		}
+	}
+	return err
 }
 
 // handleAttachmentTicketDeletion check and delete attachment so that the source volume is detached if needed
@@ -697,6 +728,14 @@ func (c *BackingImageDataSourceController) generateBackingImageDataSourcePodMani
 		return nil, fmt.Errorf("failed to start backing image data source pod since the backing image UUID is not set")
 	}
 
+	// The pod takes the IP family that is current when it is created. A
+	// change of the setting does not restart a running pod: an upload, clone,
+	// or restore pod is not created again, so its transfer would fail.
+	dataEngineIPFamily, err := c.ds.GetSettingDataEngineIPFamily()
+	if err != nil {
+		return nil, err
+	}
+
 	cmd := []string{
 		"backing-image-manager", "--debug",
 		"data-source",
@@ -706,6 +745,7 @@ func (c *BackingImageDataSourceController) generateBackingImageDataSourcePodMani
 		"--uuid", bids.Spec.UUID,
 		"--source-type", string(bids.Spec.SourceType),
 	}
+	cmd = appendIPFamilyArgs(cmd, dataEngineIPFamily)
 
 	bids.Status.RunningParameters = bids.Spec.Parameters
 	if err := c.prepareRunningParametersForClone(bids); err != nil {

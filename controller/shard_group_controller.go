@@ -791,7 +791,11 @@ func (c *ShardGroupController) syncShardInstance(rctx *sgReconcileCtx, shard *lo
 	if err != nil {
 		return errors.Wrapf(err, "failed to get pod for instance manager %v", instanceManager.Name)
 	}
-	storageIP := c.ds.GetIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
+	// Without an address, clear the old one below and keep syncing the other shards.
+	storageIP, ipErr := c.ds.GetStorageIPFromPodForIPFamily(instanceManagerPod, instanceManager.Status.IPFamily)
+	if ipErr != nil && !types.ErrorIsInvalidState(ipErr) {
+		return ipErr
+	}
 	livePort := int32(instance.Status.PortStart)
 
 	fresh, err := c.ds.GetShard(shard.Name)
@@ -808,13 +812,16 @@ func (c *ShardGroupController) syncShardInstance(rctx *sgReconcileCtx, shard *lo
 		fresh.Status.Port = livePort
 		needsUpdate = true
 	}
-	if fresh.Status.State != longhorn.ShardStateNormal && fresh.Status.State != longhorn.ShardStateReplacing {
+	if ipErr == nil && fresh.Status.State != longhorn.ShardStateNormal && fresh.Status.State != longhorn.ShardStateReplacing {
 		// First Running observation, or recovery from a prior Failed state.
 		fresh.Status.State = longhorn.ShardStateNormal
 		needsUpdate = true
 	}
 	if !needsUpdate {
 		return nil
+	}
+	if ipErr != nil {
+		log.WithError(ipErr).Warnf("Storage IP of shard %v is not available", shard.Name)
 	}
 	updated, err := c.ds.UpdateShardStatus(fresh)
 	if err != nil {
@@ -953,7 +960,7 @@ func (c *ShardGroupController) triggerShardReplace(rctx *sgReconcileCtx, shard *
 		return nil
 	}
 
-	shardAddress := fmt.Sprintf("%s:%d", shard.Status.StorageIP, livePort)
+	shardAddress := util.BuildTargetAddress(shard.Status.StorageIP, int(livePort))
 	log.Infof("Replacing failed shard slot %v with instance at %v", shard.Spec.SlotIndex, shardAddress)
 
 	ctx, cancel := context.WithTimeout(context.Background(), spdkRPCTimeout)
@@ -1171,7 +1178,7 @@ func (c *ShardGroupController) syncStatus(rctx *sgReconcileCtx) error {
 		if shard.Status.StorageIP == "" || shard.Status.Port == 0 {
 			continue
 		}
-		addrMap[strconv.Itoa(slotIndex)] = fmt.Sprintf("%s:%d", shard.Status.StorageIP, shard.Status.Port)
+		addrMap[strconv.Itoa(slotIndex)] = util.BuildTargetAddress(shard.Status.StorageIP, int(shard.Status.Port))
 	}
 
 	shardGroup.Status.ShardRefs = shardRefs
@@ -1246,8 +1253,11 @@ func (c *ShardGroupController) dialSPDK(nodeID string) (spdkrpc.SPDKServiceClien
 		return nil, nil, errors.Wrapf(err, "failed to get pod for instance manager %v", instanceManager.Name)
 	}
 
-	storageIP := c.ds.GetIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
-	serviceURL := fmt.Sprintf("%s:%d", storageIP, engineapi.InstanceManagerSpdkServiceDefaultPort)
+	storageIP, err := c.ds.GetStorageIPFromPodForIPFamily(instanceManagerPod, instanceManager.Status.IPFamily)
+	if err != nil {
+		return nil, nil, err
+	}
+	serviceURL := util.BuildTargetAddress(storageIP, engineapi.InstanceManagerSpdkServiceDefaultPort)
 
 	conn, err := grpc.NewClient(serviceURL,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -1444,7 +1454,17 @@ func (c *ShardGroupController) refreshShardGroupProcessStatus(rctx *sgReconcileC
 	if err != nil {
 		return errors.Wrapf(err, "failed to get pod for instance manager %v", im.Name)
 	}
-	storageIP := c.ds.GetIPFromPodByCNISetting(imPod, types.SettingNameStorageNetwork)
+	// An unavailable storage IP does not stop the record of the process
+	// identity: syncProcess and the teardown need it.
+	storageIP, err := c.ds.GetStorageIPFromPodForIPFamily(imPod, im.Status.IPFamily)
+	if err != nil {
+		if !types.ErrorIsInvalidState(err) {
+			return err
+		}
+		if shardGroup.Status.StorageIP != "" || shardGroup.Status.InstanceManagerName != im.Name {
+			c.logger.WithError(err).Warnf("Storage IP of shard group %v is not available", shardGroup.Name)
+		}
+	}
 
 	shardGroup.Status.InstanceManagerName = im.Name
 	shardGroup.Status.StorageIP = storageIP

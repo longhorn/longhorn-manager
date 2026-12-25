@@ -266,6 +266,8 @@ type InstanceManagerStatus struct {
 	// +optional
 	IP string `json:"ip"`
 	// +optional
+	IPFamily string `json:"ipFamily"`
+	// +optional
 	APIMinVersion int `json:"apiMinVersion"`
 	// +optional
 	APIVersion int `json:"apiVersion"`

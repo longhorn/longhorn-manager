@@ -35,6 +35,20 @@ import (
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
 
+// getBackingImagePodIPs returns the storage IP and the IP of a backing image
+// manager or data source pod that runs with the IP family.
+func getBackingImagePodIPs(ds *datastore.DataStore, pod *corev1.Pod, family string) (storageIP, ip string, err error) {
+	storageIP, err = ds.GetStorageIPFromPodForIPFamily(pod, family)
+	if err != nil {
+		return "", "", err
+	}
+	ip, err = datastore.GetPodIPForIPFamily(pod, family)
+	if err != nil {
+		return "", "", err
+	}
+	return storageIP, ip, nil
+}
+
 type BackingImageController struct {
 	*baseController
 
@@ -1704,7 +1718,10 @@ func (bic *BackingImageController) syncV2Copies(bi *longhorn.BackingImage, sourc
 		return errors.Wrapf(err, "failed to get pod for instance manager %v", srcInstanceManager.Name)
 	}
 
-	instanceManagerStorageIP := bic.ds.GetIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
+	instanceManagerStorageIP, err := bic.ds.GetStorageIPFromPodForIPFamily(instanceManagerPod, srcInstanceManager.Status.IPFamily)
+	if err != nil {
+		return err
+	}
 
 	// Create the backing image by syncing the backing image data from the SPDK server inside the instance manager holding the source disk
 	_, err = engineClientProxy.SPDKBackingImageCreate(bi.Name, bi.Status.UUID, v2DiskUUID, bi.Status.Checksum, net.JoinHostPort(instanceManagerStorageIP, strconv.Itoa(engineapi.InstanceManagerSpdkServiceDefaultPort)), sourceV2DiskUUID, uint64(bi.Status.Size))
