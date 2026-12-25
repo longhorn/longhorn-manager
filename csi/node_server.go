@@ -226,6 +226,13 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if !restageRequired && err != nil {
 		log.WithError(err).Warnf("Skipping restaging condition check for volume %v", volumeID)
 	}
+	// The checks above can block on a hung mount past kubelet's timeout. Do not
+	// restage for a call kubelet has given up on. Once the pod is gone, kubelet
+	// may unstage the volume at the same time, and restaging would leave the
+	// staging mount behind.
+	if err := ctx.Err(); err != nil {
+		return nil, status.Errorf(status.FromContextError(err).Code(), "gave up publishing volume %v before restaging: %v", volumeID, err)
+	}
 	if restageRequired {
 		msg := fmt.Sprintf("Staging target path %v is no longer valid for volume %v", stagingTargetPath, volumeID)
 		log.WithError(err).Warn(msg)
@@ -235,6 +242,11 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			VolumeId:          volumeID,
 			StagingTargetPath: stagingTargetPath,
 		})
+
+		// Unmounting a hung mount can also run past kubelet's timeout.
+		if err := ctx.Err(); err != nil {
+			return nil, status.Errorf(status.FromContextError(err).Code(), "gave up publishing volume %v before staging: %v", volumeID, err)
+		}
 
 		log.Warnf("Calling NodeStageVolume for volume %v", volumeID)
 		_, err := ns.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{
@@ -249,6 +261,13 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			log.WithError(err).Errorf("Failed NodeStageVolume staging path is still in a bad state for volume %v", volumeID)
 			return nil, status.Error(codes.FailedPrecondition, msg)
 		}
+	}
+
+	// Restaging can also run past kubelet's timeout. Once kubelet gives up, it
+	// may call NodeUnpublishVolume and remove the pod. A mount made after that
+	// is never cleaned up and keeps the volume from being detached.
+	if err := ctx.Err(); err != nil {
+		return nil, status.Errorf(status.FromContextError(err).Code(), "gave up publishing volume %v before mounting: %v", volumeID, err)
 	}
 
 	if isBlock {
