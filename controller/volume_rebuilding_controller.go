@@ -346,7 +346,7 @@ func (vbc *VolumeRebuildingController) syncHandler(key string) (err error) {
 }
 
 func (vbc *VolumeRebuildingController) reconcile(volName string) (err error) {
-	vol, err := vbc.ds.GetVolumeRO(volName)
+	vol, err := vbc.ds.GetVolume(volName)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
@@ -429,14 +429,23 @@ func (vbc *VolumeRebuildingController) reconcile(volName string) (err error) {
 	}
 
 	if vol.Status.State == longhorn.VolumeStateDetached {
-		_, err = vbc.syncLHVolumeAttachmentForOfflineRebuild(vol, va, rebuildingAttachmentTicketID)
+		keepTicket, err := vbc.syncLHVolumeAttachmentForOfflineRebuild(vol, va, rebuildingAttachmentTicketID)
 		if err != nil {
 			return err
 		}
-		deleteVATicketRequired = false
+		deleteVATicketRequired = !keepTicket
 		return nil
 	}
 	if vol.Status.State == longhorn.VolumeStateAttaching {
+		if isDataLocalityStrictLocal(vol) {
+			replicas, err := vbc.ds.ListVolumeReplicasRO(volName)
+			if err != nil {
+				return errors.Wrapf(err, "failed to list replicas for volume %v", volName)
+			}
+			if !hasPlacedReplica(replicas) {
+				return nil
+			}
+		}
 		deleteVATicketRequired = false
 		return nil
 	}
@@ -469,6 +478,15 @@ func (vbc *VolumeRebuildingController) reconcile(volName string) (err error) {
 	return nil
 }
 
+func hasPlacedReplica(replicas map[string]*longhorn.Replica) bool {
+	for _, replica := range replicas {
+		if replica.Spec.NodeID != "" && replica.DeletionTimestamp == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (vbc *VolumeRebuildingController) isVolumeOfflineRebuildEnabled(vol *longhorn.Volume) (bool, error) {
 	if vol.Spec.OfflineRebuilding == longhorn.VolumeOfflineRebuildingEnabled {
 		return true, nil
@@ -481,10 +499,15 @@ func (vbc *VolumeRebuildingController) isVolumeOfflineRebuildEnabled(vol *longho
 	return globalOfflineRebuildingEnabled && vol.Spec.OfflineRebuilding != longhorn.VolumeOfflineRebuildingDisabled, nil
 }
 
-func (vbc *VolumeRebuildingController) syncLHVolumeAttachmentForOfflineRebuild(vol *longhorn.Volume, va *longhorn.VolumeAttachment, attachmentID string) (*longhorn.VolumeAttachment, error) {
+func (vbc *VolumeRebuildingController) syncLHVolumeAttachmentForOfflineRebuild(vol *longhorn.Volume, va *longhorn.VolumeAttachment, attachmentID string) (keepTicket bool, err error) {
 	replicas, err := vbc.ds.ListVolumeReplicasRO(vol.Name)
 	if err != nil {
-		return va, err
+		return false, errors.Wrapf(err, "failed to list replicas for volume %v", vol.Name)
+	}
+	// The first attachment determines where a strict-local replica is placed.
+	// Rebuilding must wait for that placement before requesting an attachment.
+	if isDataLocalityStrictLocal(vol) && !hasPlacedReplica(replicas) {
+		return false, nil
 	}
 
 	if !vbc.isVolumeReplicasHealthy(vol.Spec.NumberOfReplicas, replicas) {
@@ -493,14 +516,14 @@ func (vbc *VolumeRebuildingController) syncLHVolumeAttachmentForOfflineRebuild(v
 		}
 		replicaReusableOrSchedulable, err := vbc.canReuseOrScheduleReplicas(vol, replicas)
 		if err != nil {
-			return va, err
+			return false, err
 		}
 		if !replicaReusableOrSchedulable {
-			return va, nil
+			return true, nil
 		}
 		createOrUpdateAttachmentTicket(va, attachmentID, vol.Status.OwnerID, longhorn.AnyValue, longhorn.AttacherTypeVolumeRebuildingController)
 	}
-	return va, nil
+	return true, nil
 }
 
 func (vbc *VolumeRebuildingController) isVolumeReplicasHealthy(numberOfReplicas int, replicas map[string]*longhorn.Replica) bool {
