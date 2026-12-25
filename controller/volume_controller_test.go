@@ -1387,6 +1387,39 @@ func (s *TestSuite) TestLiveUpgradeWithPendingMigration(c *C) {
 	tc.expectVolume.Status.CurrentImage = TestEngineImage
 	testCases["finishing the live upgrade again keeps the replica address map"] = tc
 
+	// The upgrade is finished, and the old replicas are still there because of the migration.
+	tc, engine = newTestCase()
+	tc.volume.Spec.MigrationNodeID = ""
+	tc.volume.Status.CurrentImage = TestEngineImage
+	engine.Spec.ReplicaAddressMap = engine.Spec.UpgradedReplicaAddressMap
+	engine.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	for _, r := range tc.replicas {
+		r.Spec.Active = r.Spec.Image == TestEngineImage
+	}
+	tc.copyCurrentToExpect()
+	for name, r := range tc.expectReplicas {
+		if r.Spec.Image == oldImage {
+			delete(tc.expectReplicas, name)
+		}
+	}
+	tc.volume.Status.CurrentMigrationNodeID = TestNode2
+	migrationEngine := newEngineForVolume(tc.volume)
+	migrationEngine.Spec.Active = false
+	migrationEngine.Spec.NodeID = TestNode2
+	tc.engines[migrationEngine.Name] = migrationEngine
+	for _, r := range tc.expectReplicas {
+		// It shares the data directory with a serving replica.
+		deletingReplica := r.DeepCopy()
+		deletingReplica.Name += "-deleting"
+		deletingReplica.Spec.Active = false
+		deletingReplica.Spec.DesireState = longhorn.InstanceStateStopped
+		deletingReplica.Status = longhorn.ReplicaStatus{InstanceStatus: longhorn.InstanceStatus{CurrentState: longhorn.InstanceStateStopped}}
+		deletingReplica.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		tc.replicas[deletingReplica.Name] = deletingReplica
+		break
+	}
+	testCases["old and deleting replicas are not set active by the migration rollback"] = tc
+
 	s.runTestCases(c, testCases)
 }
 

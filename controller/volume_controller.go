@@ -6851,8 +6851,11 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 
 		// cleanupCorruptedOrStaleReplicas() will take care of old replicas
 		if types.IsDataEngineV1(v.Spec.DataEngine) {
+			// The replicas left by a live upgrade are not cleaned up while the volume is migrating. They belong to the
+			// current engine and share the data directories with its replicas, so they must stay inactive.
 			c.switchActiveReplicas(rs, func(r *longhorn.Replica, engineName string) bool {
-				return r.Spec.EngineName == engineName && r.Spec.HealthyAt != ""
+				return r.Spec.EngineName == engineName && r.Spec.HealthyAt != "" && r.Spec.Image == v.Status.CurrentImage &&
+					r.DeletionTimestamp.IsZero()
 			}, currentEngine.Name)
 		} else {
 			for _, r := range rs {
