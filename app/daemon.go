@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"time"
 
 	_ "net/http/pprof" // for runtime profiling
@@ -392,7 +391,7 @@ func startManager(cmd *cli.Command) error {
 
 	server := api.NewServer(m, wsc)
 	router := http.Handler(api.NewRouter(server))
-	router = util.FilteredLoggingHandler(os.Stdout, router)
+	router = util.FilteredLoggingHandler(router)
 	router = handlers.ProxyHeaders(router)
 
 	listen := types.GetAPIServerAddressFromIP(currentIP)

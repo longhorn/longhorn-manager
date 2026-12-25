@@ -473,28 +473,29 @@ func RunAsync(wg *sync.WaitGroup, f func()) {
 	}()
 }
 
-type filteredLoggingHandler struct {
-	handler        http.Handler
-	loggingHandler http.Handler
+// FilteredLoggingHandler logs each request through logrus, so access logs
+// follow the logrus formatter (e.g. JSON with --log-json). GET requests are
+// logged at debug level only, because they can overwhelm all other logging.
+func FilteredLoggingHandler(router http.Handler) http.Handler {
+	return handlers.CustomLoggingHandler(io.Discard, router, logHTTPRequest)
 }
 
-func FilteredLoggingHandler(writer io.Writer, router http.Handler) http.Handler {
-
-	return filteredLoggingHandler{
-		handler:        router,
-		loggingHandler: handlers.CombinedLoggingHandler(writer, router),
+func logHTTPRequest(_ io.Writer, params handlers.LogFormatterParams) {
+	level := logrus.InfoLevel
+	if params.Request.Method == http.MethodGet {
+		level = logrus.DebugLevel
 	}
-}
-
-func (h filteredLoggingHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	switch req.Method {
-	case "GET":
-		if logrus.GetLevel() < logrus.DebugLevel {
-			h.handler.ServeHTTP(w, req)
-			return
-		}
+	if !logrus.IsLevelEnabled(level) {
+		return
 	}
-	h.loggingHandler.ServeHTTP(w, req)
+	logrus.WithFields(logrus.Fields{
+		"method":    params.Request.Method,
+		"path":      params.URL.RequestURI(),
+		"status":    params.StatusCode,
+		"size":      params.Size,
+		"remote":    params.Request.RemoteAddr,
+		"userAgent": params.Request.UserAgent(),
+	}).Log(level, "HTTP request")
 }
 
 func ValidateSnapshotLabels(labels map[string]string) (map[string]string, error) {
