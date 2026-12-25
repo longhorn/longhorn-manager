@@ -1185,6 +1185,58 @@ func areAllReplicaUnknownAndErrored(replicaModeMap map[string]longhorn.ReplicaMo
 	return true
 }
 
+func (c *VolumeController) isDiskEligibleForAutoSalvage(node *longhorn.Node, diskID string) (bool, string) {
+	var rejectReason string
+	for diskName, diskStatus := range node.Status.DiskStatus {
+		if diskStatus == nil || diskStatus.DiskUUID != diskID {
+			continue
+		}
+		readyCondition := types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeReady)
+		if readyCondition.Status != longhorn.ConditionStatusTrue {
+			if rejectReason == "" {
+				rejectReason = fmt.Sprintf("disk %v on node %v is not ready (status=%v, reason=%v, message=%v)", diskName, node.Name, readyCondition.Status, readyCondition.Reason, readyCondition.Message)
+			}
+			continue
+		}
+		schedulableCondition := types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeSchedulable)
+		if schedulableCondition.Status == longhorn.ConditionStatusTrue {
+			return true, ""
+		}
+		if schedulableCondition.Reason != string(longhorn.DiskConditionReasonDiskPressure) {
+			if rejectReason == "" {
+				rejectReason = fmt.Sprintf("disk %v on node %v is not schedulable (status=%v, reason=%v, message=%v)", diskName, node.Name, schedulableCondition.Status, schedulableCondition.Reason, schedulableCondition.Message)
+			}
+			continue
+		}
+		diskSpec, exists := node.Spec.Disks[diskName]
+		if !exists {
+			if rejectReason == "" {
+				rejectReason = fmt.Sprintf("disk %v on node %v is under disk pressure but its spec is missing", diskName, node.Name)
+			}
+			continue
+		}
+		info, err := c.scheduler.GetDiskSchedulingInfo(diskSpec, diskStatus)
+		if err != nil {
+			if rejectReason == "" {
+				rejectReason = fmt.Sprintf("failed to get scheduling info for disk %v on node %v under disk pressure: %v", diskName, node.Name, err)
+			}
+			continue
+		}
+		if !c.scheduler.IsDiskNotFull(info) {
+			if rejectReason == "" {
+				rejectReason = fmt.Sprintf("disk %v on node %v is under disk pressure and does not have enough actual free space (StorageAvailable=%v, StorageMaximum=%v, MinimalAvailablePercentage=%v%%)",
+					diskName, node.Name, info.StorageAvailable, info.StorageMaximum, info.MinimalAvailablePercentage)
+			}
+			continue
+		}
+		return true, ""
+	}
+	if rejectReason != "" {
+		return false, rejectReason
+	}
+	return false, fmt.Sprintf("disk ID %v is not found on node %v", diskID, node.Name)
+}
+
 func isAutoSalvageNeeded(rs map[string]*longhorn.Replica) bool {
 	if isFirstAttachment(rs) {
 		return areAllReplicasFailed(rs)
@@ -2138,6 +2190,7 @@ func (c *VolumeController) ReconcileVolumeState(v *longhorn.Volume, es map[strin
 				}
 				dataExists = true
 				if r.Spec.NodeID == "" || r.Spec.DiskID == "" {
+					log.WithField("replica", r.Name).Info("Skipping auto-salvage candidate: replica is missing node or disk assignment")
 					continue
 				}
 				// Skip salvage of linked-clone replicas when the source volume is gone.
@@ -2154,7 +2207,7 @@ func (c *VolumeController) ReconcileVolumeState(v *longhorn.Volume, es map[strin
 						continue
 					}
 					if !isHealthyAndActiveReplica(srcReplica, false) {
-						log.WithField("replica", r.Name).Debugf("Skipping salvage: source replica %v is not healthy yet", r.Spec.LinkedCloneSrcReplicaName)
+						log.WithField("replica", r.Name).Infof("Skipping auto-salvage candidate: source replica %v is not healthy yet", r.Spec.LinkedCloneSrcReplicaName)
 						continue
 					}
 				}
@@ -2162,22 +2215,16 @@ func (c *VolumeController) ReconcileVolumeState(v *longhorn.Volume, es map[strin
 					log.WithField("replica", r.Name).WithError(err).Warnf("Failed to check if node %v is still running for failed replica", r.Spec.NodeID)
 					continue
 				} else if isDownOrDeleted {
+					log.WithField("replica", r.Name).Infof("Skipping auto-salvage candidate: node %v is down or deleted", r.Spec.NodeID)
 					continue
 				}
 				node, err := c.ds.GetNodeRO(r.Spec.NodeID)
 				if err != nil {
 					log.WithField("replica", r.Name).WithError(err).Warnf("Failed to get node %v for failed replica", r.Spec.NodeID)
+					continue
 				}
-				diskSchedulable := false
-				for _, diskStatus := range node.Status.DiskStatus {
-					if diskStatus.DiskUUID == r.Spec.DiskID {
-						if types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeSchedulable).Status == longhorn.ConditionStatusTrue {
-							diskSchedulable = true
-							break
-						}
-					}
-				}
-				if !diskSchedulable {
+				if eligible, reason := c.isDiskEligibleForAutoSalvage(node, r.Spec.DiskID); !eligible {
+					log.WithField("replica", r.Name).Infof("Skipping auto-salvage candidate: %v", reason)
 					continue
 				}
 				failedAt, err := util.ParseTime(r.Spec.FailedAt)
@@ -2200,13 +2247,16 @@ func (c *VolumeController) ReconcileVolumeState(v *longhorn.Volume, es map[strin
 				salvaged := false
 				// Bring up the replicas for auto-salvage
 				for _, r := range failedUsableReplicas {
-					if util.TimestampWithinLimit(lastFailedAt, r.Spec.FailedAt, AutoSalvageTimeLimit) {
-						setReplicaFailedAt(r, "")
-						log.WithField("replica", r.Name).Warn("Automatically salvaging volume replica")
-						msg := fmt.Sprintf("Replica %v of volume %v will be automatically salvaged", r.Name, v.Name)
-						c.eventRecorder.Event(v, corev1.EventTypeWarning, constant.EventReasonAutoSalvaged, msg)
-						salvaged = true
+					if !util.TimestampWithinLimit(lastFailedAt, r.Spec.FailedAt, AutoSalvageTimeLimit) {
+						log.WithField("replica", r.Name).Infof("Skipping auto-salvage candidate: FailedAt %v is outside the auto-salvage time limit from the latest failure %v",
+							r.Spec.FailedAt, lastFailedAt)
+						continue
 					}
+					setReplicaFailedAt(r, "")
+					log.WithField("replica", r.Name).Warn("Automatically salvaging volume replica")
+					msg := fmt.Sprintf("Replica %v of volume %v will be automatically salvaged", r.Name, v.Name)
+					c.eventRecorder.Event(v, corev1.EventTypeWarning, constant.EventReasonAutoSalvaged, msg)
+					salvaged = true
 				}
 				if salvaged {
 					// remount the reattached volume later if possible

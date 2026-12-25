@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 
+	logrusTest "github.com/sirupsen/logrus/hooks/test"
 	. "gopkg.in/check.v1"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -187,6 +189,8 @@ type VolumeTestCase struct {
 	allowVolumeCreationWithDegradedAvailability string
 	// optional global setting to inject into fake client during test
 	snapshotGlobalSetting *longhorn.Setting
+
+	expectInfoLogs []string
 }
 
 func (s *TestSuite) TestVolumeLifeCycle(c *C) {
@@ -4500,6 +4504,206 @@ func (s *TestSuite) TestLocalVolumeNeverReplacesOrEvictsReplica(c *C) {
 	c.Assert(len(replicas.Items), Equals, 0)
 }
 
+func (s *TestSuite) TestIsDiskEligibleForAutoSalvage(c *C) {
+	testCases := map[string]struct {
+		readyStatus          longhorn.ConditionStatus
+		schedulableStatus    longhorn.ConditionStatus
+		schedulableReason    string
+		diskID               string
+		removeSpec           bool
+		storageMaximum       int64
+		storageAvailable     int64
+		storageScheduled     int64
+		expectEligible       bool
+		expectReasonContains string
+	}{
+		"schedulable disk": {
+			readyStatus:       longhorn.ConditionStatusTrue,
+			schedulableStatus: longhorn.ConditionStatusTrue,
+			diskID:            TestDiskID1,
+			expectEligible:    true,
+		},
+		"ready disk under scheduled-space disk pressure with enough actual free space": {
+			readyStatus:       longhorn.ConditionStatusTrue,
+			schedulableStatus: longhorn.ConditionStatusFalse,
+			schedulableReason: string(longhorn.DiskConditionReasonDiskPressure),
+			diskID:            TestDiskID1,
+			storageMaximum:    TestDiskSize,
+			storageAvailable:  TestDiskSize * 995 / 1000,
+			storageScheduled:  TestDiskSize * 2,
+			expectEligible:    true,
+		},
+		"ready disk under disk pressure without enough actual free space": {
+			readyStatus:          longhorn.ConditionStatusTrue,
+			schedulableStatus:    longhorn.ConditionStatusFalse,
+			schedulableReason:    string(longhorn.DiskConditionReasonDiskPressure),
+			diskID:               TestDiskID1,
+			storageMaximum:       TestDiskSize,
+			storageAvailable:     TestDiskSize * 24 / 100,
+			storageScheduled:     TestDiskSize * 2,
+			expectEligible:       false,
+			expectReasonContains: "does not have enough actual free space",
+		},
+		"disk is not ready": {
+			readyStatus:          longhorn.ConditionStatusFalse,
+			schedulableStatus:    longhorn.ConditionStatusTrue,
+			diskID:               TestDiskID1,
+			expectEligible:       false,
+			expectReasonContains: "is not ready",
+		},
+		"disk is unschedulable for another reason": {
+			readyStatus:          longhorn.ConditionStatusTrue,
+			schedulableStatus:    longhorn.ConditionStatusFalse,
+			schedulableReason:    string(longhorn.DiskConditionReasonDiskServiceUnreachable),
+			diskID:               TestDiskID1,
+			expectEligible:       false,
+			expectReasonContains: "is not schedulable",
+		},
+		"disk is not found on node": {
+			readyStatus:          longhorn.ConditionStatusTrue,
+			schedulableStatus:    longhorn.ConditionStatusTrue,
+			diskID:               "missing-disk-id",
+			expectEligible:       false,
+			expectReasonContains: "is not found on node",
+		},
+		"disk under disk pressure has no disk spec": {
+			readyStatus:          longhorn.ConditionStatusTrue,
+			schedulableStatus:    longhorn.ConditionStatusFalse,
+			schedulableReason:    string(longhorn.DiskConditionReasonDiskPressure),
+			diskID:               TestDiskID1,
+			removeSpec:           true,
+			expectEligible:       false,
+			expectReasonContains: "spec is missing",
+		},
+	}
+
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+		c.Assert(err, IsNil)
+
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		diskStatus := node.Status.DiskStatus[TestDiskID1]
+		if tc.storageMaximum != 0 {
+			diskStatus.StorageMaximum = tc.storageMaximum
+		}
+		if tc.storageAvailable != 0 {
+			diskStatus.StorageAvailable = tc.storageAvailable
+		}
+		diskStatus.StorageScheduled = tc.storageScheduled
+		diskStatus.Conditions = []longhorn.Condition{
+			newNodeCondition(longhorn.DiskConditionTypeReady, tc.readyStatus, ""),
+			newNodeCondition(longhorn.DiskConditionTypeSchedulable, tc.schedulableStatus, tc.schedulableReason),
+		}
+		if tc.removeSpec {
+			delete(node.Spec.Disks, TestDiskID1)
+		}
+
+		eligible, reason := vc.isDiskEligibleForAutoSalvage(node, tc.diskID)
+		c.Assert(eligible, Equals, tc.expectEligible, Commentf("scenario: %s", name))
+		if tc.expectEligible {
+			c.Assert(reason, Equals, "", Commentf("scenario: %s", name))
+		} else {
+			c.Assert(strings.Contains(reason, tc.expectReasonContains), Equals, true,
+				Commentf("scenario: %s, reason: %q", name, reason))
+		}
+	}
+}
+
+func newAutoSalvageDiskPressureTestCase() *VolumeTestCase {
+	tc := generateVolumeTestCaseTemplate()
+	tc.volume.Spec.NodeID = ""
+	tc.volume.Spec.RevisionCounterDisabled = true
+	tc.volume.Spec.NumberOfReplicas = 1
+	tc.volume.Status.State = longhorn.VolumeStateDetached
+	tc.volume.Status.Robustness = longhorn.VolumeRobustnessFaulted
+	tc.volume.Status.CurrentNodeID = ""
+	tc.volumeAutoSalvage = "true"
+
+	for name, r := range tc.replicas {
+		if r.Spec.NodeID != TestNode1 {
+			delete(tc.replicas, name)
+		}
+	}
+	for _, e := range tc.engines {
+		e.Status.CurrentState = longhorn.InstanceStateStopped
+		e.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{}
+		e.Status.SalvageExecuted = false
+		e.Spec.DesireState = longhorn.InstanceStateStopped
+	}
+	for _, r := range tc.replicas {
+		r.Status.CurrentState = longhorn.InstanceStateStopped
+		r.Spec.HealthyAt = getTestNow()
+		r.Spec.LastHealthyAt = r.Spec.HealthyAt
+		r.Spec.FailedAt = getTestNow()
+		r.Spec.LastFailedAt = r.Spec.FailedAt
+		r.Spec.DesireState = longhorn.InstanceStateStopped
+	}
+	return tc
+}
+
+func (s *TestSuite) TestAutoSalvageWithDiskPressure(c *C) {
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = false
+	}()
+
+	setDiskPressure := func(tc *VolumeTestCase, readyStatus longhorn.ConditionStatus, storageAvailable int64) {
+		for _, node := range tc.nodes {
+			diskStatus := node.Status.DiskStatus[TestDiskID1]
+			diskStatus.StorageMaximum = TestDiskSize
+			diskStatus.StorageAvailable = storageAvailable
+			diskStatus.StorageScheduled = TestDiskSize * 2
+			diskStatus.Conditions = []longhorn.Condition{
+				newNodeCondition(longhorn.DiskConditionTypeReady, readyStatus, ""),
+				newNodeCondition(longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusFalse, string(longhorn.DiskConditionReasonDiskPressure)),
+			}
+		}
+	}
+
+	positive := newAutoSalvageDiskPressureTestCase()
+	setDiskPressure(positive, longhorn.ConditionStatusTrue, TestDiskSize*995/1000)
+	positive.copyCurrentToExpect()
+	for _, e := range positive.expectEngines {
+		e.Spec.SalvageRequested = true
+	}
+	for _, r := range positive.expectReplicas {
+		r.Spec.FailedAt = ""
+	}
+	positive.expectVolume.Status.State = longhorn.VolumeStateDetached
+	positive.expectVolume.Status.CurrentImage = positive.volume.Spec.Image
+	positive.expectVolume.Status.CurrentNodeID = ""
+	positive.expectVolume.Status.Robustness = longhorn.VolumeRobustnessUnknown
+	positive.expectVolume.Status.LastAutoSalvagedAt = getTestNow()
+	positive.expectVolume.Status.RemountRequestedAt = getTestNow()
+
+	negative := newAutoSalvageDiskPressureTestCase()
+	setDiskPressure(negative, longhorn.ConditionStatusTrue, TestDiskSize*24/100)
+	negative.copyCurrentToExpect()
+	for _, e := range negative.expectEngines {
+		e.Spec.SalvageRequested = true
+	}
+	negative.expectVolume.Status.CurrentImage = negative.volume.Spec.Image
+	negative.expectVolume.Status.Conditions = setVolumeConditionWithoutTimestamp(negative.expectVolume.Status.Conditions,
+		longhorn.VolumeConditionTypeRestore, longhorn.ConditionStatusFalse, "", "")
+	negative.expectInfoLogs = []string{
+		"Skipping auto-salvage candidate",
+		"does not have enough actual free space",
+	}
+
+	testCases := map[string]*VolumeTestCase{
+		"ready disk pressure with enough actual free space salvages replica":   positive,
+		"ready disk pressure without enough actual free space rejects salvage": negative,
+	}
+	s.runTestCases(c, testCases)
+}
+
 func newVolume(name string, replicaCount int) *longhorn.Volume {
 	return &longhorn.Volume{
 		ObjectMeta: metav1.ObjectMeta{
@@ -4937,8 +5141,14 @@ func (s *TestSuite) runTestCases(c *C, testCases map[string]*VolumeTestCase) {
 			}
 		}
 
+		logHook := logrusTest.NewLocal(logrus.StandardLogger())
 		err = vc.syncVolume(getKey(v, c))
+		logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
 		c.Assert(err, IsNil)
+		for _, expectedLog := range tc.expectInfoLogs {
+			c.Assert(countLogEntries(logHook, logrus.InfoLevel, expectedLog) > 0, Equals, true,
+				Commentf("expected info log containing %q for case %q", expectedLog, name))
+		}
 
 		retV, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), v.Name, metav1.GetOptions{})
 		c.Assert(err, IsNil)
