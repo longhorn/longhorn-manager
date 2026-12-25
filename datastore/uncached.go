@@ -449,6 +449,13 @@ func (s *DataStore) GetLonghornSnapshotUncached(name string) (*longhorn.Snapshot
 	return s.lhClient.LonghornV1beta2().Snapshots(s.namespace).Get(context.TODO(), name, metav1.GetOptions{})
 }
 
+// GetLonghornBackupUncached returns the uncached Backup in the Longhorn namespace directly from the API server.
+// Direct retrieval from the API server should ideally only be used for one-shot tasks, but there may be other limited
+// situations in which it is necessary.
+func (s *DataStore) GetLonghornBackupUncached(name string) (*longhorn.Backup, error) {
+	return s.lhClient.LonghornV1beta2().Backups(s.namespace).Get(context.TODO(), name, metav1.GetOptions{})
+}
+
 // GetSnapshotGroupUncached returns the SnapshotGroup directly from the API
 // server, for decisions that must see the executor's latest writes rather
 // than the lister's copy.

@@ -252,6 +252,7 @@ const (
 	LonghornLabelCRDAPIVersion                   = "crd-api-version"
 	LonghornLabelVolumeAccessMode                = "volume-access-mode"
 	LonghornLabelFollowGlobalSetting             = "follow-global-setting"
+	LonghornLabelSystemBackup                    = "system-backup"
 	LonghornLabelSystemRestore                   = "system-restore"
 	LonghornLabelLastSkippedSystemRestore        = "last-skipped-system-restored"
 	LonghornLabelLastSkippedSystemRestoreAt      = "last-skipped-system-restored-at"
@@ -346,6 +347,17 @@ const (
 	// spec requires.
 	SnapshotGroupAnnotationCSIParameters = "longhorn.io/snapshot-group-csi-parameters"
 
+	// SystemBackupAnnotationCreator records the SystemBackup that created a
+	// Snapshot. Deletion uses it to find a probe snapshot that has no Backup.
+	SystemBackupAnnotationCreator = "longhorn.io/system-backup-creator"
+
+	// SystemBackupAnnotationOwners is the comma-separated list of SystemBackups
+	// that reference a Backup. It is the only owner record.
+	SystemBackupAnnotationOwners = "longhorn.io/system-backup-owners"
+
+	// SystemBackupAnnotationPendingSnapshots lists system-backup snapshots whose
+	// Backup was already released and whose deletion still has to succeed.
+	SystemBackupAnnotationPendingSnapshots = "longhorn.io/system-backup-pending-snapshots"
 	// SnapshotGroupCSITypeBackup is the LonghornLabelSnapshotGroupCSIType
 	// value the CSI driver stamps on a group it backs up after the snapshots;
 	// it matches the CSI driver's "bak" snapshot type.
@@ -947,6 +959,24 @@ func GetRecoveryBackendConfigMapLabels() map[string]string {
 	labels := GetBaseLabelsForSystemManagedComponent()
 	labels[GetLonghornLabelComponentKey()] = LonghornLabelRecoveryBackend
 	return labels
+}
+
+func GetSystemBackupLabelKey() string {
+	return GetLonghornLabelKey(LonghornLabelSystemBackup)
+}
+
+// GetSystemBackupLabels returns the label of Snapshot and Backup CRs created by
+// a SystemBackup. The owning SystemBackups are tracked in the Backup annotation
+// longhorn.io/system-backup-owners instead of the label value, which is limited
+// to 63 characters.
+func GetSystemBackupLabels() map[string]string {
+	return map[string]string{
+		GetSystemBackupLabelKey(): "true",
+	}
+}
+
+func IsCreatedBySystemBackup(labels map[string]string) bool {
+	return labels[GetSystemBackupLabelKey()] == "true"
 }
 
 func GetSystemRestoreInProgressLabel() map[string]string {
