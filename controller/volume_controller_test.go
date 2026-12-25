@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"testing"
@@ -1308,6 +1309,83 @@ func (s *TestSuite) TestVolumeLifeCycle(c *C) {
 	tc.replicaReplenishmentWaitInterval = strconv.Itoa(math.MaxInt32)
 	tc.copyCurrentToExpect()
 	testCases["replica rebuilding - delay replica replenishment"] = tc
+
+	s.runTestCases(c, testCases)
+}
+
+// https://github.com/longhorn/longhorn/issues/14798
+func (s *TestSuite) TestLiveUpgradeWithPendingMigration(c *C) {
+	datastore.SkipListerCheck = true
+
+	const oldImage = "longhorn-engine:old"
+
+	// The engine already runs the new image, and the volume does not record it yet.
+	newTestCase := func() (tc *VolumeTestCase, engine *longhorn.Engine) {
+		tc = generateVolumeTestCaseTemplate()
+		tc.replicaReplenishmentWaitInterval = strconv.Itoa(math.MaxInt32)
+		tc.volume.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+		tc.volume.Spec.Migratable = true
+		tc.volume.Spec.NumberOfReplicas = 3
+		tc.volume.Spec.NodeID = TestNode1
+		tc.volume.Spec.MigrationNodeID = TestNode2
+		tc.volume.Status.CurrentNodeID = TestNode1
+		tc.volume.Status.State = longhorn.VolumeStateAttached
+		tc.volume.Status.Robustness = longhorn.VolumeRobustnessDegraded
+		tc.volume.Status.LastDegradedAt = getTestNow()
+		tc.volume.Status.CurrentImage = oldImage
+		for _, engine = range tc.engines {
+			engine.Spec.NodeID = TestNode1
+			engine.Spec.DesireState = longhorn.InstanceStateRunning
+			engine.Status.CurrentState = longhorn.InstanceStateRunning
+			engine.Status.CurrentImage = TestEngineImage
+			engine.Status.CurrentSize = TestVolumeSize
+			engine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{}
+			engine.Status.ReplicaTransitionTimeMap = map[string]string{}
+		}
+		for _, oldReplica := range maps.Clone(tc.replicas) {
+			newReplica := newReplicaForVolume(tc.volume, engine, oldReplica.Spec.NodeID, oldReplica.Spec.DiskID)
+			newReplica.Spec.DataDirectoryName = oldReplica.Spec.DataDirectoryName
+			newReplica.Spec.Active = false
+			tc.replicas[newReplica.Name] = newReplica
+			oldReplica.Spec.Image = oldImage
+			for _, r := range []*longhorn.Replica{oldReplica, newReplica} {
+				r.Spec.DesireState = longhorn.InstanceStateRunning
+				r.Spec.HealthyAt = getTestNow()
+				r.Spec.LastHealthyAt = r.Spec.HealthyAt
+				r.Status.CurrentState = longhorn.InstanceStateRunning
+				r.Status.IP = randomIP()
+				r.Status.StorageIP = r.Status.IP
+				r.Status.Port = randomPort()
+			}
+			engine.Spec.ReplicaAddressMap[oldReplica.Name] = imutil.GetURL(oldReplica.Status.StorageIP, oldReplica.Status.Port)
+			engine.Spec.UpgradedReplicaAddressMap[newReplica.Name] = imutil.GetURL(newReplica.Status.StorageIP, newReplica.Status.Port)
+			engine.Status.ReplicaModeMap[newReplica.Name] = longhorn.ReplicaModeRW
+			engine.Status.ReplicaTransitionTimeMap[newReplica.Name] = getTestNow()
+		}
+		return tc, engine
+	}
+
+	testCases := map[string]*VolumeTestCase{}
+
+	tc, engine := newTestCase()
+	tc.copyCurrentToExpect()
+	tc.expectVolume.Status.CurrentImage = TestEngineImage
+	tc.expectEngines[engine.Name].Spec.ReplicaAddressMap = engine.Spec.UpgradedReplicaAddressMap
+	tc.expectEngines[engine.Name].Spec.UpgradedReplicaAddressMap = map[string]string{}
+	for _, r := range tc.expectReplicas {
+		r.Spec.Active = r.Spec.Image == TestEngineImage
+	}
+	testCases["migration is not started in the sync that finishes the live upgrade"] = tc
+
+	tc, engine = newTestCase()
+	engine.Spec.ReplicaAddressMap = engine.Spec.UpgradedReplicaAddressMap
+	engine.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	for _, r := range tc.replicas {
+		r.Spec.Active = r.Spec.Image == TestEngineImage
+	}
+	tc.copyCurrentToExpect()
+	tc.expectVolume.Status.CurrentImage = TestEngineImage
+	testCases["finishing the live upgrade again keeps the replica address map"] = tc
 
 	s.runTestCases(c, testCases)
 }
