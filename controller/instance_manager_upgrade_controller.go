@@ -40,6 +40,12 @@ const (
 	instanceManagerUpgradeRequeueAfter                 = 10 * time.Second
 	plannedDetachedReplicaAddressDetachedPrefix        = "detached:"
 	instanceManagerUpgradeAbortReasonSourceNodeDeleted = "source-node-deleted"
+	// instanceManagerUpgradeAbortReasonUnsupported means the upgrade failed because
+	// the node has a volume that live upgrade does not support. It is set without
+	// AbortRequested, since nothing was changed. A re-check keeps it until the
+	// checks run again, so it is not mistaken for a retry if the control status
+	// write is lost.
+	instanceManagerUpgradeAbortReasonUnsupported = "upgrade-unsupported"
 
 	sourceIMReadyWaitBuffer = 10 * time.Second
 )
@@ -618,6 +624,13 @@ func (imuc *InstanceManagerUpgradeController) enforceUpgradeTimeout(
 // manager on the node, initializes the engine relocation plan, and transitions
 // to the appropriate next state.
 func (imuc *InstanceManagerUpgradeController) reconcilePending(imu *longhorn.InstanceManagerUpgrade, log *logrus.Entry) error {
+	// Unsupported re-check markers are cleared before validation and restored if
+	// the node is still blocked.
+	if imu.Status.AbortReason == instanceManagerUpgradeAbortReasonUnsupported {
+		imu.Status.AbortReason = ""
+		imu.Status.ErrorMsg = ""
+	}
+
 	// Validate required spec fields.
 	if imu.Spec.TargetImage == "" || imu.Spec.NodeID == "" {
 		imu.Status.ErrorMsg = "missing required spec fields"
@@ -706,6 +719,7 @@ func (imuc *InstanceManagerUpgradeController) reconcilePending(imu *longhorn.Ins
 	if err := imuc.validateNodeSupportsLiveUpgrade(imu.Spec.NodeID); err != nil {
 		if errors.Is(err, errUpgradeUnsupported) {
 			imu.Status.ErrorMsg = err.Error()
+			imu.Status.AbortReason = instanceManagerUpgradeAbortReasonUnsupported
 			imu.Status.State = longhorn.InstanceManagerUpgradeStateFailed
 			return nil
 		}
@@ -754,6 +768,7 @@ func (imuc *InstanceManagerUpgradeController) reconcilePending(imu *longhorn.Ins
 	if err != nil {
 		if errors.Is(err, errUpgradeUnsupported) {
 			imu.Status.ErrorMsg = err.Error()
+			imu.Status.AbortReason = instanceManagerUpgradeAbortReasonUnsupported
 			imu.Status.State = longhorn.InstanceManagerUpgradeStateFailed
 			return nil
 		}
@@ -770,6 +785,7 @@ func (imuc *InstanceManagerUpgradeController) reconcilePending(imu *longhorn.Ins
 	if err != nil {
 		if errors.Is(err, errUpgradeUnsupported) {
 			imu.Status.ErrorMsg = err.Error()
+			imu.Status.AbortReason = instanceManagerUpgradeAbortReasonUnsupported
 			imu.Status.State = longhorn.InstanceManagerUpgradeStateFailed
 			return nil
 		}
