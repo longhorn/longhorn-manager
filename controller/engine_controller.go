@@ -88,6 +88,13 @@ var (
 	sizeUpdateLimit = 30 * time.Second
 	// number of consecutive actual size updates allowed during bursts
 	sizeUpdateBurst = 3
+
+	// snapshotCapacityErrorMessages are the messages of longhorn-engine's canDoSnapshot, which the rebuild passes on.
+	snapshotCapacityErrorMessages = []string{
+		"is equal or larger than snapshotMaxCount",
+		"snapshot count total is already too big",
+		"is not enough for head file",
+	}
 )
 
 const (
@@ -2927,17 +2934,25 @@ func (ec *EngineController) runRebuild(rc *rebuildContext, rebuildingEngineName 
 		defer rc.cleanupProxy.Close()
 	}
 
-	if rc.autoCleanup {
-		allowSnapshotPurge, err := ec.snapshotConcurrentLimiter.CanStartSnapshotPurge(rc.cleanupProxy, rc.currentEngine, ec.ds)
-		if err != nil {
-			rc.log.WithError(err).Error("Failed to check whether can start snapshot purge before rebuilding")
+	// A purge before the rebuild of a reused replica renames the snapshot that holds the data on the healthy replicas only.
+	// The rebuild then deletes the reused replica's valid copy and sends it again (longhorn/longhorn#11113).
+	// Skip it for a v1 volume; the purge after the rebuild runs when all replicas have the same chain.
+	// The exception is a volume whose snapshot capacity is reached:
+	// The rebuild takes a snapshot first and would fail without ever reaching the purge after it,
+	// so purge as before; the reused replica may then be sent in full.
+	skipPurge := rc.autoCleanup && shouldSkipPreRebuildPurge(rc.replica, rc.currentEngine, ec.volumeHasBackingImage(rc))
+	if skipPurge {
+		rc.log.Info("Skipping snapshot purge before rebuilding because the replica is reused and its data must stay in sync with the healthy replicas")
+		// A purge that is already running (for example after the rebuild of another reused replica) renames the snapshots of the healthy replicas.
+		// Do not start the rebuild under it: wait for it, without starting a new one.
+		if !ec.waitForSnapshotPurgeDone(rc.log, rc.currentEngine, rc.replicaName, rc.addr, rc.cleanupProxy) {
 			return
 		}
-		if !allowSnapshotPurge {
-			rc.log.Debugf("Cannot start SnapshotPurge for engine %v before rebuilding because the concurrent limit is reached", rc.currentEngine.Name)
-			return
+	} else if rc.autoCleanup {
+		if !types.IsDataEngineV2(rc.currentEngine.Spec.DataEngine) && isReusedReplicaRebuild(rc.replica) {
+			rc.log.Info("Purging snapshots before rebuilding the reused replica because the snapshot capacity of the volume may be reached or cannot be determined")
 		}
-		if !ec.waitForPreRebuildPurge(rc.log, rc.currentEngine, rc.replicaName, rc.addr, rc.cleanupProxy) {
+		if !ec.purgeBeforeRebuild(rc) {
 			return
 		}
 	}
@@ -2974,16 +2989,32 @@ func (ec *EngineController) runRebuild(rc *rebuildContext, rebuildingEngineName 
 			rc.log.WithError(localSyncErr).Warnf("Failed to initiate file local sync for replica %v, use remote sync", rc.replicaName)
 		}
 
-		if rc.engine.Spec.RequestedBackupRestore != "" {
-			if rc.engine.Spec.NodeID != "" {
-				ec.eventRecorder.Eventf(rc.engine, corev1.EventTypeNormal, constant.EventReasonRebuilding,
-					"Start rebuilding replica %v with Address %v for restore engine %v and volume %v", rc.replicaName, rc.addr, rc.engine.Name, rc.engine.Spec.VolumeName)
-				replicaAddErr = rc.rebuildProxy.ReplicaAdd(rc.rebuildObj, rc.replicaName, rc.replicaURL, true, rc.fastReplicaRebuild, localSync, rc.fileSyncHTTPClientTO, 0, rc.linkedCloneSource)
+		addReplica := func() error {
+			if rc.engine.Spec.RequestedBackupRestore != "" {
+				if rc.engine.Spec.NodeID != "" {
+					ec.eventRecorder.Eventf(rc.engine, corev1.EventTypeNormal, constant.EventReasonRebuilding,
+						"Start rebuilding replica %v with Address %v for restore engine %v and volume %v", rc.replicaName, rc.addr, rc.engine.Name, rc.engine.Spec.VolumeName)
+					return rc.rebuildProxy.ReplicaAdd(rc.rebuildObj, rc.replicaName, rc.replicaURL, true, rc.fastReplicaRebuild, localSync, rc.fileSyncHTTPClientTO, 0, rc.linkedCloneSource)
+				}
+				return nil
 			}
-		} else {
 			ec.eventRecorder.Eventf(rc.engine, corev1.EventTypeNormal, constant.EventReasonRebuilding,
 				"Start rebuilding replica %v with Address %v for normal engine %v and volume %v", rc.replicaName, rc.addr, rc.engine.Name, rc.engine.Spec.VolumeName)
-			replicaAddErr = rc.rebuildProxy.ReplicaAdd(rc.rebuildObj, rc.replicaName, rc.replicaURL, false, rc.fastReplicaRebuild, localSync, rc.fileSyncHTTPClientTO, rc.grpcTimeoutSeconds, rc.linkedCloneSource)
+			return rc.rebuildProxy.ReplicaAdd(rc.rebuildObj, rc.replicaName, rc.replicaURL, false, rc.fastReplicaRebuild, localSync, rc.fileSyncHTTPClientTO, rc.grpcTimeoutSeconds, rc.linkedCloneSource)
+		}
+
+		replicaAddErr = addReplica()
+		// The skip of the purge is a prediction.
+		// If the engine still refuses the snapshot that starts the rebuild because of its capacity, purge as the rebuild did before and try once more.
+		// The engine checks the capacity before it changes the replica, so the second attempt starts from the same state.
+		if replicaAddErr != nil && skipPurge && isSnapshotCapacityError(replicaAddErr) {
+			rc.log.WithError(replicaAddErr).Warn("The engine refused the snapshot of the rebuild because its capacity is reached, purging snapshots and trying again")
+			// The engine may have been taken over while the first attempt ran or after the long run purge here.
+			// Its new owner rebuilds the replica, and a purge from here would still run on the healthy replicas.
+			if !ec.isEngineOwner(rc.log, rc.currentEngine.Name) || !ec.purgeBeforeRebuild(rc) || !ec.isEngineOwner(rc.log, rc.currentEngine.Name) {
+				return
+			}
+			replicaAddErr = addReplica()
 		}
 	}
 
@@ -3016,6 +3047,143 @@ func (ec *EngineController) runRebuild(rc *rebuildContext, rebuildingEngineName 
 	}
 }
 
+// shouldSkipPreRebuildPurge returns true if the purge before a rebuild must be skipped:
+// The volume is a v1 volume, the replica is reused, and the engine can still take the snapshot that the rebuild starts with.
+// A v2 volume keeps the purge as before, because the rename-on-purge problem and its fix (longhorn/longhorn#11113) cover v1 volumes only.
+func shouldSkipPreRebuildPurge(r *longhorn.Replica, e *longhorn.Engine, hasBackingImage bool) bool {
+	return !types.IsDataEngineV2(e.Spec.DataEngine) && isReusedReplicaRebuild(r) && !isSnapshotCapacityReached(e, hasBackingImage)
+}
+
+// isReusedReplicaRebuild returns true if the replica being rebuilt is a failed replica that was reused, so its data may still match the healthy replicas.
+// A fresh replacement replica is also created with RebuildRetryCount set to the maximum,
+// but it was never read/write (LastHealthyAt is empty) and has no data to keep.
+func isReusedReplicaRebuild(r *longhorn.Replica) bool {
+	return IsRebuildingReplica(r) && r.Spec.LastHealthyAt != ""
+}
+
+// purgeBeforeRebuild purges the snapshots of the engine and waits for it. It returns false if the rebuild must not go on now.
+func (ec *EngineController) purgeBeforeRebuild(rc *rebuildContext) bool {
+	allowSnapshotPurge, err := ec.snapshotConcurrentLimiter.CanStartSnapshotPurge(rc.cleanupProxy, rc.currentEngine, ec.ds)
+	if err != nil {
+		rc.log.WithError(err).Error("Failed to check whether can start snapshot purge before rebuilding")
+		return false
+	}
+	if !allowSnapshotPurge {
+		rc.log.Debugf("Cannot start SnapshotPurge for engine %v before rebuilding because the concurrent limit is reached", rc.currentEngine.Name)
+		return false
+	}
+	return ec.waitForPreRebuildPurge(rc.log, rc.currentEngine, rc.replicaName, rc.addr, rc.cleanupProxy)
+}
+
+// isSnapshotCapacityError returns true if the engine refused the snapshot of a rebuild because the snapshot count or size limit of the volume is reached.
+func isSnapshotCapacityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, m := range snapshotCapacityErrorMessages {
+		if strings.Contains(err.Error(), m) {
+			return true
+		}
+	}
+	return false
+}
+
+// volumeHasBackingImage returns true if the volume of the rebuild has a backing image, or if that cannot be told.
+func (ec *EngineController) volumeHasBackingImage(rc *rebuildContext) bool {
+	volume, err := ec.ds.GetVolumeRO(rc.currentEngine.Spec.VolumeName)
+	if err != nil {
+		rc.log.WithError(err).Warn("Failed to get the volume to check its backing image, assuming it has one")
+		return true
+	}
+	return volume.Spec.BackingImage != ""
+}
+
+// isSnapshotCapacityReached returns true if the engine may not be able to take the snapshot that a rebuild starts with.
+// It follows the check of the engine before it creates that snapshot:
+// The snapshots that are not removed must be fewer than the snapshot max count of the volume,
+// the head must fit in what is left of the snapshot max size, and the disks of the replica, the removed ones included, must be fewer than the maximum total.
+// Purging removes the system snapshots that are marked removed, so it can make room only for the last limit, or for a system snapshot that is not marked removed yet.
+//
+// It is a prediction from the snapshot listing of the engine status, so it answers true, which keeps the purge as it was before the purge was skipped,
+// whenever it cannot be sure: a failed or missing listing, or a backing image.
+func isSnapshotCapacityReached(e *longhorn.Engine, hasBackingImage bool) bool {
+	// A failed listing leaves the map of an earlier poll in the status, which may predate the last snapshot taken.
+	// A map without the volume head has not been filled yet.
+	if e.Status.SnapshotsError != "" || e.Status.Snapshots[etypes.VolumeHeadName] == nil {
+		return true
+	}
+
+	usage := 0
+	for name, snapshot := range e.Status.Snapshots {
+		if snapshot == nil || name == etypes.VolumeHeadName || snapshot.Removed {
+			continue
+		}
+		usage++
+	}
+	// The replica of a backing-image volume looks for the name of the backing file at the wrong index,
+	// so the engine counts the backing file as one more snapshot, and its size in the size usage.
+	if hasBackingImage {
+		usage++
+	}
+	if limit := e.Spec.SnapshotMaxCount; limit > 0 && usage >= limit {
+		return true
+	}
+	if isSnapshotSizeCapacityReached(e, hasBackingImage) {
+		return true
+	}
+	// The engine refuses the rebuild snapshot when the replica has the maximum number of disks, removed ones included.
+	// The listing has all of them but the backing file of a backing-image volume.
+	total := len(e.Status.Snapshots)
+	if hasBackingImage {
+		total++
+	}
+	return total >= types.MaxSnapshotNum
+}
+
+// isSnapshotSizeCapacityReached returns true if the volume has a snapshot max size and the head file is larger than what is left of it,
+// which is how the engine refuses the rebuild snapshot. The sizes that the engine counts are the actual sizes of the snapshots in the chain of the volume head that are not removed.
+// A size that cannot be read is treated as reached: the purge then runs as it did before it was skipped for a reused replica, which is always safe.
+func isSnapshotSizeCapacityReached(e *longhorn.Engine, hasBackingImage bool) bool {
+	limit := e.Spec.SnapshotMaxSize
+	if limit <= 0 {
+		return false
+	}
+	// The engine adds the size of the backing file to the usage, and the listing does not have it.
+	if hasBackingImage {
+		return true
+	}
+
+	head := e.Status.Snapshots[etypes.VolumeHeadName]
+	if head == nil {
+		return true
+	}
+	headSize, err := strconv.ParseInt(head.Size, 10, 64)
+	if err != nil {
+		return true
+	}
+
+	// The engine sums only the chain of the volume head, so the snapshots of an inactive branch do not count.
+	// A missing or cyclic link means the chain cannot be trusted: treat it as reached.
+	var used int64
+	seen := map[string]bool{etypes.VolumeHeadName: true}
+	for name := head.Parent; name != ""; {
+		snapshot := e.Status.Snapshots[name]
+		if snapshot == nil || seen[name] {
+			return true
+		}
+		seen[name] = true
+		if !snapshot.Removed {
+			size, err := strconv.ParseInt(snapshot.Size, 10, 64)
+			if err != nil {
+				return true
+			}
+			used += size
+		}
+		name = snapshot.Parent
+	}
+	return headSize > limit-used
+}
+
 // waitForPreRebuildPurge starts a snapshot purge and waits for it to complete
 // before proceeding with replica rebuild. Returns true if rebuild should proceed.
 func (ec *EngineController) waitForPreRebuildPurge(
@@ -3040,6 +3208,17 @@ func (ec *EngineController) waitForPreRebuildPurge(
 	}
 
 	log.Info("Waiting for snapshot purge to complete before rebuilding")
+	return ec.waitForSnapshotPurgeDone(log, engine, replicaName, addr, cleanupProxy)
+}
+
+// waitForSnapshotPurgeDone waits until no replica of the engine is purging snapshots. It returns true if the rebuild should proceed.
+// It does not start a purge.
+// It reads the purge status from the engine through the proxy, not from the engine CR: the engine monitor refreshes the CR only
+// every few seconds, and it keeps the previous status when reading fails, so a purge that started a moment ago
+// (for example the one after the rebuild of another reused replica) can be missing from it.
+// A status that cannot be read counts as a purge that may still run: the wait goes on until the timeout.
+// The first read comes after one poll interval.
+func (ec *EngineController) waitForSnapshotPurgeDone(log *logrus.Entry, engine *longhorn.Engine, replicaName, addr string, proxy engineapi.EngineClientProxy) bool {
 	purgeDone := false
 	endTime := time.Now().Add(time.Duration(purgeWaitIntervalInSecond) * time.Second)
 	ticker := time.NewTicker(2 * EnginePollInterval)
@@ -3060,13 +3239,17 @@ func (ec *EngineController) waitForPreRebuildPurge(
 			return false
 		}
 
-		purgeDone = true
-		for _, purgeStatus := range latestEngine.Status.PurgeStatus {
-			if purgeStatus.IsPurging {
-				purgeDone = false
-				break
-			}
+		dataEngineObj, err := ec.ds.GetDataEngineObject(latestEngine)
+		if err != nil {
+			log.WithError(err).Error("Failed to get data engine object and wait for the purge before rebuilding")
+			return false
 		}
+		purgeStatus, err := proxy.SnapshotPurgeStatus(dataEngineObj)
+		if err != nil {
+			log.WithError(err).Warn("Failed to get snapshot purge status, keep waiting before rebuilding")
+			continue
+		}
+		purgeDone = !isSnapshotPurgeRunningOrUnknown(purgeStatus)
 	}
 	if !purgeDone {
 		log.Errorf("Timeout waiting for snapshot purge done before rebuilding, wait interval %v second", purgeWaitIntervalInSecond)
@@ -3076,6 +3259,21 @@ func (ec *EngineController) waitForPreRebuildPurge(
 		return false
 	}
 	return true
+}
+
+// isSnapshotPurgeRunningOrUnknown returns true if a replica is purging or its status cannot be trusted.
+// The engine reports a replica that it could not ask with an error and without a state. A purge that failed has the state
+// "error": it does not run, and the rebuild must not wait for it.
+func isSnapshotPurgeRunningOrUnknown(purgeStatus map[string]*longhorn.PurgeStatus) bool {
+	for _, status := range purgeStatus {
+		if status == nil || status.IsPurging || status.State == engineapi.ProcessStateInProgress {
+			return true
+		}
+		if status.Error != "" && status.State == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // handleRebuildFailure logs the error, removes the failed replica from the engine,
