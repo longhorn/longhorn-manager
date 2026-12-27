@@ -44,7 +44,20 @@ type ListenOpts struct {
 	// Setting this to true results in server logs appearing at an ERROR level.
 	DisplayServerLogs       bool
 	IgnoreTLSHandshakeError bool
+
+	// MaxHeaderValueCount sets http.Server.MaxHeaderValueCount on the HTTP and
+	// HTTPS servers: the maximum number of header values accepted in a request,
+	// where values sent as separate header lines count separately. Requests
+	// over the limit get a 431 response. If zero, DefaultMaxHeaderValueCount is
+	// used.
+	MaxHeaderValueCount int
 }
+
+// DefaultMaxHeaderValueCount is the default for ListenOpts.MaxHeaderValueCount.
+// It matches the Kubernetes API server, and is much higher than the net/http
+// default of 500 so that users with thousands of identity groups, sent one per
+// Impersonate-Group header line, are not rejected with a 431.
+const DefaultMaxHeaderValueCount = 16384
 
 var TLSHandshakeError = []byte("http: TLS handshake error")
 
@@ -81,6 +94,10 @@ func ListenAndServe(ctx context.Context, httpsPort, httpPort int, handler http.H
 		errorLog = log.New(writer, "", 0)
 	}
 
+	if opts.MaxHeaderValueCount == 0 {
+		opts.MaxHeaderValueCount = DefaultMaxHeaderValueCount
+	}
+
 	if opts.TLSListenerConfig.TLSConfig == nil {
 		opts.TLSListenerConfig.TLSConfig = &tls.Config{}
 	}
@@ -105,7 +122,8 @@ func ListenAndServe(ctx context.Context, httpsPort, httpPort int, handler http.H
 			BaseContext: func(listener net.Listener) context.Context {
 				return ctx
 			},
-			ErrorLog: errorLog,
+			ErrorLog:            errorLog,
+			MaxHeaderValueCount: opts.MaxHeaderValueCount,
 		}
 
 		go func() {
@@ -123,9 +141,10 @@ func ListenAndServe(ctx context.Context, httpsPort, httpPort int, handler http.H
 
 	if httpPort > 0 {
 		httpServer := http.Server{
-			Addr:     fmt.Sprintf("%s:%d", opts.BindHost, httpPort),
-			Handler:  handler,
-			ErrorLog: errorLog,
+			Addr:                fmt.Sprintf("%s:%d", opts.BindHost, httpPort),
+			Handler:             handler,
+			ErrorLog:            errorLog,
+			MaxHeaderValueCount: opts.MaxHeaderValueCount,
 			BaseContext: func(listener net.Listener) context.Context {
 				return ctx
 			},
