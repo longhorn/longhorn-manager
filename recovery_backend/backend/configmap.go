@@ -33,8 +33,8 @@ func (rb *RecoveryBackend) newConfigMap(namespace, name, version, smPodName stri
 
 	smName, ok := smPod.Labels[types.GetLonghornLabelKey(types.LonghornLabelShareManager)]
 	if !ok {
-		return nil, errors.Wrapf(err, "failed to get label %v from share manager pod %v",
-			types.GetLonghornLabelKey(types.LonghornLabelShareManager), smName)
+		return nil, errors.Errorf("failed to get label %v from share manager pod %v",
+			types.GetLonghornLabelKey(types.LonghornLabelShareManager), smPodName)
 	}
 	return &v1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -116,7 +116,7 @@ func (rb *RecoveryBackend) AddClientID(hostname, version string, clientID Client
 
 		dataStr := cm.Data[version]
 		if dataStr == "" {
-			return nil, errors.Wrapf(err, "failed to get data from recovery backend %v (version %v)", configMapName, version)
+			return nil, errors.Errorf("failed to get data from recovery backend %v (version %v)", configMapName, version)
 		}
 
 		data := map[ClientID][]RevokeFileHandle{}
@@ -154,12 +154,12 @@ func (rb *RecoveryBackend) RemoveClientID(hostname string, clientID ClientID) er
 
 		version, ok := cm.Annotations["version"]
 		if !ok {
-			return nil, errors.Wrapf(err, "failed to get version from configmap %v", configMapName)
+			return nil, errors.Errorf("failed to get version from configmap %v", configMapName)
 		}
 
 		dataStr := cm.Data[version]
 		if dataStr == "" {
-			return nil, errors.Wrapf(err, "failed to get data from recovery backend %v (version %v)", configMapName, version)
+			return nil, errors.Errorf("failed to get data from recovery backend %v (version %v)", configMapName, version)
 		}
 
 		data := map[ClientID][]RevokeFileHandle{}
@@ -198,7 +198,7 @@ func (rb *RecoveryBackend) ReadClientIDs(hostname string) ([]string, error) {
 
 	dataStr := cm.Data[version]
 	if dataStr == "" {
-		return []string{}, errors.Wrapf(err, "failed to get data from recovery backend %v (version %v)", configMapName, version)
+		return []string{}, errors.Errorf("failed to get data from recovery backend %v (version %v)", configMapName, version)
 	}
 
 	data := map[ClientID][]RevokeFileHandle{}
@@ -228,7 +228,7 @@ func (rb *RecoveryBackend) AddRevokeFilehandle(hostname, version string, clientI
 
 		dataStr := cm.Data[version]
 		if dataStr == "" {
-			return nil, errors.Wrapf(err, "failed to get data from recovery backend %v (version %v)", configMapName, version)
+			return nil, errors.Errorf("failed to get data from recovery backend %v (version %v)", configMapName, version)
 		}
 
 		data := map[ClientID][]RevokeFileHandle{}
