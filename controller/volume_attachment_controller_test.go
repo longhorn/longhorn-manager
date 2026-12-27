@@ -3,13 +3,18 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
+	"testing"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	. "gopkg.in/check.v1"
 
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
@@ -886,4 +891,258 @@ func generateVolumeAttachmentTestCaseTemplate(name string) *volumeAttachmentTest
 		volAttachment: newVolumeAttachment(name),
 		vol:           newVolume(name, 1),
 	}
+}
+
+func TestCleanupOrphanSnapshotAttachmentTickets(t *testing.T) {
+	datastore.SkipListerCheck = true
+
+	newFixture := func(t *testing.T, vol *longhorn.Volume, va *longhorn.VolumeAttachment, cachedSnaps, apiOnlySnaps []*longhorn.Snapshot) (*VolumeAttachmentController, *lhfake.Clientset) {
+		t.Helper()
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+		ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+
+		vac, err := NewLonghornVolumeAttachmentController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, TestOwnerID1, TestNamespace)
+		require.NoError(t, err)
+		vac.eventRecorder = record.NewFakeRecorder(100)
+		for i := range vac.cacheSyncs {
+			vac.cacheSyncs[i] = alwaysReady
+		}
+
+		lhFactory := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+		createdVol, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), vol, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, lhFactory.Volumes().Informer().GetIndexer().Add(createdVol))
+
+		createdVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Create(context.TODO(), va, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, lhFactory.VolumeAttachments().Informer().GetIndexer().Add(createdVA))
+
+		for _, snap := range cachedSnaps {
+			createdSnap, err := lhClient.LonghornV1beta2().Snapshots(TestNamespace).Create(context.TODO(), snap, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, lhFactory.Snapshots().Informer().GetIndexer().Add(createdSnap))
+		}
+		for _, snap := range apiOnlySnaps {
+			_, err := lhClient.LonghornV1beta2().Snapshots(TestNamespace).Create(context.TODO(), snap, metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
+
+		return vac, lhClient
+	}
+
+	makeVolumeSnap := func(name string) *longhorn.Snapshot {
+		snap := newSnapshot(name)
+		snap.Labels = types.GetVolumeLabels(TestVolumeName)
+		snap.Spec.Volume = TestVolumeName
+		return snap
+	}
+
+	makeSnapTicket := func(snapName, nodeID string) *longhorn.AttachmentTicket {
+		ticketID := longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snapName)
+		return &longhorn.AttachmentTicket{
+			ID:     ticketID,
+			Type:   longhorn.AttacherTypeSnapshotController,
+			NodeID: nodeID,
+			Parameters: map[string]string{
+				longhorn.AttachmentParameterDisableFrontend: longhorn.AnyValue,
+			},
+		}
+	}
+
+	t.Run("orphan ticket is removed and does not attach a detached volume", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		vol.Status.State = longhorn.VolumeStateDetached
+
+		orphanTicket := makeSnapTicket("orphan-snap-1", TestNode2)
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			orphanTicket.ID: orphanTicket,
+		}
+		va.Status.AttachmentTicketStatuses = map[string]*longhorn.AttachmentTicketStatus{
+			orphanTicket.ID: {ID: orphanTicket.ID, Satisfied: false},
+		}
+
+		vac, lhClient := newFixture(t, vol, va, nil, nil)
+		key, err := cache.MetaNamespaceKeyFunc(va)
+		require.NoError(t, err)
+		require.NoError(t, vac.syncHandler(key))
+
+		retVol, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), vol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, retVol.Spec.NodeID)
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), va.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, retVA.Spec.AttachmentTickets)
+		assert.Empty(t, retVA.Status.AttachmentTicketStatuses)
+	})
+
+	t.Run("attached volume held only by orphan ticket detaches", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		vol.Spec.NodeID = TestNode1
+		vol.Status.CurrentNodeID = TestNode1
+		vol.Status.State = longhorn.VolumeStateAttached
+
+		orphanTicket := makeSnapTicket("orphan-snap-attached", TestNode1)
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			orphanTicket.ID: orphanTicket,
+		}
+
+		vac, lhClient := newFixture(t, vol, va, nil, nil)
+		key, err := cache.MetaNamespaceKeyFunc(va)
+		require.NoError(t, err)
+		require.NoError(t, vac.syncHandler(key))
+
+		retVol, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), vol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, retVol.Spec.NodeID)
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), va.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, retVA.Spec.AttachmentTickets)
+	})
+
+	t.Run("multiple orphan tickets are removed while live snapshot and CSI tickets stay", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		vol.Spec.NodeID = TestNode1
+		vol.Status.CurrentNodeID = TestNode1
+		vol.Status.State = longhorn.VolumeStateAttached
+
+		liveSnap := makeVolumeSnap("live-snap-1")
+		liveTicket := makeSnapTicket(liveSnap.Name, TestNode1)
+		orphanTicket1 := makeSnapTicket("orphan-snap-1", TestNode2)
+		orphanTicket2 := makeSnapTicket("orphan-snap-2", TestNode2)
+		csiTicket := &longhorn.AttachmentTicket{
+			ID:         "csi-attacher-1",
+			Type:       longhorn.AttacherTypeCSIAttacher,
+			NodeID:     TestNode1,
+			Parameters: map[string]string{},
+		}
+
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			liveTicket.ID:    liveTicket,
+			orphanTicket1.ID: orphanTicket1,
+			orphanTicket2.ID: orphanTicket2,
+			csiTicket.ID:     csiTicket,
+		}
+
+		vac, lhClient := newFixture(t, vol, va, []*longhorn.Snapshot{liveSnap}, nil)
+		key, err := cache.MetaNamespaceKeyFunc(va)
+		require.NoError(t, err)
+		require.NoError(t, vac.syncHandler(key))
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), va.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, retVA.Spec.AttachmentTickets, liveTicket.ID)
+		assert.Contains(t, retVA.Spec.AttachmentTickets, csiTicket.ID)
+		assert.NotContains(t, retVA.Spec.AttachmentTickets, orphanTicket1.ID)
+		assert.NotContains(t, retVA.Spec.AttachmentTickets, orphanTicket2.ID)
+	})
+
+	t.Run("single ticket missing from cache but present on API server is preserved", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		vol.Status.State = longhorn.VolumeStateDetached
+
+		apiOnlySnap := makeVolumeSnap("fresh-snap-1")
+		freshTicket := makeSnapTicket(apiOnlySnap.Name, TestNode1)
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			freshTicket.ID: freshTicket,
+		}
+
+		vac, lhClient := newFixture(t, vol, va, nil, []*longhorn.Snapshot{apiOnlySnap})
+		key, err := cache.MetaNamespaceKeyFunc(va)
+		require.NoError(t, err)
+		require.NoError(t, vac.syncHandler(key))
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), va.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, retVA.Spec.AttachmentTickets, freshTicket.ID)
+	})
+
+	t.Run("multiple tickets missing from cache preserve API-present snapshot and remove orphan", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		vol.Status.State = longhorn.VolumeStateDetached
+
+		apiOnlySnap := makeVolumeSnap("fresh-snap-2")
+		freshTicket := makeSnapTicket(apiOnlySnap.Name, TestNode1)
+		orphanTicket := makeSnapTicket("orphan-snap-3", TestNode2)
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			freshTicket.ID:  freshTicket,
+			orphanTicket.ID: orphanTicket,
+		}
+
+		vac, lhClient := newFixture(t, vol, va, nil, []*longhorn.Snapshot{apiOnlySnap})
+		key, err := cache.MetaNamespaceKeyFunc(va)
+		require.NoError(t, err)
+		require.NoError(t, vac.syncHandler(key))
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), va.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, retVA.Spec.AttachmentTickets, freshTicket.ID)
+		assert.NotContains(t, retVA.Spec.AttachmentTickets, orphanTicket.ID)
+	})
+
+	t.Run("truncated 253-char snapshot ticket ID preserves live snapshot and removes orphan", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		vol.Status.State = longhorn.VolumeStateDetached
+
+		longLiveName := "live-" + strings.Repeat("a", 240)
+		longOrphanName := "gone-" + strings.Repeat("b", 240)
+		liveSnap := makeVolumeSnap(longLiveName)
+		liveTicket := makeSnapTicket(longLiveName, TestNode1)
+		orphanTicket := makeSnapTicket(longOrphanName, TestNode2)
+		require.Len(t, liveTicket.ID, maxAttachmentTicketIDLength)
+		require.Len(t, orphanTicket.ID, maxAttachmentTicketIDLength)
+
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			liveTicket.ID:   liveTicket,
+			orphanTicket.ID: orphanTicket,
+		}
+
+		vac, lhClient := newFixture(t, vol, va, []*longhorn.Snapshot{liveSnap}, nil)
+		key, err := cache.MetaNamespaceKeyFunc(va)
+		require.NoError(t, err)
+		require.NoError(t, vac.syncHandler(key))
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), va.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Contains(t, retVA.Spec.AttachmentTickets, liveTicket.ID)
+		assert.NotContains(t, retVA.Spec.AttachmentTickets, orphanTicket.ID)
+	})
+
+	t.Run("enqueueForSnapshotDeletion enqueues VA only when snapshot ticket is present", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+
+		orphanTicket := makeSnapTicket("snap-with-ticket", TestNode1)
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			orphanTicket.ID: orphanTicket,
+		}
+
+		vac, _ := newFixture(t, vol, va, nil, nil)
+
+		vac.enqueueForSnapshotDeletion(makeVolumeSnap("snap-without-ticket"))
+		assert.Equal(t, 0, vac.queue.Len())
+
+		vac.enqueueForSnapshotDeletion(makeVolumeSnap("snap-with-ticket"))
+		assert.Equal(t, 1, vac.queue.Len())
+	})
 }
