@@ -506,3 +506,259 @@ func TestSnapshotControllerWarnIfHookPolicyBypassed(t *testing.T) {
 		assert.Empty(t, f.events())
 	})
 }
+
+func TestIsSnapshotRemovedFromRunningEngine(t *testing.T) {
+	runningEngine := func() *longhorn.Engine {
+		e := &longhorn.Engine{
+			Spec: longhorn.EngineSpec{
+				Active: true,
+			},
+			Status: longhorn.EngineStatus{
+				InstanceStatus: longhorn.InstanceStatus{
+					CurrentState: longhorn.InstanceStateRunning,
+				},
+				Snapshots: map[string]*longhorn.SnapshotInfo{
+					"volume-head": {Name: "volume-head"},
+				},
+			},
+		}
+		return e
+	}
+
+	testCases := []struct {
+		name     string
+		snap     *longhorn.Snapshot
+		engine   *longhorn.Engine
+		expected bool
+	}{
+		{
+			name: "system snapshot absent from active running engine",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "sys-snap-1"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: false},
+			},
+			engine:   runningEngine(),
+			expected: true,
+		},
+		{
+			name: "user snapshot with CreationTime absent from active running engine",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "user-snap-1"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: true},
+				Status:     longhorn.SnapshotStatus{CreationTime: TestTimeNow},
+			},
+			engine:   runningEngine(),
+			expected: true,
+		},
+		{
+			name: "freshly requested user snapshot without CreationTime is not treated as removed",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "user-snap-new"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: true},
+				Status:     longhorn.SnapshotStatus{RequestedTime: TestTimeNow},
+			},
+			engine:   runningEngine(),
+			expected: false,
+		},
+		{
+			name: "snapshot still present in engine Status.Snapshots",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "sys-snap-present"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: false},
+			},
+			engine: func() *longhorn.Engine {
+				e := runningEngine()
+				e.Status.Snapshots["sys-snap-present"] = &longhorn.SnapshotInfo{Name: "sys-snap-present"}
+				return e
+			}(),
+			expected: false,
+		},
+		{
+			name: "engine stopped",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "sys-snap-1"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: false},
+			},
+			engine: func() *longhorn.Engine {
+				e := runningEngine()
+				e.Status.CurrentState = longhorn.InstanceStateStopped
+				return e
+			}(),
+			expected: false,
+		},
+		{
+			name: "engine inactive",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "sys-snap-1"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: false},
+			},
+			engine: func() *longhorn.Engine {
+				e := runningEngine()
+				e.Spec.Active = false
+				return e
+			}(),
+			expected: false,
+		},
+		{
+			name: "engine snapshots list empty",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "sys-snap-1"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: false},
+			},
+			engine: func() *longhorn.Engine {
+				e := runningEngine()
+				e.Status.Snapshots = nil
+				return e
+			}(),
+			expected: false,
+		},
+		{
+			name: "engine snapshots error present",
+			snap: &longhorn.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: "sys-snap-1"},
+				Spec:       longhorn.SnapshotSpec{CreateSnapshot: false},
+			},
+			engine: func() *longhorn.Engine {
+				e := runningEngine()
+				e.Status.SnapshotsError = "rpc timeout"
+				return e
+			}(),
+			expected: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, isSnapshotRemovedFromRunningEngine(tc.snap, tc.engine))
+		})
+	}
+}
+
+func TestSnapshotDeletionAlreadyRemovedFromRunningEngine(t *testing.T) {
+	datastore.SkipListerCheck = true
+
+	setup := func(t *testing.T, snap *longhorn.Snapshot, initialTickets map[string]*longhorn.AttachmentTicket) (*SnapshotController, *lhfake.Clientset, string) {
+		t.Helper()
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+		ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+
+		sc, err := NewSnapshotController(
+			logrus.StandardLogger(), ds, scheme.Scheme, kubeClient,
+			TestNamespace, TestOwnerID1, nil,
+			util.NewAtomicCounter(), NewSnapshotConcurrentLimiter(),
+		)
+		require.NoError(t, err)
+		sc.nowHandler = getTestNow
+
+		lhFactory := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		createdVol, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), vol, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, lhFactory.Volumes().Informer().GetIndexer().Add(createdVol))
+
+		engine := newEngineForVolume(createdVol)
+		engine.Spec.Active = true
+		engine.Status.CurrentImage = engine.Spec.Image
+		engine.Status.CurrentState = longhorn.InstanceStateRunning
+		engine.Status.Snapshots = map[string]*longhorn.SnapshotInfo{
+			"volume-head": {Name: "volume-head"},
+		}
+		createdEngine, err := lhClient.LonghornV1beta2().Engines(TestNamespace).Create(context.TODO(), engine, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, lhFactory.Engines().Informer().GetIndexer().Add(createdEngine))
+
+		vaName := types.GetLHVolumeAttachmentNameFromVolumeName(TestVolumeName)
+		va := &longhorn.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      vaName,
+				Namespace: TestNamespace,
+			},
+			Spec: longhorn.VolumeAttachmentSpec{
+				Volume:            TestVolumeName,
+				AttachmentTickets: initialTickets,
+			},
+		}
+		createdVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Create(context.TODO(), va, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, lhFactory.VolumeAttachments().Informer().GetIndexer().Add(createdVA))
+
+		createdSnap, err := lhClient.LonghornV1beta2().Snapshots(TestNamespace).Create(context.TODO(), snap, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, lhFactory.Snapshots().Informer().GetIndexer().Add(createdSnap))
+
+		return sc, lhClient, vaName
+	}
+
+	t.Run("system snapshot deletion does not create an attachment ticket", func(t *testing.T) {
+		now := metav1.Now()
+		snap := newSnapshot("sys-snap-removed")
+		snap.Spec.Volume = TestVolumeName
+		snap.Spec.CreateSnapshot = false
+		snap.Finalizers = []string{longhorn.SchemeGroupVersion.Group}
+		snap.DeletionTimestamp = &now
+
+		csiTicketID := "csi-attacher-1"
+		sc, lhClient, vaName := setup(t, snap, map[string]*longhorn.AttachmentTicket{
+			csiTicketID: {
+				ID:         csiTicketID,
+				Type:       longhorn.AttacherTypeCSIAttacher,
+				NodeID:     TestOwnerID1,
+				Parameters: map[string]string{},
+			},
+		})
+
+		key, err := cache.MetaNamespaceKeyFunc(snap)
+		require.NoError(t, err)
+		require.NoError(t, sc.syncHandler(key))
+
+		retSnap, err := lhClient.LonghornV1beta2().Snapshots(TestNamespace).Get(context.TODO(), snap.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, util.FinalizerExists(longhorn.SchemeGroupVersion.Group, retSnap))
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), vaName, metav1.GetOptions{})
+		require.NoError(t, err)
+		snapTicketID := longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snap.Name)
+		assert.NotContains(t, retVA.Spec.AttachmentTickets, snapTicketID)
+		assert.Contains(t, retVA.Spec.AttachmentTickets, csiTicketID)
+	})
+
+	t.Run("already-removed snapshot cleans up any pre-existing ticket and finalizer", func(t *testing.T) {
+		now := metav1.Now()
+		snap := newSnapshot("user-snap-removed")
+		snap.Spec.Volume = TestVolumeName
+		snap.Spec.CreateSnapshot = true
+		snap.Status.RequestedTime = TestTimeNow
+		snap.Status.CreationTime = TestTimeNow
+		snap.Finalizers = []string{longhorn.SchemeGroupVersion.Group}
+		snap.DeletionTimestamp = &now
+
+		snapTicketID := longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snap.Name)
+		sc, lhClient, vaName := setup(t, snap, map[string]*longhorn.AttachmentTicket{
+			snapTicketID: {
+				ID:         snapTicketID,
+				Type:       longhorn.AttacherTypeSnapshotController,
+				NodeID:     TestOwnerID1,
+				Parameters: map[string]string{},
+			},
+		})
+
+		key, err := cache.MetaNamespaceKeyFunc(snap)
+		require.NoError(t, err)
+		require.NoError(t, sc.syncHandler(key))
+
+		retSnap, err := lhClient.LonghornV1beta2().Snapshots(TestNamespace).Get(context.TODO(), snap.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.False(t, util.FinalizerExists(longhorn.SchemeGroupVersion.Group, retSnap))
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), vaName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotContains(t, retVA.Spec.AttachmentTickets, snapTicketID)
+	})
+}

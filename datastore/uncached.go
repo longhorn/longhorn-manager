@@ -449,6 +449,18 @@ func (s *DataStore) GetLonghornSnapshotUncached(name string) (*longhorn.Snapshot
 	return s.lhClient.LonghornV1beta2().Snapshots(s.namespace).Get(context.TODO(), name, metav1.GetOptions{})
 }
 
+// ListVolumeSnapshotsUncached returns the uncached Snapshots for the given volume
+// directly from the API server.
+func (s *DataStore) ListVolumeSnapshotsUncached(volumeName string) (*longhorn.SnapshotList, error) {
+	selector, err := getVolumeSelector(volumeName)
+	if err != nil {
+		return nil, err
+	}
+	return s.lhClient.LonghornV1beta2().Snapshots(s.namespace).List(context.TODO(), metav1.ListOptions{
+		LabelSelector: selector.String(),
+	})
+}
+
 // GetSnapshotGroupUncached returns the SnapshotGroup directly from the API
 // server, for decisions that must see the executor's latest writes rather
 // than the lister's copy.
