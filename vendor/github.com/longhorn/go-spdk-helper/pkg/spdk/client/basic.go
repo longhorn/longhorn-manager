@@ -9,6 +9,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/longhorn/go-spdk-helper/pkg/jsonrpc"
+
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 )
 
@@ -40,6 +41,15 @@ func (c *Client) BdevGetBdevs(name string, timeout uint64) (bdevInfoList []spdkt
 	}
 
 	return bdevInfoList, json.Unmarshal(cmdOutput, &bdevInfoList)
+}
+
+// BdevWaitForExamine waits until all the bdev modules finish examining the
+// registered bdevs, e.g., until the lvstore on a newly attached bdev is loaded.
+func (c *Client) BdevWaitForExamine() (err error) {
+	// Loading an lvstore during the examination may need a long blob recovery
+	// if the spdk_tgt is not shutdown gracefully.
+	_, err = c.jsonCli.SendCommandWithLongTimeout("bdev_wait_for_examine", nil)
+	return err
 }
 
 // BdevAioCreate constructs Linux AIO bdev.
@@ -812,14 +822,26 @@ func (c *Client) BdevLvolRename(oldName, newName string) (renamed bool, err erro
 //
 //	 	"uuid": Optional. Create the raid bdev with specific uuid
 func (c *Client) BdevRaidCreate(name string, raidLevel spdktypes.BdevRaidLevel, stripSizeKb uint32, baseBdevs []string, uuid string) (created bool, err error) {
+	return c.BdevRaidCreateWithOptions(name, raidLevel, stripSizeKb, baseBdevs, uuid, spdktypes.BdevRaidCreateOptions{})
+}
+
+// BdevRaidCreateWithOptions constructs a new RAID bdev like BdevRaidCreate, with the optional
+// parameters of the Longhorn SPDK.
+//
+//	"opts.DisableAutoResize": Optional. If true, the RAID bdev does not resize when a base bdev
+//	is resized, and grows only through BdevRaidResize. SPDK applies it before adding the base
+//	bdevs, so no base bdev resize event can grow the RAID bdev. An SPDK without this parameter
+//	fails the creation instead of ignoring it.
+func (c *Client) BdevRaidCreateWithOptions(name string, raidLevel spdktypes.BdevRaidLevel, stripSizeKb uint32, baseBdevs []string, uuid string, opts spdktypes.BdevRaidCreateOptions) (created bool, err error) {
 	if raidLevel != spdktypes.BdevRaidLevel0 && raidLevel != spdktypes.BdevRaidLevelRaid0 && raidLevel != spdktypes.BdevRaidLevel5f && raidLevel != spdktypes.BdevRaidLevelRaid5f {
 		stripSizeKb = 0
 	}
 	req := spdktypes.BdevRaidCreateRequest{
-		Name:        name,
-		RaidLevel:   raidLevel,
-		StripSizeKb: stripSizeKb,
-		BaseBdevs:   baseBdevs,
+		Name:              name,
+		RaidLevel:         raidLevel,
+		StripSizeKb:       stripSizeKb,
+		BaseBdevs:         baseBdevs,
+		DisableAutoResize: opts.DisableAutoResize,
 	}
 
 	if uuid != "" {
@@ -970,6 +992,34 @@ func (c *Client) BdevRaidGrowBaseBdev(raidName, baseBdevName string) (growed boo
 	return growed, json.Unmarshal(cmdOutput, &growed)
 }
 
+// BdevRaidResize recalculates the size of a raid bdev from its current base bdevs.
+// A raid bdev created with DisableAutoResize (BdevRaidCreateWithOptions) does not resize when
+// a base bdev is resized; like EC bdevs with BdevEcResize, it grows only through this call.
+// The call also works for other raid bdevs, for example after a smaller base bdev was removed.
+// When nothing changes, the call succeeds with Resized false and the current block count.
+// It fails with -EBUSY while a base bdev is being removed or added, a background process
+// runs, or a base bdev is faulty; the caller can retry later.
+//
+//	"name": Required. The RAID bdev name.
+//
+//	"expectedSizeInMib": Optional. The minimum size in MiB that the RAID bdev must reach
+//	(raid1 only). SPDK checks it before resizing: if a base bdev is smaller, the call fails
+//	with -ENOSPC and the RAID bdev keeps its size. 0 omits it, and the RAID bdev then takes
+//	the size of its base bdevs.
+func (c *Client) BdevRaidResize(name string, expectedSizeInMib uint64) (resp spdktypes.BdevRaidResizeResponse, err error) {
+	req := spdktypes.BdevRaidResizeRequest{
+		Name:              name,
+		ExpectedSizeInMib: expectedSizeInMib,
+	}
+
+	cmdOutput, err := c.jsonCli.SendCommand("bdev_raid_resize", req)
+	if err != nil {
+		return resp, err
+	}
+
+	return resp, json.Unmarshal(cmdOutput, &resp)
+}
+
 // BdevNvmeAttachController constructs NVMe bdev.
 //
 //	"name": Name of the NVMe controller. And the corresponding bdev nvme name are same as the nvme namespace name, which is `{ControllerName}n1`
@@ -991,8 +1041,10 @@ func (c *Client) BdevRaidGrowBaseBdev(raidName, baseBdevName string) (growed boo
 // "fastIOFailTimeoutSec": Fast I/O failure timeout in seconds
 //
 // "multipath": Multipathing behavior: disable, failover, multipath. Default is failover
+//
+// "hostNQN": Optional. NQN this initiator presents to the target. SPDK generates one if it is empty.
 func (c *Client) BdevNvmeAttachController(name, subnqn, traddr, trsvcid string, trtype spdktypes.NvmeTransportType, adrfam spdktypes.NvmeAddressFamily,
-	ctrlrLossTimeoutSec, reconnectDelaySec, fastIOFailTimeoutSec int32, multipath string) (bdevNameList []string, err error) {
+	ctrlrLossTimeoutSec, reconnectDelaySec, fastIOFailTimeoutSec int32, multipath, hostNQN string) (bdevNameList []string, err error) {
 	req := spdktypes.BdevNvmeAttachControllerRequest{
 		Name: name,
 		NvmeTransportID: spdktypes.NvmeTransportID{
@@ -1002,6 +1054,7 @@ func (c *Client) BdevNvmeAttachController(name, subnqn, traddr, trsvcid string, 
 			Trsvcid: trsvcid,
 			Adrfam:  adrfam,
 		},
+		Hostnqn:              hostNQN,
 		CtrlrLossTimeoutSec:  ctrlrLossTimeoutSec,
 		ReconnectDelaySec:    reconnectDelaySec,
 		FastIOFailTimeoutSec: fastIOFailTimeoutSec,
@@ -1064,6 +1117,34 @@ func (c *Client) BdevNvmeGetControllers(name string) (controllerInfoList []spdkt
 	}
 
 	return controllerInfoList, json.Unmarshal(cmdOutput, &controllerInfoList)
+}
+
+// BdevNvmeGetIoPaths gets I/O paths of active NVMe bdevs. An I/O path is the
+// pairing of a namespace bdev with one controller's I/O qpair on one poll group
+// thread. A bdev has multiple I/O paths when it is attached through multiple
+// controllers (multipath) or used by multiple poll group threads.
+//
+//	"name": Optional. Name of the namespace bdev, e.g. "Nvme0n1". If this is not
+//	        specified, the function will list I/O paths of all NVMe bdevs.
+//	        Note that this is not the controller name ("Nvme0"). A controller
+//	        name matches nothing: every poll group is still returned, each
+//	        with an empty io_paths list, and there is no error.
+func (c *Client) BdevNvmeGetIoPaths(name string) (pollGroups []spdktypes.BdevNvmePollGroupIoPaths, err error) {
+	req := spdktypes.BdevNvmeGetIoPathsRequest{
+		Name: name,
+	}
+
+	cmdOutput, err := c.jsonCli.SendCommand("bdev_nvme_get_io_paths", req)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp spdktypes.BdevNvmeGetIoPathsResponse
+	if err := json.Unmarshal(cmdOutput, &resp); err != nil {
+		return nil, err
+	}
+
+	return resp.PollGroups, nil
 }
 
 // BdevNvmeGetControllerHealthInfo retrieves health information for a specified
@@ -1201,10 +1282,13 @@ func (c *Client) NvmfGetTransports(trtype spdktypes.NvmeTransportType, tgtName s
 // NvmfCreateSubsystem constructs an NVMe over Fabrics target subsystem..
 //
 //	"nqn": Required. Subsystem NQN.
-func (c *Client) NvmfCreateSubsystem(nqn string) (created bool, err error) {
+//
+//	"allowAnyHost": Required. If false, only host NQNs added via NvmfSubsystemAddHost can
+//	                connect, and the subsystem is hidden from the discovery log page of other hosts.
+func (c *Client) NvmfCreateSubsystem(nqn string, allowAnyHost bool) (created bool, err error) {
 	req := spdktypes.NvmfCreateSubsystemRequest{
 		Nqn:          nqn,
-		AllowAnyHost: true,
+		AllowAnyHost: allowAnyHost,
 	}
 
 	cmdOutput, err := c.jsonCli.SendCommand("nvmf_create_subsystem", req)
@@ -1236,6 +1320,26 @@ func (c *Client) NvmfCreateSubsystemWithCntlid(nqn string, minCntlid, maxCntlid 
 	}
 
 	return created, json.Unmarshal(cmdOutput, &created)
+}
+
+// NvmfSubsystemAddHost adds a host NQN to the allowed list of an NVMe-oF target subsystem.
+// It takes effect only if the subsystem is created with allowAnyHost being false.
+//
+//	"nqn": Required. Subsystem NQN.
+//
+//	"hostNQN": Required. The host NQN allowed to connect to the subsystem.
+func (c *Client) NvmfSubsystemAddHost(nqn, hostNQN string) (added bool, err error) {
+	req := spdktypes.NvmfSubsystemAddHostRequest{
+		Nqn:  nqn,
+		Host: hostNQN,
+	}
+
+	cmdOutput, err := c.jsonCli.SendCommand("nvmf_subsystem_add_host", req)
+	if err != nil {
+		return false, err
+	}
+
+	return added, json.Unmarshal(cmdOutput, &added)
 }
 
 // NvmfDeleteSubsystem constructs an NVMe over Fabrics target subsystem..
