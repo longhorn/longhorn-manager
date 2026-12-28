@@ -53,6 +53,7 @@ func (s *Server) ReplicaCreate(ctx context.Context, req *spdkrpc.ReplicaCreateRe
 		// Always update the replica map
 		s.Lock()
 		s.replicaMap[req.Name] = r
+		delete(s.replicaCreatingMap, req.Name)
 		s.replicaMapGen++
 		s.Unlock()
 	}()
@@ -69,7 +70,7 @@ func (s *Server) ReplicaCreate(ctx context.Context, req *spdkrpc.ReplicaCreateRe
 		}
 	}
 
-	return r.Create(spdkClient, req.PortCount, s.portAllocator, backingImage)
+	return serverReplicaCreate(r, spdkClient, req.PortCount, s.portAllocator, backingImage)
 }
 
 // ReplicaDelete deletes a replica

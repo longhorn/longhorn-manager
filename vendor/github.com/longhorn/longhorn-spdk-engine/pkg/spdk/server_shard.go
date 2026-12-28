@@ -34,6 +34,7 @@ func (s *Server) ShardCreate(ctx context.Context, req *spdkrpc.ShardCreateReques
 	defer func() {
 		s.Lock()
 		s.shardMap[shard.Name] = shard
+		delete(s.shardCreatingMap, shard.Name)
 		s.shardMapGen++
 		s.Unlock()
 	}()
@@ -42,7 +43,7 @@ func (s *Server) ShardCreate(ctx context.Context, req *spdkrpc.ShardCreateReques
 	spdkClient := s.spdkClient
 	s.RUnlock()
 
-	return shard.Create(spdkClient, s.portAllocator)
+	return serverShardCreate(shard, spdkClient, s.portAllocator)
 }
 
 func (s *Server) ShardDelete(ctx context.Context, req *spdkrpc.ShardDeleteRequest) (ret *emptypb.Empty, err error) {
@@ -223,5 +224,7 @@ func (s *Server) getOrCreateShard(req *spdkrpc.ShardCreateRequest) (*Shard, erro
 		return nil, grpcstatus.Errorf(grpccodes.NotFound, "lvstore %v(%v) does not exist for shard %v creation", req.LvsName, req.LvsUuid, name)
 	}
 
-	return NewShard(req.VolumeName, req.SlotIndex, req.LvsName, req.LvsUuid, req.SizeBytes, s.updateChs[types.InstanceTypeShard]), nil
+	shard := NewShard(req.VolumeName, req.SlotIndex, req.LvsName, req.LvsUuid, req.SizeBytes, s.updateChs[types.InstanceTypeShard])
+	s.markShardCreatingLocked(name)
+	return shard, nil
 }

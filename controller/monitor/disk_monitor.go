@@ -447,7 +447,7 @@ func getReplicaDataStores(diskType longhorn.DiskType, node *longhorn.Node, diskN
 		if !canCollectDiskData(node, diskName, diskUUID, diskPath) {
 			return nil, nil
 		}
-		return getSpdkReplicaInstanceNames(client, string(diskType), diskName, diskDriver)
+		return getSpdkReplicaInstanceNames(client, string(diskType), diskName, diskUUID, diskDriver)
 	default:
 		return nil, fmt.Errorf("unknown disk type %v", diskType)
 	}

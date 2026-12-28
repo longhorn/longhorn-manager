@@ -96,8 +96,8 @@ func (s *DiskService) DiskHealthGet(diskType, diskName, diskPath, diskDriver str
 	return s.grpcClient.DiskHealthGet(diskType, diskName, diskPath, diskDriver)
 }
 
-func (s *DiskService) DiskReplicaInstanceList(diskType, diskName, diskDriver string) (map[string]*imapi.ReplicaStorageInstance, error) {
-	return s.grpcClient.DiskReplicaInstanceList(diskType, diskName, diskDriver)
+func (s *DiskService) DiskReplicaInstanceList(diskType, diskName, diskUUID, diskDriver string) (map[string]*imapi.ReplicaStorageInstance, error) {
+	return s.grpcClient.DiskReplicaInstanceList(diskType, diskName, diskUUID, diskDriver)
 }
 
 func (s *DiskService) DiskReplicaInstanceDelete(diskType, diskName, diskUUID, diskDriver, replciaInstanceName string) error {

@@ -39,7 +39,8 @@ type Server struct {
 	hotplugActive  atomic.Bool // use atomic.Bool to avoid data races across goroutines.
 
 	// replicaMapGen is bumped (under Lock) every time replicaMap is mutated
-	// by ReplicaCreate or ReplicaDelete.  verify() captures it in
+	// by ReplicaCreate or ReplicaDelete, and when ReplicaCreate starts to
+	// create a replica that is not in replicaMap.  verify() captures it in
 	// newVerifyState and compares in applyVerifiedState to detect
 	// concurrent mutations and skip stale overwrites.
 	replicaMapGen int64
@@ -48,6 +49,17 @@ type Server struct {
 	// shardGroupMapGen does the same for shardGroupMap
 	// (ShardGroupCreate/ShardGroupDelete).
 	shardGroupMapGen int64
+
+	// replicaCreatingMap holds the names of the replicas that ReplicaCreate is
+	// creating and has not put in replicaMap yet. Their lvols show up in SPDK
+	// before the creation returns, and verify() must not build a second
+	// Replica from them: longhorn-manager reads that copy as a pending replica
+	// and marks the replica as failed. Protected by the server lock and
+	// allocated on first use.
+	replicaCreatingMap map[string]struct{}
+	// shardCreatingMap does the same for the shards that ShardCreate is
+	// creating. It is keyed by the external shard name, like shardMap.
+	shardCreatingMap map[string]struct{}
 
 	ctx context.Context
 
@@ -136,7 +148,8 @@ func NewServer(ctx context.Context, portStart, portEnd int32, newServiceClient S
 		replicaReconnectDelaySec,
 		replicaFastIOFailTimeoutSec,
 		replicaTransportAckTimeout,
-		replicaKeepAliveTimeoutMs); err != nil {
+		replicaKeepAliveTimeoutMs,
+		replicaEnableFlush); err != nil {
 		return nil, errors.Wrap(err, "failed to set NVMe options")
 	}
 
@@ -286,6 +299,7 @@ func (s *Server) clientReconnect() error {
 type verifyState struct {
 	replicaMap            map[string]*Replica
 	replicaMapGen         int64
+	replicaCreatingMap    map[string]struct{}
 	replicaMapForSync     map[string]*Replica
 	engineMapForSync      map[string]*Engine
 	engineFrontendForSync map[string]*EngineFrontend
@@ -293,6 +307,7 @@ type verifyState struct {
 	backingImageForSync   map[string]*BackingImage
 	shardMap              map[string]*Shard
 	shardMapGen           int64
+	shardCreatingMap      map[string]struct{}
 	shardMapForSync       map[string]*Shard
 	shardGroupMap         map[string]*ShardGroup
 	shardGroupMapGen      int64
@@ -367,6 +382,7 @@ func (s *Server) newVerifyState() *verifyState {
 	state := &verifyState{
 		replicaMap:            map[string]*Replica{},
 		replicaMapGen:         s.replicaMapGen,
+		replicaCreatingMap:    map[string]struct{}{},
 		replicaMapForSync:     map[string]*Replica{},
 		engineMapForSync:      map[string]*Engine{},
 		engineFrontendForSync: map[string]*EngineFrontend{},
@@ -374,6 +390,7 @@ func (s *Server) newVerifyState() *verifyState {
 		backingImageForSync:   map[string]*BackingImage{},
 		shardMap:              map[string]*Shard{},
 		shardMapGen:           s.shardMapGen,
+		shardCreatingMap:      map[string]struct{}{},
 		shardMapForSync:       map[string]*Shard{},
 		shardGroupMap:         map[string]*ShardGroup{},
 		shardGroupMapGen:      s.shardGroupMapGen,
@@ -384,6 +401,9 @@ func (s *Server) newVerifyState() *verifyState {
 	for k, v := range s.replicaMap {
 		state.replicaMap[k] = v
 		state.replicaMapForSync[k] = v
+	}
+	for k := range s.replicaCreatingMap {
+		state.replicaCreatingMap[k] = struct{}{}
 	}
 	for k, v := range s.engineMap {
 		state.engineMapForSync[k] = v
@@ -398,6 +418,9 @@ func (s *Server) newVerifyState() *verifyState {
 	for k, v := range s.shardMap {
 		state.shardMap[k] = v
 		state.shardMapForSync[k] = v
+	}
+	for k := range s.shardCreatingMap {
+		state.shardCreatingMap[k] = struct{}{}
 	}
 	for k, v := range s.shardGroupMap {
 		state.shardGroupMap[k] = v
@@ -482,6 +505,44 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 	}
 	lvsUUIDNameMap := buildLvsUUIDNameMap(lvsList)
 
+	s.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap)
+
+	// Remove replicas from the cache if their lvol bdevs are gone.
+	for replicaName, r := range state.replicaMap {
+		// Try the best to avoid eliminating broken replicas or rebuilding replicas
+		if bdevLvolMap[r.Name] == nil {
+			if r.IsRebuilding() {
+				continue
+			}
+			noReplicaLvol := true
+			for lvolName := range bdevLvolMap {
+				if IsReplicaLvol(r.Name, lvolName) {
+					noReplicaLvol = false
+					break
+				}
+			}
+			if noReplicaLvol {
+				delete(state.replicaMap, replicaName)
+				delete(state.replicaMapForSync, replicaName)
+			}
+		}
+	}
+
+	// Remove shards from the cache if their lvol bdevs are gone.
+	for shardName, shard := range state.shardMap {
+		if bdevLvolMap[shard.LvolName] == nil {
+			delete(state.shardMap, shardName)
+			delete(state.shardMapForSync, shardName)
+		}
+	}
+
+	return nil
+}
+
+// addUncachedLvolObjects adds cache records for the replica, shard, and backing
+// image lvols in bdevLvolMap that state does not have yet. Only the backing
+// image records use state.spdkClient.
+func (s *Server) addUncachedLvolObjects(state *verifyState, bdevLvolMap map[string]*spdktypes.BdevInfo, lvsUUIDNameMap map[string]string) {
 	// Detect if the lvol bdev is an uncached replica or backing image.
 	for lvolName, bdevLvol := range bdevLvolMap {
 		if bdevLvol.DriverSpecific.Lvol.Snapshot && !types.IsBackingImageSnapLvolName(lvolName) {
@@ -500,10 +561,20 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 		if state.replicaMap[lvolName] != nil {
 			continue
 		}
+		// ReplicaCreate owns this lvol and puts its own Replica in replicaMap
+		// when the creation returns.
+		if _, creating := state.replicaCreatingMap[lvolName]; creating {
+			continue
+		}
 		// shardMap is keyed by external shard name (<volumeName>-<slotIndex>);
 		// translate from the on-disk lvolName before checking.
 		if volumeName, slotIndex, err := ParseShardLvolName(lvolName); err == nil {
-			if state.shardMap[GetShardName(volumeName, slotIndex)] != nil {
+			shardName := GetShardName(volumeName, slotIndex)
+			if state.shardMap[shardName] != nil {
+				continue
+			}
+			// The same as for a replica that ReplicaCreate is creating.
+			if _, creating := state.shardCreatingMap[shardName]; creating {
 				continue
 			}
 		}
@@ -567,37 +638,6 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 			logrus.Infof("Detected one possible existing shard %s(%s) with lvstore %s(%s), spec size %d", bdevLvol.Aliases[0], bdevLvol.UUID, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize)
 		}
 	}
-
-	// Remove replicas from the cache if their lvol bdevs are gone.
-	for replicaName, r := range state.replicaMap {
-		// Try the best to avoid eliminating broken replicas or rebuilding replicas
-		if bdevLvolMap[r.Name] == nil {
-			if r.IsRebuilding() {
-				continue
-			}
-			noReplicaLvol := true
-			for lvolName := range bdevLvolMap {
-				if IsReplicaLvol(r.Name, lvolName) {
-					noReplicaLvol = false
-					break
-				}
-			}
-			if noReplicaLvol {
-				delete(state.replicaMap, replicaName)
-				delete(state.replicaMapForSync, replicaName)
-			}
-		}
-	}
-
-	// Remove shards from the cache if their lvol bdevs are gone.
-	for shardName, shard := range state.shardMap {
-		if bdevLvolMap[shard.LvolName] == nil {
-			delete(state.shardMap, shardName)
-			delete(state.shardMapForSync, shardName)
-		}
-	}
-
-	return nil
 }
 
 func (s *Server) syncVerifiedObjects(state *verifyState) error {
@@ -734,7 +774,7 @@ func (s *Server) isLvsExist(lvsUUID, lvsName string) (bool, error) {
 		name = lvsName
 	}
 
-	lvsList, err := s.spdkClient.BdevLvolGetLvstore(name, uuid)
+	lvsList, err := serverBdevLvolGetLvstore(s.spdkClient, name, uuid)
 	if err != nil {
 		return false, err
 	}
@@ -775,7 +815,38 @@ func (s *Server) newReplica(req *spdkrpc.ReplicaCreateRequest) (*Replica, error)
 	if !exists {
 		return nil, fmt.Errorf("lvstore %v(%v) does not exist for replica %v creation", req.LvsName, req.LvsUuid, req.Name)
 	}
-	return NewReplica(s.ctx, req.Name, req.LvsName, req.LvsUuid, req.SpecSize, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient), nil
+	r = NewReplica(s.ctx, req.Name, req.LvsName, req.LvsUuid, req.SpecSize, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+	s.markReplicaCreatingLocked(req.Name)
+	return r, nil
+}
+
+// markReplicaCreatingLocked records that ReplicaCreate starts to create a
+// replica that is not in replicaMap. ReplicaCreate removes the record when it
+// puts the replica in replicaMap.
+//
+// The generation bump makes a verify() that captured its state before this
+// call skip its map update: it does not have the record, so it may have built
+// a second Replica from the head lvol of the new replica.
+//
+// Caller must hold the server write lock.
+func (s *Server) markReplicaCreatingLocked(name string) {
+	if s.replicaCreatingMap == nil {
+		s.replicaCreatingMap = map[string]struct{}{}
+	}
+	s.replicaCreatingMap[name] = struct{}{}
+	s.replicaMapGen++
+}
+
+// markShardCreatingLocked does the same as markReplicaCreatingLocked for a
+// shard that ShardCreate starts to create. name is the external shard name.
+//
+// Caller must hold the server write lock.
+func (s *Server) markShardCreatingLocked(name string) {
+	if s.shardCreatingMap == nil {
+		s.shardCreatingMap = map[string]struct{}{}
+	}
+	s.shardCreatingMap[name] = struct{}{}
+	s.shardMapGen++
 }
 
 func (s *Server) getBackingImage(backingImageName, lvsUUID string) (backingImage *BackingImage, err error) {
@@ -861,7 +932,15 @@ func buildGRPCReplicaAddFrontendSuspendResumeWrapper(efName, efAddress string, l
 		// timeout under heavy writes.
 		suspended := false
 		if err := efClient.EngineFrontendSuspendWithOptions(efName, true, true); err != nil {
-			if suspendRequired && grpcstatus.Code(errors.UnwrapAll(err)) != grpccodes.Unimplemented {
+			code := grpcstatus.Code(errors.UnwrapAll(err))
+			if code == grpccodes.DeadlineExceeded {
+				// The suspend may still complete on the frontend after the RPC
+				// timed out, and nothing else would resume it.
+				if resumeErr := efClient.EngineFrontendResume(efName); resumeErr != nil {
+					log.WithError(resumeErr).Warnf("Failed to resume engine frontend %s after the suspend timed out", efName)
+				}
+			}
+			if suspendRequired && code != grpccodes.Unimplemented {
 				return errors.Wrapf(err, "failed to suspend engine frontend %s before replica add work", efName)
 			}
 			log.WithError(err).Warnf("Failed to suspend engine frontend %s before replica add work, proceeding without suspension", efName)
@@ -874,8 +953,7 @@ func buildGRPCReplicaAddFrontendSuspendResumeWrapper(efName, efAddress string, l
 		// Resume the frontend after the work.
 		// If resume fails (EF disappeared during work, or internal error),
 		// log a warning but do not override workErr — the replica-add result
-		// is determined by work(), not by resume. longhorn-manager will
-		// detect the stuck-suspended EF and handle recovery.
+		// is determined by work(), not by resume.
 		if suspended {
 			if resumeErr := efClient.EngineFrontendResume(efName); resumeErr != nil {
 				log.WithError(resumeErr).Errorf("Failed to resume engine frontend %s after replica add work (work succeeded: %v)", efName, workErr == nil)
