@@ -71,6 +71,11 @@ const (
 	replicaTransportAckTimeout  = 10
 	replicaKeepAliveTimeoutMs   = 10000
 	replicaMultipath            = "disable"
+
+	// Forward FLUSH to the NVMe target instead of completing it locally.
+	// This option is global to spdk_tgt and also covers nvme-driver disks.
+	// It must be set before the first controller is attached.
+	replicaEnableFlush = true
 )
 
 var (

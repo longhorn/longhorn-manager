@@ -472,12 +472,12 @@ func DeleteDisk(diskType longhorn.DiskType, diskName, diskUUID, diskPath, diskDr
 }
 
 // getSpdkReplicaInstanceNames returns the replica lvol names of the given disk
-func getSpdkReplicaInstanceNames(client *DiskServiceClient, diskType, diskName, diskDriver string) (map[string]string, error) {
+func getSpdkReplicaInstanceNames(client *DiskServiceClient, diskType, diskName, diskUUID, diskDriver string) (map[string]string, error) {
 	if client == nil || client.c == nil {
 		return nil, errors.New("disk service client is nil")
 	}
 
-	instances, err := client.c.DiskReplicaInstanceList(diskType, diskName, diskDriver)
+	instances, err := client.c.DiskReplicaInstanceList(diskType, diskName, diskUUID, diskDriver)
 	if err != nil {
 		return nil, err
 	}
