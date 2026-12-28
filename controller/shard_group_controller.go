@@ -29,6 +29,7 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
 
+	imutil "github.com/longhorn/longhorn-instance-manager/pkg/util"
 	spdkrpc "github.com/longhorn/types/pkg/generated/spdkrpc"
 
 	"github.com/longhorn/longhorn-manager/constant"
@@ -952,7 +953,7 @@ func (c *ShardGroupController) triggerShardReplace(rctx *sgReconcileCtx, shard *
 		return nil
 	}
 
-	shardAddress := fmt.Sprintf("%s:%d", shard.Status.StorageIP, livePort)
+	shardAddress := imutil.GetURL(shard.Status.StorageIP, int(livePort))
 	log.Infof("Replacing failed shard slot %v with instance at %v", shard.Spec.SlotIndex, shardAddress)
 
 	ctx, cancel := context.WithTimeout(context.Background(), spdkRPCTimeout)
@@ -1170,7 +1171,7 @@ func (c *ShardGroupController) syncStatus(rctx *sgReconcileCtx) error {
 		if shard.Status.StorageIP == "" || shard.Status.Port == 0 {
 			continue
 		}
-		addrMap[strconv.Itoa(slotIndex)] = fmt.Sprintf("%s:%d", shard.Status.StorageIP, shard.Status.Port)
+		addrMap[strconv.Itoa(slotIndex)] = imutil.GetURL(shard.Status.StorageIP, int(shard.Status.Port))
 	}
 
 	shardGroup.Status.ShardRefs = shardRefs
@@ -1246,7 +1247,7 @@ func (c *ShardGroupController) dialSPDK(nodeID string) (spdkrpc.SPDKServiceClien
 	}
 
 	storageIP := c.ds.GetIPFromPodByCNISetting(instanceManagerPod, types.SettingNameStorageNetwork)
-	serviceURL := fmt.Sprintf("%s:%d", storageIP, engineapi.InstanceManagerSpdkServiceDefaultPort)
+	serviceURL := imutil.GetURL(storageIP, engineapi.InstanceManagerSpdkServiceDefaultPort)
 
 	conn, err := grpc.NewClient(serviceURL,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
