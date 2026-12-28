@@ -300,6 +300,32 @@ func (h *InstanceHandler) syncStatusWithInstanceManager(log *logrus.Entry, im *l
 		status.UblkID = 0
 		status.UUID = ""
 		h.resetInstanceErrorCondition(status)
+	case longhorn.InstanceStatePending:
+		// A V2 instance manager knows the instance, but has not created it yet.
+		//
+		// A replica can be pending for a short time while the instance manager
+		// creates it, or right after the instance manager finds its lvols. The
+		// replica has not failed, so it is stopped. Otherwise the replica is
+		// marked as failed, and a new volume with one replica stays faulted.
+		// See https://github.com/longhorn/longhorn/issues/14899
+		//
+		// An engine stays pending only when its creation failed, so it is an
+		// error.
+		if status.Started || instance.Status.Type != longhorn.InstanceTypeReplica {
+			if status.CurrentState != longhorn.InstanceStateError {
+				log.Warnf("Instance %v is state %v, error message: %v", instanceName, instance.Status.State, instance.Status.ErrorMsg)
+			}
+			status.CurrentState = longhorn.InstanceStateError
+		} else {
+			status.CurrentState = longhorn.InstanceStateStopped
+		}
+		status.CurrentImage = ""
+		status.IP = ""
+		status.StorageIP = ""
+		status.Port = 0
+		status.UblkID = 0
+		status.UUID = ""
+		h.resetInstanceErrorCondition(status)
 	default:
 		if status.CurrentState != longhorn.InstanceStateError {
 			log.Warnf("Instance %v is state %v, error message: %v", instanceName, instance.Status.State, instance.Status.ErrorMsg)
