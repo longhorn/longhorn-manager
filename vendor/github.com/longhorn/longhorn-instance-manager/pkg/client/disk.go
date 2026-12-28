@@ -245,7 +245,7 @@ func (c *DiskServiceClient) DiskDelete(diskType, diskName, diskUUID, diskPath, d
 	return err
 }
 
-func (c *DiskServiceClient) DiskReplicaInstanceList(diskType, diskName, diskDriver string) (map[string]*api.ReplicaStorageInstance, error) {
+func (c *DiskServiceClient) DiskReplicaInstanceList(diskType, diskName, diskUUID, diskDriver string) (map[string]*api.ReplicaStorageInstance, error) {
 	if diskName == "" {
 		return nil, fmt.Errorf("failed to list replica instances on disk: missing required parameter")
 	}
@@ -257,6 +257,7 @@ func (c *DiskServiceClient) DiskReplicaInstanceList(diskType, diskName, diskDriv
 	resp, err := client.DiskReplicaInstanceList(ctx, &rpc.DiskReplicaInstanceListRequest{
 		DiskType:   rpc.DiskType(rpc.DiskType_value[diskType]),
 		DiskName:   diskName,
+		DiskUuid:   diskUUID,
 		DiskDriver: diskDriver,
 	})
 	if err != nil {
