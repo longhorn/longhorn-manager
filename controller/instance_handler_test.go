@@ -727,6 +727,41 @@ func (s *TestSuite) TestSyncInstanceCurrentImage(c *C) {
 	}
 }
 
+func (s *TestSuite) TestSyncStatusWithPendingInstance(c *C) {
+	tests := map[string]struct {
+		instanceType longhorn.InstanceType
+		started      bool
+		expectState  longhorn.InstanceState
+	}{
+		"replica that has not started stays stopped": {
+			instanceType: longhorn.InstanceTypeReplica,
+			expectState:  longhorn.InstanceStateStopped,
+		},
+		"replica that has started becomes error": {
+			instanceType: longhorn.InstanceTypeReplica,
+			started:      true,
+			expectState:  longhorn.InstanceStateError,
+		},
+		"engine that has not started becomes error": {
+			instanceType: longhorn.InstanceTypeEngine,
+			expectState:  longhorn.InstanceStateError,
+		},
+	}
+	for name, tt := range tests {
+		c.Logf("%s", name)
+		f := newV2ImageSyncTest(c)
+		h := NewInstanceHandler(f.vc.ds, &MockInstanceManagerHandler{}, record.NewFakeRecorder(100))
+		spec := &longhorn.InstanceSpec{DataEngine: longhorn.DataEngineTypeV2}
+		status := &longhorn.InstanceStatus{CurrentState: longhorn.InstanceStateStopped, Started: tt.started}
+		instances := map[string]longhorn.InstanceProcess{
+			ExistingInstance: {Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStatePending, Type: tt.instanceType}},
+		}
+		h.syncStatusWithInstanceManager(f.vc.logger.WithField("instance", ExistingInstance), f.im, ExistingInstance,
+			spec, status, instances)
+		c.Assert(status.CurrentState, Equals, tt.expectState, Commentf(name))
+	}
+}
+
 func (s *TestSuite) TestReconcileInstanceStateClearsStaleV2InstanceManager(c *C) {
 	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
 	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck

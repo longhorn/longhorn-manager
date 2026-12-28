@@ -87,6 +87,8 @@ const (
 	InstanceStateUnknown   = InstanceState("unknown")
 	// InstanceStateTerminated indicates the instance is deleted and not found
 	InstanceStateTerminated = InstanceState("terminated")
+	// InstanceStatePending indicates the V2 instance is known to the instance manager but is not created yet
+	InstanceStatePending = InstanceState("pending")
 )
 
 type InstanceSpec struct {
