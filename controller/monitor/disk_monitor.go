@@ -499,7 +499,7 @@ func getReplicaDataStores(diskType longhorn.DiskType, node *longhorn.Node, diskN
 		if !canCollectDiskData(node, diskName, diskUUID, diskPath) {
 			return nil, nil
 		}
-		return getSpdkReplicaInstanceNames(client, string(diskType), diskName, diskDriver)
+		return getSpdkReplicaInstanceNames(client, string(diskType), diskName, diskUUID, diskDriver)
 	case longhorn.DiskTypeLVM:
 		// TODO: Discover replica LVs so abandoned local replica data can be
 		// detected and managed as Longhorn orphan data.
