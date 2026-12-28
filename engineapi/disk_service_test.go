@@ -14,13 +14,15 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	imclient "github.com/longhorn/longhorn-instance-manager/pkg/client"
+	imrpc "github.com/longhorn/types/pkg/generated/imrpc"
 
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
@@ -114,4 +116,38 @@ func TestDiskServiceTLSClient_FailsCheckConnectionOnPlaintextServer(t *testing.T
 	// The plaintext server will not complete a TLS handshake, so CheckConnection must fail.
 	require.Error(t, c.CheckConnection(),
 		"TLS client connecting to a plaintext server must fail at CheckConnection")
+}
+
+type recordingDiskServiceServer struct {
+	imrpc.UnimplementedDiskServiceServer
+
+	listRequest *imrpc.DiskReplicaInstanceListRequest
+}
+
+func (s *recordingDiskServiceServer) DiskReplicaInstanceList(_ context.Context, req *imrpc.DiskReplicaInstanceListRequest) (*imrpc.DiskReplicaInstanceListResponse, error) {
+	s.listRequest = req
+	return &imrpc.DiskReplicaInstanceListResponse{}, nil
+}
+
+func TestDiskServiceDiskReplicaInstanceListSendsDiskUUID(t *testing.T) {
+	diskServer := &recordingDiskServiceServer{}
+	srv := grpc.NewServer()
+	imrpc.RegisterDiskServiceServer(srv, diskServer)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c, err := imclient.NewDiskServiceClient(ctx, cancel, "tcp://"+lis.Addr().String(), nil)
+	require.NoError(t, err)
+	defer func() { _ = c.Close() }()
+
+	s := &DiskService{grpcClient: c}
+	_, err = s.DiskReplicaInstanceList(string(longhorn.DiskTypeBlock), "disk-a", "lvs-uuid-a", string(longhorn.DiskDriverAio))
+	require.NoError(t, err)
+
+	require.Equal(t, "disk-a", diskServer.listRequest.GetDiskName())
+	require.Equal(t, "lvs-uuid-a", diskServer.listRequest.GetDiskUuid())
+	require.Equal(t, string(longhorn.DiskDriverAio), diskServer.listRequest.GetDiskDriver())
 }
