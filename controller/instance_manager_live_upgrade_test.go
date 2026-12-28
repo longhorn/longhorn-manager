@@ -1578,6 +1578,7 @@ func (s *TestSuite) TestWaitingForHealthyVolumesWaitsForOriginalNodeHealthBefore
 	}
 	volume := newVolume(TestVolumeName, 2)
 	volume.Namespace = TestNamespace
+	volume.Spec.NodeID = TestNode1
 	volume.Status.CurrentEngineNodeID = TestNode1
 	volume.Status.Robustness = longhorn.VolumeRobustnessDegraded
 
@@ -1608,6 +1609,7 @@ func (s *TestSuite) TestWaitingForHealthyVolumesCompletesAfterOriginalNodeHealth
 	}
 	volume := newVolume(TestVolumeName, 2)
 	volume.Namespace = TestNamespace
+	volume.Spec.NodeID = TestNode1
 	volume.Status.CurrentEngineNodeID = TestNode1
 	volume.Status.Robustness = longhorn.VolumeRobustnessHealthy
 
@@ -1674,6 +1676,7 @@ func (s *TestSuite) TestRestoringEnginesWaitsForOriginalNodeSwitchover(c *C) {
 	}
 	volume := newVolume(TestVolumeName, 2)
 	volume.Namespace = TestNamespace
+	volume.Spec.NodeID = TestNode1
 	volume.Spec.EngineNodeID = TestNode2
 	volume.Status.CurrentEngineNodeID = TestNode2
 	volume.Status.Robustness = longhorn.VolumeRobustnessDegraded
@@ -1686,6 +1689,10 @@ func (s *TestSuite) TestRestoringEnginesWaitsForOriginalNodeSwitchover(c *C) {
 	err = imuc.reconcileRestoringEngines(imu, logrus.NewEntry(logrus.StandardLogger()))
 	c.Assert(err, IsNil)
 	c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStateRestoringEngines)
+
+	updated, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), TestVolumeName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(updated.Spec.EngineNodeID, Equals, TestNode2)
 }
 
 func (s *TestSuite) TestRestoringEnginesDoesNotCompleteWithPendingTemporarySwitchover(c *C) {
@@ -1710,6 +1717,7 @@ func (s *TestSuite) TestRestoringEnginesDoesNotCompleteWithPendingTemporarySwitc
 	}
 	volume := newVolume(TestVolumeName, 2)
 	volume.Namespace = TestNamespace
+	volume.Spec.NodeID = TestNode1
 	volume.Spec.EngineNodeID = TestNode2
 	volume.Status.CurrentEngineNodeID = TestNode1
 	c.Assert(volumeIndexer.Add(volume), IsNil)
@@ -1773,7 +1781,7 @@ func (s *TestSuite) TestRestoringEnginesWaitsForHealthyVolumesAfterOriginalNodeS
 	}
 	volume := newVolume(TestVolumeName, 2)
 	volume.Namespace = TestNamespace
-	volume.Spec.EngineNodeID = TestNode1
+	volume.Spec.NodeID = TestNode1
 	volume.Status.CurrentEngineNodeID = TestNode1
 	volume.Status.Robustness = longhorn.VolumeRobustnessDegraded
 
@@ -1783,6 +1791,96 @@ func (s *TestSuite) TestRestoringEnginesWaitsForHealthyVolumesAfterOriginalNodeS
 	err = imuc.reconcileRestoringEngines(imu, logrus.NewEntry(logrus.StandardLogger()))
 	c.Assert(err, IsNil)
 	c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStateWaitingForHealthyVolumes)
+}
+
+// The recorded spec.engineNodeID is written back, and the source IM is not
+// needed when it resolves to another node.
+func (s *TestSuite) TestRestoringEnginesRestoresOriginalEngineNodeID(c *C) {
+	for name, tc := range map[string]struct {
+		nodeID               string
+		originalEngineNodeID string
+		restoredNodeID       string
+	}{
+		"empty value follows the volume reattached to the temporary node": {TestNode2, "", TestNode2},
+		"explicit value is kept":              {TestNode2, "test-node-name-3", "test-node-name-3"},
+		"detached volume with explicit value": {"", "test-node-name-3", ""},
+	} {
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+		nodeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+		volumeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer()
+		imuc, err := newTestInstanceManagerUpgradeController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+		// The source node has no instance manager, so the source IM is not ready.
+		c.Assert(nodeIndexer.Add(newNode(TestNode1, TestNamespace, false, longhorn.ConditionStatusTrue, "")), IsNil)
+
+		imu := newInstanceManagerUpgrade("imu-test", TestNode1, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStateRestoringEngines)
+		imu.Status.Engines = map[string]longhorn.EngineRelocation{
+			TestVolumeName: {
+				OriginalNodeID:       TestNode1,
+				OriginalEngineNodeID: tc.originalEngineNodeID,
+				TemporaryNodeID:      TestNode2,
+			},
+		}
+		volume := newVolume(TestVolumeName, 2)
+		volume.Namespace = TestNamespace
+		volume.Spec.NodeID = tc.nodeID
+		volume.Spec.EngineNodeID = TestNode2
+		volume.Status.CurrentEngineNodeID = TestNode2
+		_, err = lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), volume, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(volumeIndexer.Add(volume), IsNil)
+
+		c.Assert(imuc.reconcileRestoringEngines(imu, logrus.NewEntry(logrus.StandardLogger())), IsNil)
+		updated, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), TestVolumeName, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(updated.Spec.EngineNodeID, Equals, tc.originalEngineNodeID, Commentf("%s", name))
+
+		// The restoration completes once the engine runs on the resolved node.
+		updated.Status.CurrentEngineNodeID = tc.restoredNodeID
+		c.Assert(volumeIndexer.Update(updated), IsNil)
+		c.Assert(imuc.reconcileRestoringEngines(imu, logrus.NewEntry(logrus.StandardLogger())), IsNil)
+		c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStateWaitingForHealthyVolumes, Commentf("%s", name))
+	}
+}
+
+// A volume detached during relocation has no engine to move: once it is
+// directed to the temporary node, the relocation does not wait for it.
+func (s *TestSuite) TestRelocatingEnginesDoesNotWaitForDetachedVolume(c *C) {
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+
+	imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+	volumeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer()
+	imuc, err := newTestInstanceManagerUpgradeController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+	c.Assert(err, IsNil)
+	// The source IM already runs the target image, so no in-place upgrade is triggered.
+	im := newInstanceManager("im-source", longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, TestIP1, nil, nil, nil, longhorn.DataEngineTypeV2, TestExtraInstanceManagerImage, false)
+	c.Assert(imIndexer.Add(im), IsNil)
+	pod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, im.Name, im.Namespace, im.Spec.NodeID)
+	c.Assert(informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod), IsNil)
+
+	imu := newInstanceManagerUpgrade("imu-test", TestNode1, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStateRelocatingEngines)
+	imu.Status.Engines = map[string]longhorn.EngineRelocation{
+		TestVolumeName: {
+			OriginalNodeID:  TestNode1,
+			TemporaryNodeID: TestNode2,
+		},
+	}
+	volume := newVolume(TestVolumeName, 2)
+	volume.Namespace = TestNamespace
+	volume.Spec.NodeID = ""
+	volume.Spec.EngineNodeID = TestNode2
+	volume.Status.CurrentEngineNodeID = ""
+	c.Assert(volumeIndexer.Add(volume), IsNil)
+
+	c.Assert(imuc.reconcileRelocatingEngines(imu, logrus.NewEntry(logrus.StandardLogger())), IsNil)
+	c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStateWaitingForSourceIM)
 }
 
 func (s *TestSuite) TestSyncInPlaceUpgradedInstanceManagerPod(c *C) {
