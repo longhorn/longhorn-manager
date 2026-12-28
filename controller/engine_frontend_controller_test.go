@@ -379,6 +379,64 @@ func (s *TestSuite) TestSyncEngineFrontendPathStatus(c *C) {
 	c.Assert(ef.Status.Paths[1].TargetIP, Equals, "10.0.0.2")
 }
 
+func (s *TestSuite) TestGetEngineFrontendTargetFromPaths(c *C) {
+	newPaths := func(targets ...string) []longhorn.EngineFrontendNvmeTCPPath {
+		paths := make([]longhorn.EngineFrontendNvmeTCPPath, 0, len(targets))
+		for _, targetIP := range targets {
+			paths = append(paths, longhorn.EngineFrontendNvmeTCPPath{TargetIP: targetIP, TargetPort: 20006})
+		}
+		return paths
+	}
+
+	testCases := map[string]struct {
+		activePath string
+		targetPort int32
+		paths      []longhorn.EngineFrontendNvmeTCPPath
+
+		expectedIP   string
+		expectedPort int
+		expectedOK   bool
+	}{
+		"ipv4 active path among paths sharing a port": {
+			activePath:   "10.0.0.5:20006",
+			targetPort:   20006,
+			paths:        newPaths("10.0.0.4", "10.0.0.5"),
+			expectedIP:   "10.0.0.5",
+			expectedPort: 20006,
+			expectedOK:   true,
+		},
+		"ipv6 active path among paths sharing a port": {
+			activePath:   "[fd00::5]:20006",
+			targetPort:   20006,
+			paths:        newPaths("fd00::4", "fd00::5"),
+			expectedIP:   "fd00::5",
+			expectedPort: 20006,
+			expectedOK:   true,
+		},
+		"empty active path does not match an incomplete path": {
+			activePath:   "",
+			targetPort:   20006,
+			paths:        newPaths("", "fd00::5"),
+			expectedIP:   "fd00::5",
+			expectedPort: 20006,
+			expectedOK:   true,
+		},
+		"no match": {
+			activePath: "[fd00::6]:20007",
+			targetPort: 20007,
+			paths:      newPaths("fd00::4", "fd00::5"),
+		},
+	}
+
+	for name, tc := range testCases {
+		comment := Commentf("case=%s", name)
+		targetIP, targetPort, ok := getEngineFrontendTargetFromPaths(tc.activePath, tc.targetPort, tc.paths)
+		c.Assert(ok, Equals, tc.expectedOK, comment)
+		c.Assert(targetIP, Equals, tc.expectedIP, comment)
+		c.Assert(targetPort, Equals, tc.expectedPort, comment)
+	}
+}
+
 func newTestEngineFrontendController(
 	lhClient *lhfake.Clientset,
 	kubeClient *fake.Clientset,
