@@ -180,7 +180,8 @@ func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet
 		replicaReconnectDelaySec,
 		replicaFastIOFailTimeoutSec,
 		replicaTransportAckTimeout,
-		replicaKeepAliveTimeoutMs); err != nil {
+		replicaKeepAliveTimeoutMs,
+		replicaEnableFlush); err != nil {
 		return nil, errors.Wrap(err, "failed to set NVMe options")
 	}
 
