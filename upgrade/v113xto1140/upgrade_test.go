@@ -126,6 +126,7 @@ func TestUpgradeResourcesAnnotatesBackingImageManagerPods(t *testing.T) {
 				types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{bim.Name: bim},
 				// UpgradeResources also migrates settings; a cached map keeps the nil client unused.
 				types.LonghornKindSetting: map[string]*longhorn.Setting{},
+				types.LonghornKindVolume:  map[string]*longhorn.Volume{},
 			}
 			require.NoError(t, UpgradeResources(bimUpgradeNamespace, nil, kube, resourceMaps))
 			checkPod := func() {
@@ -189,6 +190,7 @@ func TestUpgradeResourcesRetriesBackingImageManagerPodErrors(t *testing.T) {
 				types.LonghornKindNode:                map[string]*longhorn.Node{node.Name: node},
 				types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{bim.Name: bim},
 				types.LonghornKindSetting:             map[string]*longhorn.Setting{},
+				types.LonghornKindVolume:              map[string]*longhorn.Volume{},
 			}
 			require.Error(t, UpgradeResources(bimUpgradeNamespace, nil, kube, resourceMaps))
 			actual, err := kube.CoreV1().Pods(bimUpgradeNamespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
@@ -218,6 +220,7 @@ func TestUpgradeResourcesConvertsDefaultDataPath(t *testing.T) {
 		types.LonghornKindNode:                map[string]*longhorn.Node{},
 		types.LonghornKindBackingImageManager: map[string]*longhorn.BackingImageManager{},
 		types.LonghornKindSetting:             settings,
+		types.LonghornKindVolume:              map[string]*longhorn.Volume{},
 	}
 
 	require.NoError(t, UpgradeResources(bimUpgradeNamespace, nil, kubefake.NewClientset(), resourceMaps))
@@ -280,4 +283,34 @@ func TestUpgradeDefaultDataPathSetting(t *testing.T) {
 		require.NoError(t, upgradeDefaultDataPathSetting(bimUpgradeNamespace, nil, resourceMaps))
 		require.Empty(t, settings)
 	})
+}
+
+// Clearing spec.engineNodeID must never move a running engine.
+func TestUpgradeVolumeEngineNodeID(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		nodeID              string
+		engineNodeID        string
+		currentEngineNodeID string
+		wantEngineNodeID    string
+	}{
+		{name: "detached", engineNodeID: "node-1"},
+		{name: "detaching", engineNodeID: "node-1", currentEngineNodeID: "node-1", wantEngineNodeID: "node-1"},
+		{name: "attaching", nodeID: "node-1", engineNodeID: "node-1"},
+		{name: "engine on volume node", nodeID: "node-1", engineNodeID: "node-1", currentEngineNodeID: "node-1"},
+		{name: "engine on another node", nodeID: "node-2", engineNodeID: "node-1", currentEngineNodeID: "node-1", wantEngineNodeID: "node-1"},
+		{name: "switchover in progress", nodeID: "node-1", engineNodeID: "node-1", currentEngineNodeID: "node-2", wantEngineNodeID: "node-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := &longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: "vol", Namespace: bimUpgradeNamespace},
+				Spec:       longhorn.VolumeSpec{NodeID: tc.nodeID, EngineNodeID: tc.engineNodeID},
+				Status:     longhorn.VolumeStatus{CurrentEngineNodeID: tc.currentEngineNodeID},
+			}
+			resourceMaps := map[string]any{types.LonghornKindVolume: map[string]*longhorn.Volume{volume.Name: volume}}
+
+			require.NoError(t, upgradeVolumeEngineNodeID(bimUpgradeNamespace, nil, resourceMaps))
+			require.Equal(t, tc.wantEngineNodeID, volume.Spec.EngineNodeID)
+		})
+	}
 }
