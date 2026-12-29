@@ -179,6 +179,7 @@ func (s *TestSuite) TestReconcileSupportBundle(c *C) {
 			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
 
 			fakeSupportBundleNamespace(c, informerFactories.KubeInformerFactory, kubeClient)
+			fakeLonghornNode(tc.controllerID, c, informerFactories.LhInformerFactory, lhClient)
 			fakeSupportBundleManagerImageSetting(c, informerFactories.LhInformerFactory, lhClient)
 			fakeSupportBundleFailedHistoryLimitSetting(tc.supportBundleFailedHistoryLimit, c, informerFactories.LhInformerFactory, lhClient)
 
