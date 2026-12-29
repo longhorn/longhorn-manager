@@ -289,9 +289,18 @@ func (h *InstanceHandler) syncStatusWithInstanceManager(log *logrus.Entry, im *l
 		// marked as failed, and a new volume with one replica stays faulted.
 		// See https://github.com/longhorn/longhorn/issues/14899
 		//
+		// An engine frontend is pending while a restarted instance manager
+		// recovers it from its persisted record. Its device keeps serving I/O,
+		// so it is starting. Otherwise the volume is faulted during a live
+		// instance manager upgrade. If the recovery fails, the instance manager
+		// removes the frontend, and the missing instance becomes an error.
+		// See https://github.com/longhorn/longhorn/issues/14809
+		//
 		// An engine stays pending only when its creation failed, so it is an
 		// error.
-		if status.Started || instance.Status.Type != longhorn.InstanceTypeReplica {
+		if instance.Status.Type == longhorn.InstanceTypeEngineFrontend {
+			status.CurrentState = longhorn.InstanceStateStarting
+		} else if status.Started || instance.Status.Type != longhorn.InstanceTypeReplica {
 			if status.CurrentState != longhorn.InstanceStateError {
 				log.Warnf("Instance %v is state %v, error message: %v", instanceName, instance.Status.State, instance.Status.ErrorMsg)
 			}

@@ -746,6 +746,11 @@ func (s *TestSuite) TestSyncStatusWithPendingInstance(c *C) {
 			instanceType: longhorn.InstanceTypeEngine,
 			expectState:  longhorn.InstanceStateError,
 		},
+		"engine frontend that has started is starting": {
+			instanceType: longhorn.InstanceTypeEngineFrontend,
+			started:      true,
+			expectState:  longhorn.InstanceStateStarting,
+		},
 	}
 	for name, tt := range tests {
 		c.Logf("%s", name)
