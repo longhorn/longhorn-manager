@@ -4,7 +4,9 @@ import (
 	"os"
 
 	"github.com/longhorn/go-spdk-helper/pkg/initiator"
+	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
+	commonbitmap "github.com/longhorn/go-common-libs/bitmap"
 	commonnet "github.com/longhorn/go-common-libs/net"
 	commonns "github.com/longhorn/go-common-libs/ns"
 	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
@@ -93,6 +95,16 @@ var (
 
 	serverBdevLvolGetLvstore = func(cli *spdkclient.Client, lvsName, uuid string) ([]spdktypes.LvstoreInfo, error) {
 		return cli.BdevLvolGetLvstore(lvsName, uuid)
+	}
+
+	// serverReplicaCreate and serverShardCreate are the slow parts of
+	// ReplicaCreate and ShardCreate. Tests replace them to keep a creation in
+	// flight without spdk_tgt.
+	serverReplicaCreate = func(r *Replica, cli *spdkclient.Client, portCount int32, portAllocator *commonbitmap.Bitmap, backingImage *BackingImage) (*spdkrpc.Replica, error) {
+		return r.Create(cli, portCount, portAllocator, backingImage)
+	}
+	serverShardCreate = func(shard *Shard, cli *spdkclient.Client, portAllocator *commonbitmap.Bitmap) (*spdkrpc.Shard, error) {
+		return shard.Create(cli, portAllocator)
 	}
 )
 
