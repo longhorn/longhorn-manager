@@ -113,6 +113,10 @@ type instanceProcessMap map[string]longhorn.InstanceProcess
 // whose services cannot be reached yet.
 var errInstanceManagerNotServing = errors.New("instance manager services are not reachable")
 
+// instanceManagerVersionRefreshRetryInterval is the delay before retrying a failed
+// refresh of already known API versions.
+const instanceManagerVersionRefreshRetryInterval = 5 * time.Second
+
 // isTransientGRPCError reports whether err carries a gRPC code that a later retry
 // can clear, such as services that do not listen yet.
 func isTransientGRPCError(err error) bool {
@@ -1727,8 +1731,20 @@ func (imc *InstanceManagerController) syncInstanceManagerAPIVersion(im *longhorn
 
 	shouldUpdateAPIVersion := im.Status.APIVersion == engineapi.UnknownInstanceManagerAPIVersion
 	shouldUpdateProxyAPIVersion := im.Status.ProxyAPIVersion == engineapi.UnknownInstanceManagerProxyAPIVersion
-	if im.Status.CurrentState == longhorn.InstanceManagerStateRunning && (shouldUpdateAPIVersion || shouldUpdateProxyAPIVersion) {
+	isVersionUnknown := shouldUpdateAPIVersion || shouldUpdateProxyAPIVersion
+	// A live upgrade restarts the v2 instance manager container in place. The pod stays ready,
+	// so the state can remain running and never reset the versions. Refresh them on every sync.
+	if im.Status.CurrentState == longhorn.InstanceManagerStateRunning && (isVersionUnknown || types.IsDataEngineV2(im.Spec.DataEngine)) {
 		if err := imc.versionUpdater(im); err != nil {
+			if !isVersionUnknown {
+				// The container may be restarting. Keep the known versions so that the rest of
+				// the sync still runs, and check again later.
+				getLoggerForInstanceManager(imc.logger, im).WithError(err).Debug("Failed to refresh instance manager API versions")
+				if isTransientGRPCError(err) {
+					imc.queue.AddAfter(im.Namespace+"/"+im.Name, instanceManagerVersionRefreshRetryInterval)
+				}
+				return nil
+			}
 			if isTransientGRPCError(err) {
 				return errors.Mark(err, errInstanceManagerNotServing)
 			}
