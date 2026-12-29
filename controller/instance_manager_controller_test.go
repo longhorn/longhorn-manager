@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
@@ -1459,6 +1460,113 @@ func (s *TestSuite) TestHandleErrRetriesNotServingInstanceManager(c *C) {
 		} else {
 			c.Assert(imc.queue.NumRequeues(key), Equals, 0, Commentf(name))
 		}
+	}
+}
+
+func TestSyncInstanceManagerAPIVersion(t *testing.T) {
+	const oldVersion, newVersion = 8, 9
+	unavailable := errors.Wrap(status.Error(codes.Unavailable, "connection refused"), "failed to check client connection")
+
+	testCases := map[string]struct {
+		dataEngine   longhorn.DataEngineType
+		state        longhorn.InstanceManagerState
+		knownVersion int
+		versionErr   error
+
+		expectedQueried    bool
+		expectedVersion    int
+		expectedRequeued   bool
+		expectedNotServing bool
+	}{
+		"v2 container upgraded in place while running": {
+			dataEngine:      longhorn.DataEngineTypeV2,
+			state:           longhorn.InstanceManagerStateRunning,
+			knownVersion:    oldVersion,
+			expectedQueried: true,
+			expectedVersion: newVersion,
+		},
+		"v2 container restarting keeps the known versions without failing the sync": {
+			dataEngine:       longhorn.DataEngineTypeV2,
+			state:            longhorn.InstanceManagerStateRunning,
+			knownVersion:     oldVersion,
+			versionErr:       unavailable,
+			expectedQueried:  true,
+			expectedVersion:  oldVersion,
+			expectedRequeued: true,
+		},
+		"v2 permanent refresh failure is not retried": {
+			dataEngine:      longhorn.DataEngineTypeV2,
+			state:           longhorn.InstanceManagerStateRunning,
+			knownVersion:    oldVersion,
+			versionErr:      status.Error(codes.Unimplemented, "unknown service"),
+			expectedQueried: true,
+			expectedVersion: oldVersion,
+		},
+		"v2 unknown versions still fail the sync when not serving": {
+			dataEngine:         longhorn.DataEngineTypeV2,
+			state:              longhorn.InstanceManagerStateRunning,
+			versionErr:         unavailable,
+			expectedQueried:    true,
+			expectedNotServing: true,
+		},
+		"v2 unknown state is not queried": {
+			dataEngine:      longhorn.DataEngineTypeV2,
+			state:           longhorn.InstanceManagerStateUnknown,
+			knownVersion:    oldVersion,
+			expectedVersion: oldVersion,
+		},
+		"v1 known versions are not refreshed": {
+			dataEngine:      longhorn.DataEngineTypeV1,
+			state:           longhorn.InstanceManagerStateRunning,
+			knownVersion:    oldVersion,
+			expectedVersion: oldVersion,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			queue := &delayRecordingQueue{delayed: map[any]time.Duration{}}
+			queried := false
+			imc := &InstanceManagerController{
+				baseController: &baseController{logger: logrus.NewEntry(logrus.StandardLogger()), queue: queue},
+				versionUpdater: func(im *longhorn.InstanceManager) error {
+					queried = true
+					if tc.versionErr != nil {
+						return tc.versionErr
+					}
+					im.Status.APIVersion = newVersion
+					im.Status.ProxyAPIVersion = newVersion
+					return nil
+				},
+			}
+			im := &longhorn.InstanceManager{
+				ObjectMeta: metav1.ObjectMeta{Namespace: TestNamespace, Name: TestInstanceManagerName},
+				Spec:       longhorn.InstanceManagerSpec{DataEngine: tc.dataEngine},
+				Status: longhorn.InstanceManagerStatus{
+					CurrentState:    tc.state,
+					APIVersion:      tc.knownVersion,
+					ProxyAPIVersion: tc.knownVersion,
+				},
+			}
+
+			err := imc.syncInstanceManagerAPIVersion(im)
+
+			if tc.expectedNotServing {
+				require.True(t, errors.Is(err, errInstanceManagerNotServing))
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.expectedQueried, queried)
+			require.Equal(t, tc.expectedVersion, im.Status.APIVersion)
+			require.Equal(t, tc.expectedVersion, im.Status.ProxyAPIVersion)
+			if tc.expectedRequeued {
+				require.Equal(t, map[any]time.Duration{
+					TestNamespace + "/" + TestInstanceManagerName: instanceManagerVersionRefreshRetryInterval,
+				}, queue.delayed)
+			} else {
+				require.Empty(t, queue.delayed)
+			}
+		})
 	}
 }
 
