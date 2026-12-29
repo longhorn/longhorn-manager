@@ -40,7 +40,8 @@ type Server struct {
 	hotplugActive  atomic.Bool // use atomic.Bool to avoid data races across goroutines.
 
 	// replicaMapGen is bumped (under Lock) every time replicaMap is mutated
-	// by ReplicaCreate or ReplicaDelete.  verify() captures it in
+	// by ReplicaCreate or ReplicaDelete, and when ReplicaCreate starts to
+	// create a replica that is not in replicaMap.  verify() captures it in
 	// newVerifyState and compares in applyVerifiedState to detect
 	// concurrent mutations and skip stale overwrites.
 	replicaMapGen int64
@@ -49,6 +50,17 @@ type Server struct {
 	// shardGroupMapGen does the same for shardGroupMap
 	// (ShardGroupCreate/ShardGroupDelete).
 	shardGroupMapGen int64
+
+	// replicaCreatingMap holds the names of the replicas that ReplicaCreate is
+	// creating and has not put in replicaMap yet. Their lvols show up in SPDK
+	// before the creation returns, and verify() must not build a second
+	// Replica from them: longhorn-manager reads that copy as a pending replica
+	// and marks the replica as failed. Protected by the server lock and
+	// allocated on first use.
+	replicaCreatingMap map[string]struct{}
+	// shardCreatingMap does the same for the shards that ShardCreate is
+	// creating. It is keyed by the external shard name, like shardMap.
+	shardCreatingMap map[string]struct{}
 
 	ctx context.Context
 
@@ -319,6 +331,7 @@ func (s *Server) clientReconnect() error {
 type verifyState struct {
 	replicaMap            map[string]*Replica
 	replicaMapGen         int64
+	replicaCreatingMap    map[string]struct{}
 	replicaMapForSync     map[string]*Replica
 	engineMapForSync      map[string]*Engine
 	engineFrontendForSync map[string]*EngineFrontend
@@ -326,6 +339,7 @@ type verifyState struct {
 	backingImageForSync   map[string]*BackingImage
 	shardMap              map[string]*Shard
 	shardMapGen           int64
+	shardCreatingMap      map[string]struct{}
 	shardMapForSync       map[string]*Shard
 	shardGroupMap         map[string]*ShardGroup
 	shardGroupMapGen      int64
@@ -400,6 +414,7 @@ func (s *Server) newVerifyState() *verifyState {
 	state := &verifyState{
 		replicaMap:            map[string]*Replica{},
 		replicaMapGen:         s.replicaMapGen,
+		replicaCreatingMap:    map[string]struct{}{},
 		replicaMapForSync:     map[string]*Replica{},
 		engineMapForSync:      map[string]*Engine{},
 		engineFrontendForSync: map[string]*EngineFrontend{},
@@ -407,6 +422,7 @@ func (s *Server) newVerifyState() *verifyState {
 		backingImageForSync:   map[string]*BackingImage{},
 		shardMap:              map[string]*Shard{},
 		shardMapGen:           s.shardMapGen,
+		shardCreatingMap:      map[string]struct{}{},
 		shardMapForSync:       map[string]*Shard{},
 		shardGroupMap:         map[string]*ShardGroup{},
 		shardGroupMapGen:      s.shardGroupMapGen,
@@ -417,6 +433,9 @@ func (s *Server) newVerifyState() *verifyState {
 	for k, v := range s.replicaMap {
 		state.replicaMap[k] = v
 		state.replicaMapForSync[k] = v
+	}
+	for k := range s.replicaCreatingMap {
+		state.replicaCreatingMap[k] = struct{}{}
 	}
 	for k, v := range s.engineMap {
 		state.engineMapForSync[k] = v
@@ -431,6 +450,9 @@ func (s *Server) newVerifyState() *verifyState {
 	for k, v := range s.shardMap {
 		state.shardMap[k] = v
 		state.shardMapForSync[k] = v
+	}
+	for k := range s.shardCreatingMap {
+		state.shardCreatingMap[k] = struct{}{}
 	}
 	for k, v := range s.shardGroupMap {
 		state.shardGroupMap[k] = v
@@ -571,10 +593,20 @@ func (s *Server) addUncachedLvolObjects(state *verifyState, bdevLvolMap map[stri
 		if state.replicaMap[lvolName] != nil {
 			continue
 		}
+		// ReplicaCreate owns this lvol and puts its own Replica in replicaMap
+		// when the creation returns.
+		if _, creating := state.replicaCreatingMap[lvolName]; creating {
+			continue
+		}
 		// shardMap is keyed by external shard name (<volumeName>-<slotIndex>);
 		// translate from the on-disk lvolName before checking.
 		if volumeName, slotIndex, err := ParseShardLvolName(lvolName); err == nil {
-			if state.shardMap[GetShardName(volumeName, slotIndex)] != nil {
+			shardName := GetShardName(volumeName, slotIndex)
+			if state.shardMap[shardName] != nil {
+				continue
+			}
+			// The same as for a replica that ReplicaCreate is creating.
+			if _, creating := state.shardCreatingMap[shardName]; creating {
 				continue
 			}
 		}
@@ -815,7 +847,38 @@ func (s *Server) newReplica(req *spdkrpc.ReplicaCreateRequest) (*Replica, error)
 	if !exists {
 		return nil, fmt.Errorf("lvstore %v(%v) does not exist for replica %v creation", req.LvsName, req.LvsUuid, req.Name)
 	}
-	return NewReplica(s.ctx, req.Name, req.LvsName, req.LvsUuid, req.SpecSize, true, s.ipFamily, s.updateChs[types.InstanceTypeReplica], s.newServiceClient), nil
+	r = NewReplica(s.ctx, req.Name, req.LvsName, req.LvsUuid, req.SpecSize, true, s.ipFamily, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+	s.markReplicaCreatingLocked(req.Name)
+	return r, nil
+}
+
+// markReplicaCreatingLocked records that ReplicaCreate starts to create a
+// replica that is not in replicaMap. ReplicaCreate removes the record when it
+// puts the replica in replicaMap.
+//
+// The generation bump makes a verify() that captured its state before this
+// call skip its map update: it does not have the record, so it may have built
+// a second Replica from the head lvol of the new replica.
+//
+// Caller must hold the server write lock.
+func (s *Server) markReplicaCreatingLocked(name string) {
+	if s.replicaCreatingMap == nil {
+		s.replicaCreatingMap = map[string]struct{}{}
+	}
+	s.replicaCreatingMap[name] = struct{}{}
+	s.replicaMapGen++
+}
+
+// markShardCreatingLocked does the same as markReplicaCreatingLocked for a
+// shard that ShardCreate starts to create. name is the external shard name.
+//
+// Caller must hold the server write lock.
+func (s *Server) markShardCreatingLocked(name string) {
+	if s.shardCreatingMap == nil {
+		s.shardCreatingMap = map[string]struct{}{}
+	}
+	s.shardCreatingMap[name] = struct{}{}
+	s.shardMapGen++
 }
 
 func (s *Server) getBackingImage(backingImageName, lvsUUID string) (backingImage *BackingImage, err error) {

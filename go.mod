@@ -71,10 +71,10 @@ require (
 	github.com/longhorn/go-common-libs v0.0.0-20261224064213-9cf5eb2c566d
 	github.com/longhorn/go-iscsi-helper v0.0.0-20261218113708-8bd21c5ba9c6
 	github.com/longhorn/go-spdk-helper v0.16.0
-	github.com/longhorn/longhorn-engine v1.14.0-dev-20261213.0.20261223000932-df10bb76958c
-	github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261213.0.20261224014254-411b4f11da6e
+	github.com/longhorn/longhorn-engine v1.14.0-dev-20261227.0.20261228104147-d739a5fd51f8
+	github.com/longhorn/longhorn-instance-manager v1.14.0-dev-20261227.0.20261229121917-16280efd4963
 	github.com/longhorn/longhorn-share-manager v1.13.0-rc2
-	github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261213.0.20261223000908-27b8fd6952ec
+	github.com/longhorn/longhorn-spdk-engine v1.14.0-dev-20261227.0.20261228114434-89083b04aef8
 	github.com/longhorn/types v0.0.0-20261204020559-88ed1dde3045
 	github.com/moby/sys/mountinfo v0.8.0
 	github.com/prometheus/client_golang v1.25.0
