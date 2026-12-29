@@ -124,6 +124,7 @@ func (s *TestSuite) TestReconcileSystemRestore(c *C) {
 		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
 
 		fakeSystemRolloutManagerPod(c, informerFactories.KubeInformerFactory, kubeClient)
+		fakeLonghornNode(tc.controllerID, c, informerFactories.LhInformerFactory, lhClient)
 		settings := map[SystemRolloutCRName]*longhorn.Setting{
 			SystemRolloutCRName(types.SettingNameDefaultEngineImage): {Value: TestEngineImage},
 		}
@@ -780,6 +781,15 @@ func fakeSystemRolloutManagerPod(c *C, informerFactory informers.SharedInformerF
 	c.Assert(err, IsNil)
 
 	err = pIndexer.Add(pod)
+	c.Assert(err, IsNil)
+}
+
+func fakeLonghornNode(nodeID string, c *C, informerFactory lhinformers.SharedInformerFactory, lhClient *lhfake.Clientset) {
+	nIndexer := informerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+	node, err := lhClient.LonghornV1beta2().Nodes(TestNamespace).Create(context.TODO(), newNode(nodeID, TestNamespace, true, longhorn.ConditionStatusTrue, ""), metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+
+	err = nIndexer.Add(node)
 	c.Assert(err, IsNil)
 }
 

@@ -1456,6 +1456,8 @@ func (c *UninstallController) deleteOrphans(orphans map[string]*longhorn.Orphan)
 	}()
 	for _, orphan := range orphans {
 		log := getLoggerForOrphan(c.logger, orphan)
+
+		timeout := metav1.NewTime(time.Now().Add(-gracePeriod))
 		if orphan.DeletionTimestamp == nil {
 			if errDelete := c.ds.DeleteOrphan(orphan.Name); errDelete != nil {
 				if datastore.ErrorIsNotFound(errDelete) {
@@ -1467,9 +1469,21 @@ func (c *UninstallController) deleteOrphans(orphans map[string]*longhorn.Orphan)
 			} else {
 				log.Info("Marked for deletion")
 			}
+		} else if orphan.DeletionTimestamp.Before(&timeout) {
+			log.Warn("Orphan deletion did not finish within timeout, removing finalizer forcibly")
+			if errRemove := c.ds.RemoveFinalizerForOrphan(orphan); errRemove != nil {
+				if datastore.ErrorIsNotFound(errRemove) {
+					log.Info("Orphan is not found")
+				} else {
+					err = errors.Wrap(errRemove, "failed to remove finalizer")
+					return
+				}
+			} else {
+				log.Info("Removed finalizer")
+			}
 		}
 	}
-	return nil
+	return
 }
 
 func (c *UninstallController) deleteSystemRestores(systemRestores map[string]*longhorn.SystemRestore) (err error) {
