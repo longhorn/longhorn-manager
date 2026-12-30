@@ -1352,19 +1352,20 @@ func TestPollEngine(t *testing.T) {
 	ms := time.Millisecond
 	testCases := map[string]struct {
 		dataEngine    longhorn.DataEngineType
-		refreshedFrom int // first sync call that refreshes, 0 for never
+		settledFrom   int // first sync call that reports settled, 0 for never
 		stopAt        int // sync call that asks to stop
+		syncDuration  time.Duration
 		expectedCalls []time.Duration
 	}{
 		"first refresh succeeds": {
 			dataEngine:    longhorn.DataEngineTypeV1,
-			refreshedFrom: 1,
+			settledFrom:   1,
 			stopAt:        3,
 			expectedCalls: []time.Duration{500 * ms, 5500 * ms, 10500 * ms},
 		},
 		"running state is not stored yet on the first sync": {
 			dataEngine:    longhorn.DataEngineTypeV1,
-			refreshedFrom: 2,
+			settledFrom:   2,
 			stopAt:        3,
 			expectedCalls: []time.Duration{500 * ms, 1000 * ms, 6000 * ms},
 		},
@@ -1378,8 +1379,15 @@ func TestPollEngine(t *testing.T) {
 		},
 		"v2 engine": {
 			dataEngine:    longhorn.DataEngineTypeV2,
-			refreshedFrom: 1,
+			settledFrom:   1,
 			stopAt:        3,
+			expectedCalls: []time.Duration{5000 * ms, 10000 * ms, 15000 * ms},
+		},
+		"v2 engine with a slow sync": {
+			dataEngine:    longhorn.DataEngineTypeV2,
+			settledFrom:   1,
+			stopAt:        3,
+			syncDuration:  3000 * ms,
 			expectedCalls: []time.Duration{5000 * ms, 10000 * ms, 15000 * ms},
 		},
 	}
@@ -1388,9 +1396,10 @@ func TestPollEngine(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				var calls []time.Duration
-				pollEngine(make(chan struct{}), getEngineMonitorStartPollInterval(tc.dataEngine), func() (needStop, refreshed bool) {
+				pollEngine(make(chan struct{}), getEngineMonitorStartPollInterval(tc.dataEngine), func() (needStop, settled bool) {
 					calls = append(calls, time.Since(start))
-					return len(calls) == tc.stopAt, tc.refreshedFrom != 0 && len(calls) >= tc.refreshedFrom
+					time.Sleep(tc.syncDuration)
+					return len(calls) == tc.stopAt, tc.settledFrom != 0 && len(calls) >= tc.settledFrom
 				})
 				require.Equal(t, tc.expectedCalls, calls)
 			})
@@ -1405,7 +1414,7 @@ func TestPollEngineStopsOnStopCh(t *testing.T) {
 		time.AfterFunc(700*time.Millisecond, func() { close(stopCh) })
 
 		calls := 0
-		pollEngine(stopCh, engineMonitorStartPollInterval, func() (needStop, refreshed bool) {
+		pollEngine(stopCh, engineMonitorStartPollInterval, func() (needStop, settled bool) {
 			calls++
 			return false, false
 		})
@@ -1443,9 +1452,32 @@ func TestEngineMonitorSyncWithoutRefresh(t *testing.T) {
 			}
 
 			monitor := &EngineMonitor{logger: logrus.New(), Name: engineName, ds: ds, controllerID: TestNode1}
-			needStop, refreshed := monitor.sync()
+			needStop, settled := monitor.sync()
 			require.Equal(t, tc.expectedNeedStop, needStop)
-			require.False(t, refreshed)
+			require.False(t, settled)
+		})
+	}
+}
+
+func TestIsEngineEndpointSettled(t *testing.T) {
+	testCases := map[string]struct {
+		endpoint        string
+		disableFrontend bool
+		frontend        longhorn.VolumeFrontend
+		expected        bool
+	}{
+		"endpoint published":          {endpoint: "/dev/longhorn/vol", frontend: longhorn.VolumeFrontendBlockDev, expected: true},
+		"frontend not started yet":    {frontend: longhorn.VolumeFrontendBlockDev},
+		"frontend disabled":           {disableFrontend: true, frontend: longhorn.VolumeFrontendBlockDev, expected: true},
+		"volume without any frontend": {frontend: longhorn.VolumeFrontendEmpty, expected: true},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			engine := &longhorn.Engine{}
+			engine.Status.Endpoint = tc.endpoint
+			engine.Spec.DisableFrontend = tc.disableFrontend
+			engine.Spec.Frontend = tc.frontend
+			require.Equal(t, tc.expected, isEngineEndpointSettled(engine))
 		})
 	}
 }
