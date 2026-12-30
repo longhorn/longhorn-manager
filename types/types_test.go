@@ -1033,6 +1033,14 @@ func (s *TestSuite) TestPrepareSettingValue(c *C) {
 		longhorn.DataEngineTypeV2: "/dev/sdb",
 	})
 
+	replicaCounts := `{"v1":"3","v2":"2","local":"1"}`
+	result, err = PrepareSettingValue(SettingNameDefaultReplicaCount, replicaCounts)
+	c.Assert(err, IsNil)
+	c.Assert(result, Equals, replicaCounts)
+
+	_, err = PrepareSettingValue(SettingNameDefaultReplicaCount, "abc")
+	c.Assert(err, ErrorMatches, `failed to parse default replica count "abc".*`)
+
 	// Other settings keep the generic broadcast semantics, so their value is untouched.
 	for _, name := range []SettingName{SettingNameTaintToleration, SettingNameDataEngineLogLevel} {
 		result, err := PrepareSettingValue(name, "/dev/sdb")

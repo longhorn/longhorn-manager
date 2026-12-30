@@ -69,6 +69,16 @@ func TestMutateBroadcastsSingleValueForOtherSettings(t *testing.T) {
 	}, mutatedValue(t, types.SettingNameGuaranteedInstanceManagerCPU, "20"))
 }
 
+// A plain default replica count must not reach the local data engine, whose
+// value is pinned to 1 by the validator.
+func TestMutateDefaultReplicaCountSingleValue(t *testing.T) {
+	require.Equal(t, map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1:    "2",
+		longhorn.DataEngineTypeV2:    "2",
+		longhorn.DataEngineTypeLocal: "1",
+	}, mutatedValue(t, types.SettingNameDefaultReplicaCount, "2"))
+}
+
 func TestMutateTrimsValue(t *testing.T) {
 	patchOps, err := (&settingMutator{}).Create(nil, &longhorn.Setting{
 		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataPlaneIPFamily)},
