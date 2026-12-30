@@ -128,6 +128,12 @@ func (b *backupValidator) Update(request *admission.Request, oldObj runtime.Obje
 		return werror.NewInvalidError(fmt.Sprintf("changing or removing the %v label of backup %v is not allowed", types.LonghornLabelBackupTarget, oldBackup.Name), "")
 	}
 
+	// An explicit empty value and an omitted field both mean no encryption, so compare the decoded values here
+	// instead of using a CRD rule. The manager always omits the empty value in its updates.
+	if oldBackup.Spec.BackupEncryptionSecret != newBackup.Spec.BackupEncryptionSecret {
+		return werror.NewInvalidError("spec.backupEncryptionSecret field is immutable", "spec.backupEncryptionSecret")
+	}
+
 	// Allow backup block size mutation only when the existing obj is not set, or correcting the existed invalid value
 	if oldBackup.Spec.BackupBlockSize != newBackup.Spec.BackupBlockSize {
 		if b.validateBackupBlockSize(oldBackup, false) == nil {

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strconv"
 	"testing"
@@ -22,9 +23,11 @@ import (
 
 	etypes "github.com/longhorn/longhorn-engine/pkg/types"
 	imclient "github.com/longhorn/longhorn-instance-manager/pkg/client"
+	imrpc "github.com/longhorn/types/pkg/generated/imrpc"
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/engineapi"
+	"github.com/longhorn/longhorn-manager/scheduler"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -957,4 +960,389 @@ func TestSyncLocalEngineExpansionClearsRecordedFailure(t *testing.T) {
 
 	require.Empty(t, engine.Status.LastExpansionError)
 	require.Empty(t, engine.Status.LastExpansionFailedAt)
+}
+
+// TestIsReusedReplicaRebuild pins how the rebuild target is told apart as a reused failed replica
+// (longhorn/longhorn#11113). A purge before a reuse rebuild renames the snapshot that holds the data on the
+// healthy replicas only, so the rebuild deletes the reused replica's valid copy and sends it again.
+// A fresh replacement replica has no data to lose and is created with RebuildRetryCount at the maximum,
+// so the retry count alone cannot tell the two apart.
+func TestIsReusedReplicaRebuild(t *testing.T) {
+	tests := []struct {
+		name     string
+		replica  longhorn.Replica
+		expected bool
+	}{
+		{
+			name: "reused after the first failure",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				RebuildRetryCount: 1, LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: true,
+		},
+		{
+			// The reuse that makes the count reach the maximum is still a reuse.
+			name: "reused at the maximum retry count",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				RebuildRetryCount: scheduler.FailedReplicaMaxRetryCount, LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: true,
+		},
+		{
+			name: "fresh replacement replica, never read/write",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				RebuildRetryCount: scheduler.FailedReplicaMaxRetryCount}},
+			expected: false,
+		},
+		{
+			name: "healthy replica",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				HealthyAt: "2026-12-01T00:00:00Z", LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: false,
+		},
+		{
+			name: "failed replica waiting to be reused",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				FailedAt: "2026-12-01T00:00:00Z", RebuildRetryCount: 1, LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: false,
+		},
+		{
+			name: "no rebuild retry yet",
+			replica: longhorn.Replica{Spec: longhorn.ReplicaSpec{
+				LastHealthyAt: "2026-12-01T00:00:00Z"}},
+			expected: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expected, isReusedReplicaRebuild(&tc.replica))
+		})
+	}
+}
+
+// TestShouldSkipPreRebuildPurge pins which rebuilds skip the purge: a reused replica of a v1 or v2 volume. The snapshot
+// capacity is not predicted: a v1 engine that refuses the rebuild snapshot is handled by the retry in runRebuild.
+func TestShouldSkipPreRebuildPurge(t *testing.T) {
+	reused := &longhorn.Replica{Spec: longhorn.ReplicaSpec{RebuildRetryCount: 1, LastHealthyAt: "2026-12-01T00:00:00Z"}}
+	fresh := &longhorn.Replica{Spec: longhorn.ReplicaSpec{RebuildRetryCount: scheduler.FailedReplicaMaxRetryCount}}
+	engineOf := func(dataEngine longhorn.DataEngineType) *longhorn.Engine {
+		return &longhorn.Engine{Spec: longhorn.EngineSpec{
+			InstanceSpec:     longhorn.InstanceSpec{DataEngine: dataEngine},
+			SnapshotMaxCount: 1,
+		}}
+	}
+
+	require.True(t, shouldSkipPreRebuildPurge(reused, engineOf(longhorn.DataEngineTypeV1)), "a reused replica of a v1 volume keeps its data in sync, even at the snapshot limit (the retry handles a refusal)")
+	require.True(t, shouldSkipPreRebuildPurge(reused, engineOf(longhorn.DataEngineTypeV2)), "a reused replica of a v2 volume keeps its data in sync")
+	require.False(t, shouldSkipPreRebuildPurge(reused, engineOf(longhorn.DataEngineTypeLocal)), "a local volume is not covered and keeps the purge")
+	require.False(t, shouldSkipPreRebuildPurge(fresh, engineOf(longhorn.DataEngineTypeV1)), "a fresh replacement replica of a v1 volume has no data to keep")
+	require.False(t, shouldSkipPreRebuildPurge(fresh, engineOf(longhorn.DataEngineTypeV2)), "a fresh replacement replica of a v2 volume has no data to keep")
+}
+
+// The messages are the ones of canDoSnapshot in longhorn-engine (pkg/controller/control.go), wrapped as the proxy and
+// the instance manager pass them on.
+func TestIsSnapshotCapacityError(t *testing.T) {
+	tests := map[string]struct {
+		err      error
+		expected bool
+	}{
+		"nil":             {nil, false},
+		"count":           {fmt.Errorf("snapshot count usage %d is equal or larger than snapshotMaxCount %d", 3, 3), true},
+		"total":           {fmt.Errorf("snapshot count total is already too big: %v", 250), true},
+		"size":            {fmt.Errorf("snapshot free space %d is not enough for head file %d", 1024, 4096), true},
+		"wrapped by rpc":  {fmt.Errorf("failed to add replica tcp://10.0.0.1:10000: rpc error: code = Unknown desc = snapshot count usage 3 is equal or larger than snapshotMaxCount 3"), true},
+		"other failure":   {fmt.Errorf("failed to add replica: connection refused"), false},
+		"replica exists":  {fmt.Errorf("replica tcp://10.0.0.1:10000 already exists"), false},
+		"snapshot failed": {fmt.Errorf("failed to create snapshot"), false},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tc.expected, isSnapshotCapacityError(tc.err))
+		})
+	}
+}
+
+// capacityRefusingProxy refuses the first ReplicaAdd for capacity and, at that moment, hands the engine to another
+// controller. It records what the old owner still sends.
+// With succeedFromAdd set, the ReplicaAdd calls from that number on succeed (the first call is number 1).
+type capacityRefusingProxy struct {
+	*mockEngineClientProxy
+	onFirstAdd     func()
+	succeedFromAdd int
+	addCalls       int
+	purgeCalls     int
+	// calls is the order of the ReplicaAdd and SnapshotPurge calls.
+	calls []string
+	// purgeStatus is what the engine answers to a purge status request. Nil means that no replica is purging.
+	purgeStatus func() (map[string]*longhorn.PurgeStatus, error)
+}
+
+func (p *capacityRefusingProxy) SnapshotPurgeStatus(_ engineapi.DataEngineObject) (map[string]*longhorn.PurgeStatus, error) {
+	if p.purgeStatus == nil {
+		return map[string]*longhorn.PurgeStatus{"replica-1": {IsPurging: false}}, nil
+	}
+	return p.purgeStatus()
+}
+
+func (p *capacityRefusingProxy) ReplicaAdd(_ engineapi.DataEngineObject, _, _ string, _, _ bool, _ *etypes.FileLocalSync, _, _ int64, _ *imrpc.LinkedCloneSource) error {
+	p.addCalls++
+	p.calls = append(p.calls, "ReplicaAdd")
+	if p.addCalls == 1 && p.onFirstAdd != nil {
+		p.onFirstAdd()
+	}
+	if p.succeedFromAdd > 0 && p.addCalls >= p.succeedFromAdd {
+		return nil
+	}
+	return fmt.Errorf("snapshot count usage 3 is equal or larger than snapshotMaxCount 3")
+}
+
+func (p *capacityRefusingProxy) SnapshotPurge(_ engineapi.DataEngineObject) error {
+	p.purgeCalls++
+	p.calls = append(p.calls, "SnapshotPurge")
+	return nil
+}
+
+// newReusedReplicaRebuild builds what runRebuild needs to rebuild a reused replica of a v1 volume that has room for the
+// rebuild snapshot, so the purge before the rebuild is skipped. The tests set only what they are about.
+// The wait for a purge polls every 2 * pollInterval.
+// updateEngine replaces the engine that the controller reads, as the engine monitor does; the engine is rc.engine.
+func newReusedReplicaRebuild(t *testing.T, pollInterval time.Duration) (
+	ec *EngineController, rc *rebuildContext, proxy *capacityRefusingProxy, updateEngine func(*longhorn.Engine)) {
+	t.Helper()
+	datastore.SkipListerCheck = true
+	oldInterval := EnginePollInterval
+	EnginePollInterval = pollInterval
+	t.Cleanup(func() { EnginePollInterval = oldInterval })
+
+	ec, factories := newTestEngineControllerForLocal(t)
+	volume := &longhorn.Volume{ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace}}
+	require.NoError(t, factories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer().Add(volume))
+
+	addr := "tcp://10.0.0.1:10000"
+	engine := &longhorn.Engine{
+		ObjectMeta: metav1.ObjectMeta{Name: TestEngineName, Namespace: TestNamespace},
+		Spec: longhorn.EngineSpec{
+			InstanceSpec:      longhorn.InstanceSpec{VolumeName: TestVolumeName, DesireState: longhorn.InstanceStateRunning},
+			SnapshotMaxCount:  10,
+			ReplicaAddressMap: map[string]string{TestReplicaName: addr},
+		},
+		Status: longhorn.EngineStatus{
+			InstanceStatus: longhorn.InstanceStatus{OwnerID: TestNode1, CurrentState: longhorn.InstanceStateRunning},
+			Snapshots:      map[string]*longhorn.SnapshotInfo{etypes.VolumeHeadName: {Name: etypes.VolumeHeadName}},
+		},
+	}
+	indexer := factories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
+	require.NoError(t, indexer.Add(engine))
+
+	replica := &longhorn.Replica{
+		ObjectMeta: metav1.ObjectMeta{Name: TestReplicaName, Namespace: TestNamespace},
+		Spec: longhorn.ReplicaSpec{
+			InstanceSpec:      longhorn.InstanceSpec{VolumeName: TestVolumeName, NodeID: TestNode1},
+			RebuildRetryCount: 1,
+			LastHealthyAt:     "2026-12-01T00:00:00Z",
+		},
+	}
+
+	logger := logrus.New()
+	logger.Out = io.Discard
+	proxy = &capacityRefusingProxy{mockEngineClientProxy: &mockEngineClientProxy{EngineSimulator: &engineapi.EngineSimulator{}}}
+	rc = &rebuildContext{
+		log:           logrus.NewEntry(logger),
+		engine:        engine,
+		currentEngine: engine,
+		rebuildProxy:  proxy,
+		cleanupProxy:  proxy,
+		replica:       replica,
+		replicaName:   TestReplicaName,
+		replicaURL:    addr,
+		addr:          addr,
+		autoCleanup:   true,
+	}
+	updateEngine = func(e *longhorn.Engine) { require.NoError(t, indexer.Update(e)) }
+	return ec, rc, proxy, updateEngine
+}
+
+// engineOwnedByAnotherNode returns a copy of the engine that another controller owns, as after a takeover.
+func engineOwnedByAnotherNode(engine *longhorn.Engine) *longhorn.Engine {
+	moved := engine.DeepCopy()
+	moved.Status.OwnerID = TestNode2
+	return moved
+}
+
+// The retry after a capacity refusal purges the healthy replicas. A controller that lost the engine while the first
+// ReplicaAdd ran must neither purge nor add again: the new owner rebuilds the replica.
+func TestRunRebuildDoesNotPurgeAfterLosingEngineOwnership(t *testing.T) {
+	ec, rc, proxy, updateEngine := newReusedReplicaRebuild(t, 50*time.Millisecond)
+	proxy.onFirstAdd = func() { updateEngine(engineOwnedByAnotherNode(rc.engine)) }
+
+	ec.runRebuild(rc, TestEngineName)
+
+	require.Equal(t, 1, proxy.addCalls, "the former owner must not add the replica again")
+	require.Equal(t, 0, proxy.purgeCalls, "the former owner must not purge the healthy replicas")
+}
+
+// A fresh replacement replica has no data to keep, so the purge before the rebuild stays.
+func TestRunRebuildKeepsPurgeForFreshReplica(t *testing.T) {
+	ec, rc, proxy, _ := newReusedReplicaRebuild(t, 50*time.Millisecond)
+	rc.replica.Spec.LastHealthyAt = ""
+	proxy.succeedFromAdd = 1
+	ec.runRebuild(rc, TestEngineName)
+	require.Equal(t, []string{"SnapshotPurge", "ReplicaAdd", "SnapshotPurge"}, proxy.calls)
+}
+
+// With auto cleanup disabled nothing is purged, not even to retry after a capacity refusal.
+func TestRunRebuildDoesNotPurgeWithAutoCleanupDisabled(t *testing.T) {
+	ec, rc, proxy, _ := newReusedReplicaRebuild(t, 50*time.Millisecond)
+	rc.autoCleanup = false
+	proxy.succeedFromAdd = 2
+	ec.runRebuild(rc, TestEngineName)
+	require.Equal(t, []string{"ReplicaAdd"}, proxy.calls)
+}
+
+// The skip of the purge before the rebuild does not check the snapshot capacity. If the engine refuses the rebuild snapshot for its
+// capacity and this node keeps the engine, the rebuild purges the healthy replicas once and adds the replica again.
+// Dropping the second ReplicaAdd, or the purge before it, must fail this test.
+func TestRunRebuildPurgesAndAddsAgainAfterCapacityRefusal(t *testing.T) {
+	ec, rc, proxy, _ := newReusedReplicaRebuild(t, 50*time.Millisecond)
+	require.True(t, shouldSkipPreRebuildPurge(rc.replica, rc.engine), "the purge before the rebuild must be skipped for this setup")
+	// The first ReplicaAdd is refused for capacity, the second one succeeds.
+	proxy.succeedFromAdd = 2
+
+	ec.runRebuild(rc, TestEngineName)
+
+	require.Equal(t, 2, proxy.addCalls, "the replica is added again after the purge")
+	// The last purge is the one after the successful rebuild. The one between the adds is the retry.
+	require.Equal(t, []string{"ReplicaAdd", "SnapshotPurge", "ReplicaAdd", "SnapshotPurge"}, proxy.calls,
+		"one purge between the refused add and the second add, then the purge after the rebuild")
+}
+
+// A purge that started a moment ago is not in the engine CR yet, because the engine monitor refreshes it only every few
+// seconds. The wait asks the engine for the status after one poll tick (200ms here) and must not start the rebuild
+// under that purge, which renames the snapshots of the healthy replicas and fails the rebuild.
+func TestRunRebuildDoesNotStartUnderPurgeThatAppearsLate(t *testing.T) {
+	ec, rc, proxy, updateEngine := newReusedReplicaRebuild(t, 100*time.Millisecond)
+
+	// The first live status request reports a running purge, and the next ones report that it ended. The engine CR never
+	// shows the purge. The rebuild may add the replica only after a request saw it end. The sequence follows the requests
+	// the wait makes, not the clock, so a slow runner cannot change it.
+	var statusRequests, requestsAtAdd int
+	proxy.purgeStatus = func() (map[string]*longhorn.PurgeStatus, error) {
+		statusRequests++
+		return map[string]*longhorn.PurgeStatus{"replica-1": {IsPurging: statusRequests == 1}}, nil
+	}
+	proxy.onFirstAdd = func() {
+		requestsAtAdd = statusRequests
+		// The retry after the capacity refusal ends the run: this node no longer owns the engine.
+		updateEngine(engineOwnedByAnotherNode(rc.engine))
+	}
+
+	ec.runRebuild(rc, TestEngineName)
+
+	require.Equal(t, 1, proxy.addCalls)
+	require.GreaterOrEqual(t, requestsAtAdd, 2, "the replica must not be added before the request that saw the purge end")
+	require.Equal(t, 0, proxy.purgeCalls, "the skip path must not start a purge")
+}
+
+// The v2 instance manager does not implement the purge status (it returns an empty map), and a v2 purge is synchronous and
+// holds the engine lock. Waiting for a purge on v2 would only delay the rebuild by 2 * EnginePollInterval, so the skip path
+// does not wait there. The poll interval is long: a wait would take 20 seconds and ask the status at least once.
+func TestRunRebuildDoesNotWaitForPurgeOnV2(t *testing.T) {
+	ec, rc, proxy, _ := newReusedReplicaRebuild(t, 10*time.Second)
+	rc.engine.Spec.DataEngine = longhorn.DataEngineTypeV2
+	rc.currentEngine = rc.engine
+	rc.currentEF = &longhorn.EngineFrontend{ObjectMeta: metav1.ObjectMeta{Name: "ef", Namespace: TestNamespace}}
+	var statusRequests int
+	proxy.purgeStatus = func() (map[string]*longhorn.PurgeStatus, error) {
+		statusRequests++
+		return map[string]*longhorn.PurgeStatus{}, nil
+	}
+
+	start := time.Now()
+	ec.runRebuild(rc, TestEngineName)
+
+	require.Equal(t, 1, proxy.addCalls, "a v2 rebuild adds the replica without waiting")
+	require.Equal(t, 0, statusRequests, "the v2 purge status is not implemented, so it is not asked")
+	require.Equal(t, 0, proxy.purgeCalls, "the skip path must not start a purge")
+	require.Less(t, time.Since(start), 5*time.Second, "no wait of 2 * EnginePollInterval")
+}
+
+// The engine monitor keeps the previous purge status when it fails to read the new one, so the engine CR can say that no
+// purge runs while one does. The wait must not trust a status it cannot read: it keeps waiting, and the rebuild does not
+// start under the purge. A purge that failed does not run, and must not block the rebuild.
+func TestRunRebuildDefersToPurgeStatusItCannotRead(t *testing.T) {
+	tests := map[string]struct {
+		purgeStatus  func() (map[string]*longhorn.PurgeStatus, error)
+		expectedAdds int
+	}{
+		"the status request fails": {
+			purgeStatus:  func() (map[string]*longhorn.PurgeStatus, error) { return nil, fmt.Errorf("rpc error") },
+			expectedAdds: 0,
+		},
+		"a replica could not be asked": {
+			purgeStatus: func() (map[string]*longhorn.PurgeStatus, error) {
+				return map[string]*longhorn.PurgeStatus{"replica-1": {Error: "failed to get snapshot purge status of replica-1: timeout"}}, nil
+			},
+			expectedAdds: 0,
+		},
+		"a purge is in progress": {
+			purgeStatus: func() (map[string]*longhorn.PurgeStatus, error) {
+				return map[string]*longhorn.PurgeStatus{"replica-1": {State: engineapi.ProcessStateInProgress}}, nil
+			},
+			expectedAdds: 0,
+		},
+		"a purge failed earlier": {
+			purgeStatus: func() (map[string]*longhorn.PurgeStatus, error) {
+				return map[string]*longhorn.PurgeStatus{"replica-1": {Error: "purge failed", State: engineapi.ProcessStateError}}, nil
+			},
+			expectedAdds: 1,
+		},
+	}
+
+	for name, tc := range tests {
+		tc := tc
+		t.Run(name, func(t *testing.T) {
+			ec, rc, proxy, updateEngine := newReusedReplicaRebuild(t, 100*time.Millisecond)
+			// The engine CR holds a stale status that says that no purge runs.
+			rc.engine.Status.PurgeStatus = map[string]*longhorn.PurgeStatus{"replica-1": {IsPurging: false}}
+			updateEngine(rc.engine)
+			// The rebuild ends by moving the engine, driven by what the test observes and not by a timer:
+			// at the first add, or, when the status keeps the rebuild waiting, at the second status request,
+			// so that the wait stops at its next tick. Both run in the goroutine of runRebuild.
+			statusRequests := 0
+			proxy.purgeStatus = func() (map[string]*longhorn.PurgeStatus, error) {
+				statusRequests++
+				if statusRequests == 2 {
+					updateEngine(engineOwnedByAnotherNode(rc.engine))
+				}
+				return tc.purgeStatus()
+			}
+			proxy.onFirstAdd = func() { updateEngine(engineOwnedByAnotherNode(rc.engine)) }
+
+			ec.runRebuild(rc, TestEngineName)
+
+			require.Equal(t, tc.expectedAdds, proxy.addCalls)
+			require.Equal(t, 0, proxy.purgeCalls, "the skip path must not start a purge")
+		})
+	}
+}
+
+// The purge before the rebuild is skipped for a reused replica, but a purge that is already running renames the snapshots
+// of the healthy replicas, so the rebuild waits for it. If this node loses the engine during that wait, the wait must
+// stop: the replica is not added and no purge is started. This is the only test of the owner check in the wait.
+func TestRunRebuildStopsWaitingForPurgeWhenEngineOwnerChanges(t *testing.T) {
+	// A purge is running and never ends in this test.
+	ec, rc, proxy, updateEngine := newReusedReplicaRebuild(t, 100*time.Millisecond)
+	// The engine moves during the second status request, so the owner check at the next tick sees it. The request count,
+	// not the clock, decides when it moves, and the wait runs in this goroutine.
+	var statusRequests int
+	proxy.purgeStatus = func() (map[string]*longhorn.PurgeStatus, error) {
+		statusRequests++
+		if statusRequests == 2 {
+			updateEngine(engineOwnedByAnotherNode(rc.engine))
+		}
+		return map[string]*longhorn.PurgeStatus{"replica-1": {IsPurging: true}}, nil
+	}
+
+	ec.runRebuild(rc, TestEngineName)
+
+	require.Equal(t, 0, proxy.addCalls, "the replica must not be added while a purge runs or after the engine moved")
+	require.Equal(t, 0, proxy.purgeCalls, "the skip path must not start a purge")
 }

@@ -459,6 +459,137 @@ func TestGetSettingValueExistedByDataEngineAllowsEmptyValue(t *testing.T) {
 	assert.Empty(t, value)
 }
 
+func TestGetVolumeEndpointNetwork(t *testing.T) {
+	const (
+		testNamespace  = "longhorn-system"
+		testVolumeName = "test-volume"
+	)
+
+	tests := map[string]struct {
+		volumeExists    bool
+		volumeNetwork   string
+		globalNetwork   string
+		expectedNetwork string
+		expectError     bool
+	}{
+		"volume network": {
+			volumeExists:    true,
+			volumeNetwork:   "kube-system/rwx-net-a",
+			expectedNetwork: "kube-system/rwx-net-a",
+		},
+		"volume network over the global network": {
+			volumeExists:    true,
+			volumeNetwork:   "kube-system/rwx-net-a",
+			globalNetwork:   "kube-system/rwx-net-b",
+			expectedNetwork: "kube-system/rwx-net-a",
+		},
+		"global network when the volume has none": {
+			volumeExists:    true,
+			globalNetwork:   "kube-system/rwx-net-b",
+			expectedNetwork: "kube-system/rwx-net-b",
+		},
+		"no network": {
+			volumeExists: true,
+		},
+		"error when the volume is not found": {
+			globalNetwork: "kube-system/rwx-net-b",
+			expectError:   true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			lhClient := lhfake.NewSimpleClientset()                    // nolint:staticcheck
+			kubeClient := fake.NewSimpleClientset()                    // nolint:staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint:staticcheck
+			informerFactories := util.NewInformerFactories(testNamespace, kubeClient, lhClient, 0)
+			ds := NewDataStoreForGlobal(testNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+			if tc.volumeExists {
+				require.NoError(t, lhInformers.Volumes().Informer().GetIndexer().Add(&longhorn.Volume{
+					ObjectMeta: metav1.ObjectMeta{Name: testVolumeName, Namespace: testNamespace},
+					Spec:       longhorn.VolumeSpec{EndpointNetwork: tc.volumeNetwork},
+				}))
+			}
+			require.NoError(t, lhInformers.Settings().Informer().GetIndexer().Add(&longhorn.Setting{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      string(types.SettingNameEndpointNetworkForRWXVolume),
+					Namespace: testNamespace,
+				},
+				Value: tc.globalNetwork,
+			}))
+
+			network, err := ds.GetVolumeEndpointNetwork(testVolumeName)
+			if tc.expectError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedNetwork, network)
+		})
+	}
+}
+
+func TestAreRWXVolumesOnEndpointNetworkSettingDetached(t *testing.T) {
+	const (
+		testNamespace  = "longhorn-system"
+		testVolumeName = "test-volume"
+	)
+
+	tests := map[string]struct {
+		volumeNetwork string
+		attached      bool
+		expected      bool
+	}{
+		"attached volume on the setting": {
+			attached: true,
+		},
+		"attached volume with its own network": {
+			volumeNetwork: "kube-system/rwx-net-a",
+			attached:      true,
+			expected:      true,
+		},
+		"detached volume on the setting": {
+			expected: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			lhClient := lhfake.NewSimpleClientset()                    // nolint:staticcheck
+			kubeClient := fake.NewSimpleClientset()                    // nolint:staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint:staticcheck
+			informerFactories := util.NewInformerFactories(testNamespace, kubeClient, lhClient, 0)
+			ds := NewDataStoreForGlobal(testNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+			require.NoError(t, lhInformers.Volumes().Informer().GetIndexer().Add(&longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: testVolumeName, Namespace: testNamespace},
+				Spec: longhorn.VolumeSpec{
+					AccessMode:      longhorn.AccessModeReadWriteMany,
+					EndpointNetwork: tc.volumeNetwork,
+				},
+			}))
+			if tc.attached {
+				require.NoError(t, lhInformers.VolumeAttachments().Informer().GetIndexer().Add(&longhorn.VolumeAttachment{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      types.GetLHVolumeAttachmentNameFromVolumeName(testVolumeName),
+						Namespace: testNamespace,
+					},
+					Spec: longhorn.VolumeAttachmentSpec{
+						AttachmentTickets: map[string]*longhorn.AttachmentTicket{"ticket": {ID: "ticket"}},
+					},
+				}))
+			}
+
+			detached, err := ds.AreRWXVolumesOnEndpointNetworkSettingDetached()
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, detached)
+		})
+	}
+}
+
 func TestIsSameImageReference(t *testing.T) {
 	tests := map[string]struct {
 		running string
@@ -1197,6 +1328,223 @@ func TestGetReadyNodeDiskForBackingImage(t *testing.T) {
 				assert.Equal(t, tc.wantNode, node.Name)
 				assert.NotContains(t, bi.Spec.DiskFileSpecMap, diskName)
 			}
+		})
+	}
+}
+
+func TestValidateRecurringJob(t *testing.T) {
+	testRJ := func(jobType longhorn.RecurringJobType, labels map[string]string) longhorn.RecurringJobSpec {
+		return longhorn.RecurringJobSpec{
+			Name:            "test-rj",
+			Task:            jobType,
+			Cron:            "0 2 * * *",
+			Groups:          []string{"test"},
+			Labels:          labels,
+			RetentionPolicy: longhorn.RecurringJobRetentionPolicyAgeBased,
+		}
+	}
+
+	tests := []struct {
+		name           string
+		jobSpec        longhorn.RecurringJobSpec
+		expectedErr    bool
+		expectedErrStr string
+	}{
+		{
+			name: "invalid job spec",
+			jobSpec: longhorn.RecurringJobSpec{
+				Name:   "test-rj",
+				Task:   "",
+				Groups: []string{"test"},
+			},
+			expectedErr:    true,
+			expectedErrStr: "invalid job",
+		},
+		{
+			name: "missing name",
+			jobSpec: longhorn.RecurringJobSpec{
+				Task: longhorn.RecurringJobTypeSnapshot,
+				Cron: "0 2 * * *",
+			},
+			expectedErr:    true,
+			expectedErrStr: "invalid job",
+		},
+		{
+			name: "invalid cron format",
+			jobSpec: func() longhorn.RecurringJobSpec {
+				s := testRJ(longhorn.RecurringJobTypeSnapshot, nil)
+				s.Cron = "not a cron"
+				return s
+			}(),
+			expectedErr:    true,
+			expectedErrStr: "invalid cron format",
+		},
+		{
+			name: "job name too long",
+			jobSpec: func() longhorn.RecurringJobSpec {
+				s := testRJ(longhorn.RecurringJobTypeSnapshot, nil)
+				s.Name = strings.Repeat("a", NameMaximumLength+1)
+				return s
+			}(),
+			expectedErr:    true,
+			expectedErrStr: "characters or less",
+		},
+		{
+			name:           "invalid task",
+			jobSpec:        testRJ("invalid-task", map[string]string{}),
+			expectedErr:    true,
+			expectedErrStr: "recurring job task invalid-task is not valid",
+		},
+		{
+			name: "unknown retention policy value",
+			jobSpec: func() longhorn.RecurringJobSpec {
+				s := testRJ(longhorn.RecurringJobTypeSnapshot, nil)
+				s.RetentionPolicy = "not-a-policy"
+				return s
+			}(),
+			expectedErr:    true,
+			expectedErrStr: "retention policy not-a-policy is not valid",
+		},
+		{
+			name:        "valid snapshot job",
+			jobSpec:     testRJ(longhorn.RecurringJobTypeSnapshot, map[string]string{}),
+			expectedErr: false,
+		},
+		{
+			name:        "snapshot job with reserved label key is still accepted",
+			jobSpec:     testRJ(longhorn.RecurringJobTypeSnapshot, map[string]string{"RecurringJob": "abc"}),
+			expectedErr: false,
+		},
+		{
+			name:        "valid snapshot-group job",
+			jobSpec:     testRJ(longhorn.RecurringJobTypeSnapshotGroup, map[string]string{"random": "label"}),
+			expectedErr: false,
+		},
+		{
+			name:           "snapshot-group job with reserved label key is rejected",
+			jobSpec:        testRJ(longhorn.RecurringJobTypeSnapshotGroup, map[string]string{"RecurringJob": "abc"}),
+			expectedErr:    true,
+			expectedErrStr: "invalid label key: RecurringJob is reserved and cannot be set on 'snapshot-group' recurring jobs",
+		},
+		{
+			name: "snapshot-group job with reserved label among other labels is rejected",
+			jobSpec: testRJ(longhorn.RecurringJobTypeSnapshotGroup,
+				map[string]string{"env": "prod", types.RecurringJobLabel: "abc"}),
+			expectedErr:    true,
+			expectedErrStr: "is reserved",
+		},
+		{
+			name: "backup job with reserved label key is still accepted",
+			jobSpec: testRJ(longhorn.RecurringJobTypeBackup,
+				map[string]string{types.RecurringJobLabel: "abc"}),
+			expectedErr: false,
+		},
+		{
+			name: "snapshot-group job with = is rejected",
+			jobSpec: testRJ(longhorn.RecurringJobTypeSnapshotGroup,
+				map[string]string{types.RecurringJobLabel: "a=bc"}),
+			expectedErr:    true,
+			expectedErrStr: "labels cannot contain '='",
+		},
+		{
+			name: "any job other than snapshot-group with = is accepted",
+			jobSpec: testRJ(longhorn.RecurringJobTypeBackup,
+				map[string]string{types.RecurringJobLabel: "a=bc"}),
+			expectedErr: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateRecurringJob(tc.jobSpec)
+			if !tc.expectedErr {
+				if err != nil {
+					t.Fatalf("expected no error, got: %v", err)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.expectedErrStr)
+			}
+			if !strings.Contains(err.Error(), tc.expectedErrStr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.expectedErrStr, err)
+			}
+		})
+	}
+}
+
+// newIPFamilyGateDataStore returns a data store with one volume in the given
+// state. A non-empty family also stores the data plane IP family
+// setting with that value.
+func newIPFamilyGateDataStore(t *testing.T, volumeState longhorn.VolumeState, family string) *DataStore {
+	t.Helper()
+	const namespace = "longhorn-system"
+	objects := []runtime.Object{
+		&longhorn.Volume{ObjectMeta: metav1.ObjectMeta{Name: "volume-1", Namespace: namespace}, Status: longhorn.VolumeStatus{State: volumeState}},
+	}
+	if family != "" {
+		objects = append(objects, &longhorn.Setting{ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDataPlaneIPFamily), Namespace: namespace}, Value: family})
+	}
+	lhClient := lhfake.NewClientset(objects...)
+	kubeClient := fake.NewSimpleClientset()
+	informerFactories := util.NewInformerFactories(namespace, kubeClient, lhClient, 0)
+	ds := NewDataStoreForGlobal(namespace, lhClient, kubeClient, apiextensionsfake.NewSimpleClientset(), informerFactories)
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	informerFactories.Start(stopCh)
+	require.True(t, cache.WaitForCacheSync(stopCh, ds.SettingInformer.HasSynced, ds.VolumeInformer.HasSynced))
+	return ds
+}
+
+func TestValidateDataPlaneIPFamilyChange(t *testing.T) {
+	name := string(types.SettingNameDataPlaneIPFamily)
+	for _, tc := range []struct {
+		desc        string
+		volumeState longhorn.VolumeState
+		stored      string
+		value       string
+		wantError   bool
+	}{
+		{desc: "missing setting, explicit family, attached", volumeState: longhorn.VolumeStateAttached, value: types.DataPlaneIPFamilyIPv4, wantError: true},
+		{desc: "missing setting, explicit family, detached", volumeState: longhorn.VolumeStateDetached, value: types.DataPlaneIPFamilyIPv4},
+		{desc: "missing setting, default, attached", volumeState: longhorn.VolumeStateAttached, value: types.DataPlaneIPFamilyDefault},
+		{desc: "unchanged explicit family, attached", volumeState: longhorn.VolumeStateAttached, stored: types.DataPlaneIPFamilyIPv6, value: types.DataPlaneIPFamilyIPv6},
+		{desc: "explicit to explicit family, attached", volumeState: longhorn.VolumeStateAttached, stored: types.DataPlaneIPFamilyIPv4, value: types.DataPlaneIPFamilyIPv6, wantError: true},
+		{desc: "explicit family to default, detaching", volumeState: longhorn.VolumeStateDetaching, stored: types.DataPlaneIPFamilyIPv4, value: types.DataPlaneIPFamilyDefault, wantError: true},
+		{desc: "explicit to explicit family, detached", volumeState: longhorn.VolumeStateDetached, stored: types.DataPlaneIPFamilyIPv4, value: types.DataPlaneIPFamilyIPv6},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			ds := newIPFamilyGateDataStore(t, tc.volumeState, tc.stored)
+			err := ds.ValidateSetting(name, tc.value)
+			if !tc.wantError {
+				require.NoError(t, err)
+				return
+			}
+			var invalidState *types.ErrorInvalidState
+			require.ErrorAs(t, err, &invalidState)
+		})
+	}
+
+	ds := newIPFamilyGateDataStore(t, longhorn.VolumeStateDetached, "")
+	require.ErrorContains(t, ds.ValidateSetting(name, "IPv6"), "not a valid choice")
+}
+
+func TestGetSettingDataPlaneIPFamily(t *testing.T) {
+	for _, tc := range []struct {
+		desc     string
+		stored   string
+		expected string
+	}{
+		{desc: "missing setting gives no family", expected: ""},
+		{desc: "ipv4", stored: types.DataPlaneIPFamilyIPv4, expected: types.DataPlaneIPFamilyIPv4},
+		{desc: "ipv6", stored: types.DataPlaneIPFamilyIPv6, expected: types.DataPlaneIPFamilyIPv6},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			ds := newIPFamilyGateDataStore(t, longhorn.VolumeStateDetached, tc.stored)
+			family, err := ds.GetSettingDataPlaneIPFamily()
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, family)
 		})
 	}
 }

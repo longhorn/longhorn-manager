@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/controller"
+	"k8s.io/utils/ptr"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -499,13 +500,17 @@ func (c *ShareManagerController) syncShareManagerEndpoint(sm *longhorn.ShareMana
 		sm.Status.Endpoint = ""
 		return nil
 	}
+	service, err = c.reconcileShareManagerServiceIPFamilyPolicy(service)
+	if err != nil {
+		return errors.Wrapf(err, "failed to reconcile IP family policy for share manager service %v", sm.Name)
+	}
 
-	isEndpointNetworkForRWXVolumeInSetting, err := c.ds.IsEndpointNetworkForRWXVolumeInSetting()
+	endpointNetwork, err := c.ds.GetVolumeEndpointNetwork(sm.Name)
 	if err != nil {
 		return err
 	}
 
-	if isEndpointNetworkForRWXVolumeInSetting {
+	if endpointNetwork != types.CniNetworkNone {
 		serviceFqdn := fmt.Sprintf("%v.%v.svc.cluster.local", sm.Name, sm.Namespace)
 		sm.Status.Endpoint = fmt.Sprintf("nfs://%v/%v", serviceFqdn, sm.Name)
 	} else {
@@ -1183,13 +1188,13 @@ func (c *ShareManagerController) canCleanupService(shareManagerName string) (boo
 		return false, nil
 	}
 
-	isEndpointNetworkForRWXVolumeInSetting, err := c.ds.IsEndpointNetworkForRWXVolumeInSetting()
+	endpointNetwork, err := c.ds.GetVolumeEndpointNetwork(shareManagerName)
 	if err != nil {
 		return false, err
 	}
 
 	// no need to cleanup because looks the service file is correct
-	if isEndpointNetworkForRWXVolumeInSetting {
+	if endpointNetwork != types.CniNetworkNone {
 		if service.Spec.ClusterIP == core.ClusterIPNone {
 			return false, nil
 		}
@@ -1223,6 +1228,16 @@ func (c *ShareManagerController) cleanupService(shareManager *longhorn.ShareMana
 	return nil
 }
 
+func (c *ShareManagerController) reconcileShareManagerServiceIPFamilyPolicy(service *corev1.Service) (*corev1.Service, error) {
+	if service.Spec.IPFamilyPolicy != nil &&
+		*service.Spec.IPFamilyPolicy == corev1.IPFamilyPolicyPreferDualStack {
+		return service, nil
+	}
+	service = service.DeepCopy()
+	service.Spec.IPFamilyPolicy = ptr.To(corev1.IPFamilyPolicyPreferDualStack)
+	return c.ds.UpdateService(service.Namespace, service)
+}
+
 func (c *ShareManagerController) createServiceAndEndpoint(shareManager *longhorn.ShareManager) error {
 	// check if we need to create the service
 	_, err := c.ds.GetService(c.namespace, shareManager.Name)
@@ -1232,8 +1247,11 @@ func (c *ShareManagerController) createServiceAndEndpoint(shareManager *longhorn
 		}
 
 		c.logger.Infof("Creating Service for share manager %v", shareManager.Name)
-		_, err = c.ds.CreateService(c.namespace, c.createServiceManifest(shareManager))
+		manifest, err := c.createServiceManifest(shareManager)
 		if err != nil {
+			return errors.Wrapf(err, "failed to build service manifest for share manager %v", shareManager.Name)
+		}
+		if _, err = c.ds.CreateService(c.namespace, manifest); err != nil {
 			return errors.Wrapf(err, "failed to create service for share manager %v", shareManager.Name)
 		}
 	}
@@ -1415,7 +1433,7 @@ func (c *ShareManagerController) createShareManagerPod(sm *longhorn.ShareManager
 	manifest := c.createPodManifest(sm, volume.Spec.DataEngine, annotations, tolerations, affinity, imagePullPolicy, nil, registrySecret,
 		priorityClass, nodeSelector, fsType, formatOptions, mountOptions, cryptoKey, cryptoParams, nfsConfig)
 
-	if err = c.updateShareManagerPodManifestCNINetwork(manifest); err != nil {
+	if err = c.updateShareManagerPodManifestCNINetwork(manifest, volume.Name); err != nil {
 		return nil, err
 	}
 
@@ -1427,18 +1445,21 @@ func (c *ShareManagerController) createShareManagerPod(sm *longhorn.ShareManager
 	return pod, nil
 }
 
-func (c *ShareManagerController) updateShareManagerPodManifestCNINetwork(manifest *corev1.Pod) (err error) {
+func (c *ShareManagerController) updateShareManagerPodManifestCNINetwork(manifest *corev1.Pod, volumeName string) (err error) {
 	defer func() {
 		err = errors.Wrapf(err, "failed to update share manager pod manifest to handle extra network")
 	}()
 
-	endpointNetworkForRWXVolume, err := c.ds.GetSettingWithAutoFillingRO(types.SettingNameEndpointNetworkForRWXVolume)
+	endpointNetwork, err := c.ds.GetVolumeEndpointNetwork(volumeName)
 	if err != nil {
 		return err
 	}
 
 	nadAnnot := string(types.CNIAnnotationNetworks)
-	nadAnnotValue := types.CreateCniAnnotationFromSetting(endpointNetworkForRWXVolume, types.EndpointNetworkInterface)
+	nadAnnotValue := types.CreateCniAnnotation(types.CniNetwork{
+		Name:      endpointNetwork,
+		Interface: types.EndpointNetworkInterface,
+	})
 	if nadAnnotValue != "" {
 		manifest.Annotations[nadAnnot] = nadAnnotValue
 	}
@@ -1469,7 +1490,12 @@ func (c *ShareManagerController) splitFormatOptions(sc *storagev1.StorageClass) 
 	return nil
 }
 
-func (c *ShareManagerController) createServiceManifest(sm *longhorn.ShareManager) *corev1.Service {
+func (c *ShareManagerController) createServiceManifest(sm *longhorn.ShareManager) (*corev1.Service, error) {
+	endpointNetwork, err := c.ds.GetVolumeEndpointNetwork(sm.Name)
+	if err != nil {
+		return nil, err
+	}
+
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            sm.Name,
@@ -1478,7 +1504,8 @@ func (c *ShareManagerController) createServiceManifest(sm *longhorn.ShareManager
 			Labels:          types.GetShareManagerInstanceLabel(sm.Name),
 		},
 		Spec: corev1.ServiceSpec{
-			Type: corev1.ServiceTypeClusterIP,
+			Type:           corev1.ServiceTypeClusterIP,
+			IPFamilyPolicy: ptr.To(corev1.IPFamilyPolicyPreferDualStack),
 			Ports: []corev1.ServicePort{
 				{
 					Name:     "nfs",
@@ -1490,24 +1517,19 @@ func (c *ShareManagerController) createServiceManifest(sm *longhorn.ShareManager
 	}
 
 	log := getLoggerForShareManager(c.logger, sm)
-	isEndpointNetworkForRWXVolumeInSetting, err := c.ds.IsEndpointNetworkForRWXVolumeInSetting()
-	if err != nil {
-		log.WithError(err).Warnf("Failed to check if endpoint network is set for RWX volumes")
-	}
-
-	if isEndpointNetworkForRWXVolumeInSetting {
+	if endpointNetwork != types.CniNetworkNone {
 		// Create a headless service do it doesn't use a cluster IP. This allows
 		// directly reaching the share manager pods using their individual
 		// IP address.
-		log.Debug("Using headless service for share manager because storage network is detected")
+		log.Debug("Using headless service for share manager because the volume has an endpoint network")
 		service.Spec.ClusterIP = core.ClusterIPNone
 	} else {
-		log.Debug("Using selector service for share manager because storage network is not detected")
+		log.Debug("Using selector service for share manager because the volume has no endpoint network")
 		service.Spec.ClusterIP = "" // we let the cluster assign a random ip
 		service.Spec.Selector = types.GetShareManagerInstanceLabel(sm.Name)
 	}
 
-	return service
+	return service, nil
 }
 
 func (c *ShareManagerController) createEndpoint(sm *longhorn.ShareManager) (*corev1.Endpoints, error) { // nolint: staticcheck

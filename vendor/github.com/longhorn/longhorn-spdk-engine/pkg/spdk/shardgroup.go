@@ -103,6 +103,8 @@ type ShardGroup struct {
 	SnapshotMap map[string]*api.Lvol
 	ActualSize  uint64
 
+	ipFamily commonnet.IPFamily
+
 	IP   string
 	Port int32
 
@@ -144,7 +146,7 @@ func GetShardGroupLvsName(volumeName string) string {
 // torn in-band unmap bitmap on a recreate.
 func NewShardGroup(ctx context.Context, name, volumeName string, specSize uint64,
 	dataChunks, parityChunks, stripSizeKb uint32, shards map[string]*ShardEndpoint,
-	salvageRequested bool, updateCh chan interface{}) *ShardGroup {
+	ipFamily commonnet.IPFamily, salvageRequested bool, updateCh chan interface{}) *ShardGroup {
 
 	log := logrus.StandardLogger().WithFields(logrus.Fields{
 		"shardGroupName": name,
@@ -184,6 +186,8 @@ func NewShardGroup(ctx context.Context, name, volumeName string, specSize uint64
 		Nqn:          helpertypes.GetNQN(headLvolName),
 
 		SnapshotMap: map[string]*api.Lvol{},
+
+		ipFamily: ipFamily,
 
 		State: types.InstanceStatePending,
 
@@ -1575,8 +1579,7 @@ func (sg *ShardGroup) tryDiscoverExistingLvstore(spdkClient *spdkclient.Client) 
 // (for the head lvol). A ShardGroup serves one target, so it always uses one port
 // and does not use the request's port_count.
 func (sg *ShardGroup) prepareIPAndPort(superiorPortAllocator *commonbitmap.Bitmap) error {
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	podIP, err := commonnet.GetIPForPod()
+	podIP, err := commonnet.GetIPForPodByNetworkAndFamily(sg.ipFamily)
 	if err != nil {
 		return err
 	}

@@ -143,3 +143,32 @@ func TestValidateLocalVolumeBackup(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupValidatorUpdateBackupEncryptionSecret(t *testing.T) {
+	v := &backupValidator{}
+
+	for _, tc := range []struct {
+		name      string
+		oldSecret string
+		newSecret string
+		wantErr   bool
+	}{
+		{name: "keeping the Secret is allowed", oldSecret: "secret-a", newSecret: "secret-a"},
+		{name: "keeping no Secret is allowed"},
+		{name: "adding a Secret is rejected", newSecret: "secret-a", wantErr: true},
+		{name: "changing the Secret is rejected", oldSecret: "secret-a", newSecret: "secret-b", wantErr: true},
+		{name: "clearing the Secret is rejected", oldSecret: "secret-a", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldBackup := backupWithTargetLabel("default")
+			oldBackup.Spec.BackupEncryptionSecret = tc.oldSecret
+			newBackup := oldBackup.DeepCopy()
+			newBackup.Spec.BackupEncryptionSecret = tc.newSecret
+
+			err := v.Update(nil, oldBackup, newBackup)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("Update() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

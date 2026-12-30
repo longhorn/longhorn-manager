@@ -185,8 +185,6 @@ func (h *InstanceHandler) syncStatusWithInstanceManager(log *logrus.Entry, im *l
 		status.UUID = ""
 		h.resetInstanceErrorCondition(status)
 	case longhorn.InstanceStateRunning:
-		status.CurrentState = longhorn.InstanceStateRunning
-
 		imPod, err := h.ds.GetPodRO(im.Namespace, im.Name)
 		if err != nil {
 			log.WithError(err).Errorf("Failed to get instance manager pod from %v", im.Name)
@@ -198,7 +196,13 @@ func (h *InstanceHandler) syncStatusWithInstanceManager(log *logrus.Entry, im *l
 			return
 		}
 
-		storageIP := h.ds.GetIPFromPodByCNISetting(imPod, types.SettingNameStorageNetwork)
+		storageIP, err := h.ds.GetStorageIPFromPodForIPFamily(imPod, im.Status.IPFamily)
+		if err != nil {
+			log.WithError(err).Warnf("Failed to get storage IP from instance manager pod %v", im.Name)
+			return
+		}
+		// Change the state only when the addresses are usable.
+		status.CurrentState = longhorn.InstanceStateRunning
 		if status.StorageIP != storageIP {
 			if status.StorageIP != "" {
 				log.Warnf("Instance %v is state running in instance manager %s, but its status Storage IP %s does not match the instance manager recorded Storage IP %s", instanceName, im.Name, status.StorageIP, storageIP)
@@ -242,7 +246,11 @@ func (h *InstanceHandler) syncStatusWithInstanceManager(log *logrus.Entry, im *l
 			return
 		}
 
-		storageIP := h.ds.GetIPFromPodByCNISetting(imPod, types.SettingNameStorageNetwork)
+		storageIP, err := h.ds.GetStorageIPFromPodForIPFamily(imPod, im.Status.IPFamily)
+		if err != nil {
+			log.WithError(err).Warnf("Failed to get storage IP from instance manager pod %v", im.Name)
+			return
+		}
 		if status.StorageIP != storageIP {
 			if status.StorageIP != "" {
 				log.Warnf("Instance %v is state suspended in instance manager %s, but its status Storage IP %s does not match the instance manager recorded Storage IP %s", instanceName, im.Name, status.StorageIP, storageIP)
@@ -289,6 +297,41 @@ func (h *InstanceHandler) syncStatusWithInstanceManager(log *logrus.Entry, im *l
 		h.resetInstanceErrorCondition(status)
 	case longhorn.InstanceStateStopped:
 		if status.Started {
+			status.CurrentState = longhorn.InstanceStateError
+		} else {
+			status.CurrentState = longhorn.InstanceStateStopped
+		}
+		status.CurrentImage = ""
+		status.IP = ""
+		status.StorageIP = ""
+		status.Port = 0
+		status.UblkID = 0
+		status.UUID = ""
+		h.resetInstanceErrorCondition(status)
+	case longhorn.InstanceStatePending:
+		// A V2 instance manager knows the instance, but has not created it yet.
+		//
+		// A replica can be pending for a short time while the instance manager
+		// creates it, or right after the instance manager finds its lvols. The
+		// replica has not failed, so it is stopped. Otherwise the replica is
+		// marked as failed, and a new volume with one replica stays faulted.
+		// See https://github.com/longhorn/longhorn/issues/14899
+		//
+		// An engine frontend is pending while a restarted instance manager
+		// recovers it from its persisted record. Its device keeps serving I/O,
+		// so it is starting. Otherwise the volume is faulted during a live
+		// instance manager upgrade. If the recovery fails, the instance manager
+		// removes the frontend, and the missing instance becomes an error.
+		// See https://github.com/longhorn/longhorn/issues/14809
+		//
+		// An engine stays pending only when its creation failed, so it is an
+		// error.
+		if instance.Status.Type == longhorn.InstanceTypeEngineFrontend {
+			status.CurrentState = longhorn.InstanceStateStarting
+		} else if status.Started || instance.Status.Type != longhorn.InstanceTypeReplica {
+			if status.CurrentState != longhorn.InstanceStateError {
+				log.Warnf("Instance %v is state %v, error message: %v", instanceName, instance.Status.State, instance.Status.ErrorMsg)
+			}
 			status.CurrentState = longhorn.InstanceStateError
 		} else {
 			status.CurrentState = longhorn.InstanceStateStopped

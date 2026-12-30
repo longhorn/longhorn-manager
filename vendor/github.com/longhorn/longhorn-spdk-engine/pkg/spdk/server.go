@@ -19,6 +19,7 @@ import (
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
 	commonbitmap "github.com/longhorn/go-common-libs/bitmap"
+	commonnet "github.com/longhorn/go-common-libs/net"
 	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
@@ -39,7 +40,8 @@ type Server struct {
 	hotplugActive  atomic.Bool // use atomic.Bool to avoid data races across goroutines.
 
 	// replicaMapGen is bumped (under Lock) every time replicaMap is mutated
-	// by ReplicaCreate or ReplicaDelete.  verify() captures it in
+	// by ReplicaCreate or ReplicaDelete, and when ReplicaCreate starts to
+	// create a replica that is not in replicaMap.  verify() captures it in
 	// newVerifyState and compares in applyVerifiedState to detect
 	// concurrent mutations and skip stale overwrites.
 	replicaMapGen int64
@@ -49,10 +51,31 @@ type Server struct {
 	// (ShardGroupCreate/ShardGroupDelete).
 	shardGroupMapGen int64
 
+	// replicaCreatingMap holds the names of the replicas that ReplicaCreate is
+	// creating and has not put in replicaMap yet. Their lvols show up in SPDK
+	// before the creation returns, and verify() must not build a second
+	// Replica from them: longhorn-manager reads that copy as a pending replica
+	// and marks the replica as failed. Protected by the server lock and
+	// allocated on first use.
+	replicaCreatingMap map[string]struct{}
+	// shardCreatingMap does the same for the shards that ShardCreate is
+	// creating. It is keyed by the external shard name, like shardMap.
+	shardCreatingMap map[string]struct{}
+
 	ctx context.Context
 
 	spdkClient    *spdkclient.Client
 	portAllocator *commonbitmap.Bitmap
+
+	// ipFamily is immutable for the lifetime of the InstanceManager process.
+	// It controls the address-family selection of the engines, replicas,
+	// shards, shard groups, and backups that this server creates, and of the
+	// local engine frontend address: the callback address of a replica add
+	// and the fallback target address of a create without a target. It also
+	// controls the family check of engine frontend target addresses. Backing
+	// images do not use it: they always use the unspecified family, because
+	// V2 backing images are no longer maintained (longhorn/longhorn#12237).
+	ipFamily commonnet.IPFamily
 
 	diskMap           map[string]*Disk
 	replicaMap        map[string]*Replica
@@ -116,7 +139,28 @@ type Server struct {
 	newServiceClient ServiceClientFactory
 }
 
-func NewServer(ctx context.Context, portStart, portEnd int32, newServiceClient ServiceClientFactory) (*Server, error) {
+func validateAddressFamily(address string, configured commonnet.IPFamily) error {
+	if address == "" || configured == commonnet.IPFamilyUnspecified {
+		return nil
+	}
+
+	family, err := commonnet.ParseIPFamilyFromAddress(address)
+	if err != nil {
+		return err
+	}
+	if family != configured {
+		return fmt.Errorf("IP family %q does not match configured family %q", family, configured)
+	}
+	return nil
+}
+
+func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet.IPFamily, newServiceClient ServiceClientFactory) (*Server, error) {
+	var err error
+	ipFamily, err = commonnet.ParseIPFamily(string(ipFamily))
+	if err != nil {
+		return nil, err
+	}
+	logrus.Infof("SPDK server uses IP family %q", ipFamily)
 	if newServiceClient == nil {
 		newServiceClient = GetServiceClient
 	}
@@ -156,6 +200,7 @@ func NewServer(ctx context.Context, portStart, portEnd int32, newServiceClient S
 
 		spdkClient:    cli,
 		portAllocator: bitmap,
+		ipFamily:      ipFamily,
 
 		diskMap: map[string]*Disk{},
 
@@ -286,6 +331,7 @@ func (s *Server) clientReconnect() error {
 type verifyState struct {
 	replicaMap            map[string]*Replica
 	replicaMapGen         int64
+	replicaCreatingMap    map[string]struct{}
 	replicaMapForSync     map[string]*Replica
 	engineMapForSync      map[string]*Engine
 	engineFrontendForSync map[string]*EngineFrontend
@@ -293,6 +339,7 @@ type verifyState struct {
 	backingImageForSync   map[string]*BackingImage
 	shardMap              map[string]*Shard
 	shardMapGen           int64
+	shardCreatingMap      map[string]struct{}
 	shardMapForSync       map[string]*Shard
 	shardGroupMap         map[string]*ShardGroup
 	shardGroupMapGen      int64
@@ -367,6 +414,7 @@ func (s *Server) newVerifyState() *verifyState {
 	state := &verifyState{
 		replicaMap:            map[string]*Replica{},
 		replicaMapGen:         s.replicaMapGen,
+		replicaCreatingMap:    map[string]struct{}{},
 		replicaMapForSync:     map[string]*Replica{},
 		engineMapForSync:      map[string]*Engine{},
 		engineFrontendForSync: map[string]*EngineFrontend{},
@@ -374,6 +422,7 @@ func (s *Server) newVerifyState() *verifyState {
 		backingImageForSync:   map[string]*BackingImage{},
 		shardMap:              map[string]*Shard{},
 		shardMapGen:           s.shardMapGen,
+		shardCreatingMap:      map[string]struct{}{},
 		shardMapForSync:       map[string]*Shard{},
 		shardGroupMap:         map[string]*ShardGroup{},
 		shardGroupMapGen:      s.shardGroupMapGen,
@@ -384,6 +433,9 @@ func (s *Server) newVerifyState() *verifyState {
 	for k, v := range s.replicaMap {
 		state.replicaMap[k] = v
 		state.replicaMapForSync[k] = v
+	}
+	for k := range s.replicaCreatingMap {
+		state.replicaCreatingMap[k] = struct{}{}
 	}
 	for k, v := range s.engineMap {
 		state.engineMapForSync[k] = v
@@ -398,6 +450,9 @@ func (s *Server) newVerifyState() *verifyState {
 	for k, v := range s.shardMap {
 		state.shardMap[k] = v
 		state.shardMapForSync[k] = v
+	}
+	for k := range s.shardCreatingMap {
+		state.shardCreatingMap[k] = struct{}{}
 	}
 	for k, v := range s.shardGroupMap {
 		state.shardGroupMap[k] = v
@@ -482,6 +537,44 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 	}
 	lvsUUIDNameMap := buildLvsUUIDNameMap(lvsList)
 
+	s.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap)
+
+	// Remove replicas from the cache if their lvol bdevs are gone.
+	for replicaName, r := range state.replicaMap {
+		// Try the best to avoid eliminating broken replicas or rebuilding replicas
+		if bdevLvolMap[r.Name] == nil {
+			if r.IsRebuilding() {
+				continue
+			}
+			noReplicaLvol := true
+			for lvolName := range bdevLvolMap {
+				if IsReplicaLvol(r.Name, lvolName) {
+					noReplicaLvol = false
+					break
+				}
+			}
+			if noReplicaLvol {
+				delete(state.replicaMap, replicaName)
+				delete(state.replicaMapForSync, replicaName)
+			}
+		}
+	}
+
+	// Remove shards from the cache if their lvol bdevs are gone.
+	for shardName, shard := range state.shardMap {
+		if bdevLvolMap[shard.LvolName] == nil {
+			delete(state.shardMap, shardName)
+			delete(state.shardMapForSync, shardName)
+		}
+	}
+
+	return nil
+}
+
+// addUncachedLvolObjects adds cache records for the replica, shard, and backing
+// image lvols in bdevLvolMap that state does not have yet. Only the backing
+// image records use state.spdkClient.
+func (s *Server) addUncachedLvolObjects(state *verifyState, bdevLvolMap map[string]*spdktypes.BdevInfo, lvsUUIDNameMap map[string]string) {
 	// Detect if the lvol bdev is an uncached replica or backing image.
 	for lvolName, bdevLvol := range bdevLvolMap {
 		if bdevLvol.DriverSpecific.Lvol.Snapshot && !types.IsBackingImageSnapLvolName(lvolName) {
@@ -500,10 +593,20 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 		if state.replicaMap[lvolName] != nil {
 			continue
 		}
+		// ReplicaCreate owns this lvol and puts its own Replica in replicaMap
+		// when the creation returns.
+		if _, creating := state.replicaCreatingMap[lvolName]; creating {
+			continue
+		}
 		// shardMap is keyed by external shard name (<volumeName>-<slotIndex>);
 		// translate from the on-disk lvolName before checking.
 		if volumeName, slotIndex, err := ParseShardLvolName(lvolName); err == nil {
-			if state.shardMap[GetShardName(volumeName, slotIndex)] != nil {
+			shardName := GetShardName(volumeName, slotIndex)
+			if state.shardMap[shardName] != nil {
+				continue
+			}
+			// The same as for a replica that ReplicaCreate is creating.
+			if _, creating := state.shardCreatingMap[shardName]; creating {
 				continue
 			}
 		}
@@ -552,13 +655,13 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 			lvsUUID := bdevLvol.DriverSpecific.Lvol.LvolStoreUUID
 			specSize := bdevLvol.NumBlocks * uint64(bdevLvol.BlockSize)
 			actualSize := bdevLvol.DriverSpecific.Lvol.NumAllocatedClusters * uint64(defaultClusterSize)
-			state.replicaMap[lvolName] = NewReplica(s.ctx, lvolName, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+			state.replicaMap[lvolName] = NewReplica(s.ctx, lvolName, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize, true, s.ipFamily, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
 			state.replicaMapForSync[lvolName] = state.replicaMap[lvolName]
 			logrus.Infof("Detected one possible existing replica %s(%s) with disk %s(%s), spec size %d, actual size %d", bdevLvol.Aliases[0], bdevLvol.UUID, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize, actualSize)
 		} else if volumeName, slotIndex, err := ParseShardLvolName(lvolName); err == nil {
 			lvsUUID := bdevLvol.DriverSpecific.Lvol.LvolStoreUUID
 			specSize := bdevLvol.NumBlocks * uint64(bdevLvol.BlockSize)
-			shard := NewShard(volumeName, slotIndex, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize, s.updateChs[types.InstanceTypeShard])
+			shard := NewShard(volumeName, slotIndex, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize, s.ipFamily, s.updateChs[types.InstanceTypeShard])
 			shard.UUID = bdevLvol.UUID
 			// Key by the external shard name (matches what clients send via
 			// Name); the on-disk lvolName is preserved on shard.LvolName.
@@ -567,37 +670,6 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 			logrus.Infof("Detected one possible existing shard %s(%s) with lvstore %s(%s), spec size %d", bdevLvol.Aliases[0], bdevLvol.UUID, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize)
 		}
 	}
-
-	// Remove replicas from the cache if their lvol bdevs are gone.
-	for replicaName, r := range state.replicaMap {
-		// Try the best to avoid eliminating broken replicas or rebuilding replicas
-		if bdevLvolMap[r.Name] == nil {
-			if r.IsRebuilding() {
-				continue
-			}
-			noReplicaLvol := true
-			for lvolName := range bdevLvolMap {
-				if IsReplicaLvol(r.Name, lvolName) {
-					noReplicaLvol = false
-					break
-				}
-			}
-			if noReplicaLvol {
-				delete(state.replicaMap, replicaName)
-				delete(state.replicaMapForSync, replicaName)
-			}
-		}
-	}
-
-	// Remove shards from the cache if their lvol bdevs are gone.
-	for shardName, shard := range state.shardMap {
-		if bdevLvolMap[shard.LvolName] == nil {
-			delete(state.shardMap, shardName)
-			delete(state.shardMapForSync, shardName)
-		}
-	}
-
-	return nil
 }
 
 func (s *Server) syncVerifiedObjects(state *verifyState) error {
@@ -734,7 +806,7 @@ func (s *Server) isLvsExist(lvsUUID, lvsName string) (bool, error) {
 		name = lvsName
 	}
 
-	lvsList, err := s.spdkClient.BdevLvolGetLvstore(name, uuid)
+	lvsList, err := serverBdevLvolGetLvstore(s.spdkClient, name, uuid)
 	if err != nil {
 		return false, err
 	}
@@ -775,7 +847,38 @@ func (s *Server) newReplica(req *spdkrpc.ReplicaCreateRequest) (*Replica, error)
 	if !exists {
 		return nil, fmt.Errorf("lvstore %v(%v) does not exist for replica %v creation", req.LvsName, req.LvsUuid, req.Name)
 	}
-	return NewReplica(s.ctx, req.Name, req.LvsName, req.LvsUuid, req.SpecSize, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient), nil
+	r = NewReplica(s.ctx, req.Name, req.LvsName, req.LvsUuid, req.SpecSize, true, s.ipFamily, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+	s.markReplicaCreatingLocked(req.Name)
+	return r, nil
+}
+
+// markReplicaCreatingLocked records that ReplicaCreate starts to create a
+// replica that is not in replicaMap. ReplicaCreate removes the record when it
+// puts the replica in replicaMap.
+//
+// The generation bump makes a verify() that captured its state before this
+// call skip its map update: it does not have the record, so it may have built
+// a second Replica from the head lvol of the new replica.
+//
+// Caller must hold the server write lock.
+func (s *Server) markReplicaCreatingLocked(name string) {
+	if s.replicaCreatingMap == nil {
+		s.replicaCreatingMap = map[string]struct{}{}
+	}
+	s.replicaCreatingMap[name] = struct{}{}
+	s.replicaMapGen++
+}
+
+// markShardCreatingLocked does the same as markReplicaCreatingLocked for a
+// shard that ShardCreate starts to create. name is the external shard name.
+//
+// Caller must hold the server write lock.
+func (s *Server) markShardCreatingLocked(name string) {
+	if s.shardCreatingMap == nil {
+		s.shardCreatingMap = map[string]struct{}{}
+	}
+	s.shardCreatingMap[name] = struct{}{}
+	s.shardMapGen++
 }
 
 func (s *Server) getBackingImage(backingImageName, lvsUUID string) (backingImage *BackingImage, err error) {
@@ -1266,6 +1369,20 @@ func (s *Server) recoverEngineFrontends(ctx context.Context) {
 		// controller that the new ef's Create() just connected (they share
 		// the same subsystem NQN derived from the volume name).
 		unlockVolumeHost := s.acquireVolumeHostLock(ef.VolumeName)
+
+		if err := validateAddressFamily(record.TargetIP, s.ipFamily); err != nil {
+			logrus.WithError(err).Warnf("Engine frontend %s for volume %s has persisted target address %q incompatible with configured IP family %q; recovery continues",
+				record.Name, record.VolumeName, record.TargetIP, s.ipFamily)
+		}
+		for _, path := range record.Paths {
+			if path == nil || path.TargetIP == record.TargetIP {
+				continue
+			}
+			if err := validateAddressFamily(path.TargetIP, s.ipFamily); err != nil {
+				logrus.WithError(err).Warnf("Engine frontend %s for volume %s has persisted path address %q incompatible with configured IP family %q; recovery continues",
+					record.Name, record.VolumeName, path.TargetIP, s.ipFamily)
+			}
+		}
 
 		// Read spdkClient fresh each iteration — clientReconnect() can
 		// replace s.spdkClient and close the old one concurrently.

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/kubernetes/pkg/controller"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -323,6 +325,79 @@ func TestUpdateEngineImagePodLivenessProbesUsesDefaultValuesOnSettingError(t *te
 	}
 	if livenessProbe.FailureThreshold != datastore.PodLivenessProbeFailureThreshold {
 		t.Fatalf("unexpected failureThreshold: got %d, want %d", livenessProbe.FailureThreshold, datastore.PodLivenessProbeFailureThreshold)
+	}
+}
+
+// The controller edits the object it reads before updating it, so the datastore
+// must hand out a copy. If the edit landed in the informer cache, a retry after
+// a failed update would find nothing to change and mark the setting applied.
+func TestUpdateSystemManagedCSIComponentsResourceLimitsAfterFailedUpdate(t *testing.T) {
+	for _, rejectedResource := range []string{"deployments", "daemonsets"} {
+		t.Run(rejectedResource, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()                   // nolint: staticcheck
+			lhClient := lhfake.NewSimpleClientset()                   // nolint: staticcheck
+			extensionClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+			settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+			deploymentIndexer := informerFactories.KubeNamespaceFilteredInformerFactory.Apps().V1().Deployments().Informer().GetIndexer()
+			daemonSetIndexer := informerFactories.KubeNamespaceFilteredInformerFactory.Apps().V1().DaemonSets().Informer().GetIndexer()
+
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionClient, informerFactories)
+			sc := &SettingController{
+				baseController: newBaseController("longhorn-setting", logrus.StandardLogger()),
+				ds:             ds,
+			}
+
+			setting := newSetting(string(types.SettingNameSystemManagedCSIComponentsResourceLimits),
+				`{"csi-attacher":{"requests":{"cpu":"100m"}},"longhorn-csi-plugin":{"requests":{"cpu":"100m"}}}`)
+			if err := settingIndexer.Add(setting); err != nil {
+				t.Fatalf("failed to index setting: %v", err)
+			}
+
+			systemManagedLabels := types.GetBaseLabelsForSystemManagedComponent()
+			csiAttacher := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: types.CSIAttacherName, Namespace: TestNamespace, Labels: systemManagedLabels},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: types.CSIAttacherName}}},
+					},
+				},
+			}
+			if _, err := kubeClient.AppsV1().Deployments(TestNamespace).Create(context.TODO(), csiAttacher, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("failed to create deployment: %v", err)
+			}
+			if err := deploymentIndexer.Add(csiAttacher); err != nil {
+				t.Fatalf("failed to index deployment: %v", err)
+			}
+
+			csiPlugin := &appsv1.DaemonSet{
+				ObjectMeta: metav1.ObjectMeta{Name: types.CSIPluginName, Namespace: TestNamespace, Labels: systemManagedLabels},
+				Spec: appsv1.DaemonSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: types.CSIPluginName}}},
+					},
+				},
+			}
+			if _, err := kubeClient.AppsV1().DaemonSets(TestNamespace).Create(context.TODO(), csiPlugin, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("failed to create daemonset: %v", err)
+			}
+			if err := daemonSetIndexer.Add(csiPlugin); err != nil {
+				t.Fatalf("failed to index daemonset: %v", err)
+			}
+
+			updateErr := fmt.Errorf("update of %s denied", rejectedResource)
+			kubeClient.PrependReactor("update", rejectedResource, func(clienttest.Action) (bool, runtime.Object, error) {
+				return true, nil, updateErr
+			})
+
+			for attempt := 1; attempt <= 2; attempt++ {
+				err := sc.updateSystemManagedCSIComponentsResourceLimits()
+				if !errors.Is(err, updateErr) {
+					t.Fatalf("attempt %d: expected the rejected update to be reported, got %v", attempt, err)
+				}
+			}
+		})
 	}
 }
 
@@ -683,5 +758,88 @@ func TestHasInstanceManagerCPURequestChanged(t *testing.T) {
 	}}
 	if hasInstanceManagerCPURequestChanged(oldPod, statusChanged) {
 		t.Errorf("expected pod status changes to be ignored")
+	}
+}
+
+// The endpoint network setting only waits for the RWX volumes on it. Applying it must
+// not delete the pods that wait for a storage network change, which needs all volumes
+// detached.
+func TestEndpointNetworkSettingKeepsPodsWithOutdatedStorageNetwork(t *testing.T) {
+	originalSkipListerCheck := datastore.SkipListerCheck
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = originalSkipListerCheck
+	}()
+
+	kubeClient := fake.NewSimpleClientset()                   // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                   // nolint: staticcheck
+	extensionClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+	daemonSetIndexer := informerFactories.KubeNamespaceFilteredInformerFactory.Apps().V1().DaemonSets().Informer().GetIndexer()
+	podIndexer := informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionClient, informerFactories)
+	sc := &SettingController{
+		baseController: newBaseController("longhorn-setting", logrus.StandardLogger()),
+		ds:             ds,
+	}
+
+	// Both settings were changed. The storage network waits for the attached volume.
+	endpointNetwork := newSetting(string(types.SettingNameEndpointNetworkForRWXVolume), "kube-system/rwx-net")
+	for _, setting := range []*longhorn.Setting{
+		newSetting(string(types.SettingNameStorageNetwork), "kube-system/storage-net"),
+		endpointNetwork,
+	} {
+		if err := lhInformers.Settings().Informer().GetIndexer().Add(setting); err != nil {
+			t.Fatalf("failed to index setting %s: %v", setting.Name, err)
+		}
+	}
+
+	// An attached RWO volume does not hold back the endpoint network setting.
+	volume := newVolume(TestVolumeName, 1)
+	volume.Namespace = TestNamespace
+	volume.Spec.AccessMode = longhorn.AccessModeReadWriteOnce
+	volume.Status.State = longhorn.VolumeStateAttached
+	if err := lhInformers.Volumes().Informer().GetIndexer().Add(volume); err != nil {
+		t.Fatalf("failed to index volume: %v", err)
+	}
+
+	csiPlugin := newEngineImageDaemonSet()
+	csiPlugin.Name = types.CSIPluginName
+	csiPlugin, err := kubeClient.AppsV1().DaemonSets(TestNamespace).Create(context.TODO(), csiPlugin, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("failed to create daemonset: %v", err)
+	}
+	if err := daemonSetIndexer.Add(csiPlugin); err != nil {
+		t.Fatalf("failed to index daemonset: %v", err)
+	}
+
+	instanceManagerPod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning}, "instance-manager-test", TestNamespace, TestNode1)
+	instanceManagerPod.Labels = types.GetInstanceManagerComponentLabel()
+	instanceManagerPod, err = kubeClient.CoreV1().Pods(TestNamespace).Create(context.TODO(), instanceManagerPod, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("failed to create pod: %v", err)
+	}
+	if err := podIndexer.Add(instanceManagerPod); err != nil {
+		t.Fatalf("failed to index pod: %v", err)
+	}
+
+	if err := sc.syncDangerZoneSettingsForManagedComponents(types.SettingNameEndpointNetworkForRWXVolume); err != nil {
+		t.Fatalf("failed to sync the endpoint network setting: %v", err)
+	}
+
+	csiPlugin, err = kubeClient.AppsV1().DaemonSets(TestNamespace).Get(context.TODO(), types.CSIPluginName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get daemonset: %v", err)
+	}
+	expectedAnnotation := types.CreateCniAnnotationFromSetting(endpointNetwork, types.EndpointNetworkInterface)
+	if annotation := csiPlugin.Spec.Template.Annotations[string(types.CNIAnnotationNetworks)]; annotation != expectedAnnotation {
+		t.Fatalf("unexpected CSI plugin networks annotation: got %q, want %q", annotation, expectedAnnotation)
+	}
+
+	if _, err := kubeClient.CoreV1().Pods(TestNamespace).Get(context.TODO(), instanceManagerPod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("the instance manager pod must be kept until all volumes are detached: %v", err)
 	}
 }

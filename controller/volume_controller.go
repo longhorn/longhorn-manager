@@ -28,6 +28,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientset "k8s.io/client-go/kubernetes"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 
 	"github.com/longhorn/backupstore"
 	"github.com/longhorn/go-common-libs/multierr"
@@ -665,12 +666,20 @@ func (c *VolumeController) syncVolume(key string) (err error) {
 		return err
 	}
 
+	wasUpgrading := isV1VolumeUpgrading(volume)
 	if err := c.upgradeEngineForVolume(volume, engines, replicas); err != nil {
 		return err
 	}
 
-	if err := c.processMigration(volume, engines, replicas, engineFrontends); err != nil {
-		return err
+	// A finished live upgrade is only recorded in memory until the volume status is updated at the end of the sync. Do not
+	// start a migration in the same sync: if that update is skipped by a conflict, the migration engine remains while the
+	// volume is still upgrading, and neither the upgrade nor the migration can continue.
+	// Ref: https://github.com/longhorn/longhorn/issues/14798
+	upgradeFinished := wasUpgrading && !isV1VolumeUpgrading(volume)
+	if !upgradeFinished {
+		if waiting, err := c.processMigration(volume, engines, replicas, engineFrontends); err != nil || waiting {
+			return err
+		}
 	}
 
 	if err := c.processEngineSwitchover(volume, engines, replicas, engineFrontends); err != nil {
@@ -5377,8 +5386,11 @@ func (c *VolumeController) finishLiveEngineUpgrade(v *longhorn.Volume, e *longho
 		return r.Spec.Image == image && r.DeletionTimestamp.IsZero()
 	}, v.Spec.Image)
 
-	e.Spec.ReplicaAddressMap = e.Spec.UpgradedReplicaAddressMap
-	e.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	// The map is empty if a previous sync already switched it but failed to update the volume status
+	if len(e.Spec.UpgradedReplicaAddressMap) != 0 {
+		e.Spec.ReplicaAddressMap = e.Spec.UpgradedReplicaAddressMap
+		e.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	}
 	// cleanupCorruptedOrStaleReplicas() will take care of old replicas
 	log.Infof("Engine %v has been upgraded from %v to %v", e.Name, v.Status.CurrentImage, v.Spec.Image)
 	v.Status.CurrentImage = v.Spec.Image
@@ -6698,13 +6710,57 @@ func (c *VolumeController) switchActiveReplicas(rs map[string]*longhorn.Replica,
 	}
 }
 
-func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*longhorn.Engine, rs map[string]*longhorn.Replica, efs map[string]*longhorn.EngineFrontend) (err error) {
+// cleanupMigrationEngineFrontends deletes the extra engine frontends of a v2 volume when its migration is confirmed or
+// rolled back, and returns true until they are gone. Deleting the extra engine first removes the NVMe-oF target under a
+// connected initiator, and the kernel then retries the connection until ctrl_loss_tmo.
+// Ref: https://github.com/longhorn/longhorn/issues/14817
+func (c *VolumeController) cleanupMigrationEngineFrontends(v *longhorn.Volume, efs map[string]*longhorn.EngineFrontend, log *logrus.Entry) (waiting bool, err error) {
+	if !types.IsDataEngineV2(v.Spec.DataEngine) || len(efs) < 2 {
+		return false, nil
+	}
+
+	for _, ef := range efs {
+		if ef.DeletionTimestamp != nil {
+			waiting = true
+		}
+	}
+	// Spec.NodeID is the target node after a confirmation and the source node after a rollback.
+	// v.Status.CurrentNodeID is not switched yet at this point.
+	nodeID := v.Spec.NodeID
+	if nodeID == "" {
+		nodeID = v.Status.CurrentNodeID
+	}
+	current, err := getEngineFrontendForNode(efs, nodeID)
+	if err != nil || current == nil {
+		return waiting, err
+	}
+
+	for _, ef := range efs {
+		if ef == current || ef.DeletionTimestamp != nil {
+			continue
+		}
+		ef.Spec.Active = false
+		ef.Spec.DesireState = longhorn.InstanceStateStopped
+		ef.Spec.NodeID = ""
+		if err := c.deleteEngineFrontend(ef, efs); err != nil {
+			return false, err
+		}
+		log.Infof("Removing extra engine frontend %v before the extra engine, the current engine frontend is %v", ef.Name, current.Name)
+		waiting = true
+	}
+	return waiting, nil
+}
+
+// processMigration returns waiting=true while the extra engine frontends of a finished migration are being removed. The
+// caller must stop the sync then: the volume status and the active engine are not switched yet, so the rest of the sync
+// would point the remaining engine frontend to the engine that is about to be deleted.
+func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*longhorn.Engine, rs map[string]*longhorn.Replica, efs map[string]*longhorn.EngineFrontend) (waiting bool, err error) {
 	defer func() {
 		err = errors.Wrapf(err, "failed to process migration for %v", v.Name)
 	}()
 
 	if !util.IsMigratableVolume(v) {
-		return nil
+		return false, nil
 	}
 
 	log := getLoggerForVolume(c.logger, v).WithField("migrationNodeID", v.Spec.MigrationNodeID)
@@ -6712,7 +6768,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 	// cannot process migrate when upgrading
 	if isV1VolumeUpgrading(v) {
 		log.Warn("Skip the migration processing since the volume is being upgraded")
-		return nil
+		return false, nil
 	}
 
 	if v.Spec.MigrationNodeID == "" {
@@ -6722,7 +6778,11 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		// The only time there should be more then one engines is when we are migrating. If there are more then one and
 		// we no longer have a MigrationNodeID set we can cleanup the extra engine.
 		if len(es) < 2 && len(efs) < 2 && v.Status.CurrentMigrationNodeID == "" {
-			return nil // There is nothing to do.
+			return false, nil // There is nothing to do.
+		}
+
+		if waiting, err := c.cleanupMigrationEngineFrontends(v, efs, log); err != nil || waiting {
+			return waiting, err
 		}
 
 		// The volume is no longer attached or should no longer be attached. We will clean up the migration below by
@@ -6752,7 +6812,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		currentEngine, extras, err := datastore.GetNewCurrentEngineAndExtras(v, es)
 		if err != nil {
 			log.WithError(err).Warn("Failed to finalize the migration")
-			return nil
+			return false, nil
 		}
 		// The cleanup can be done only after the new current engine is found.
 		for i := range extras {
@@ -6766,7 +6826,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 					e.Spec.NodeID = ""
 				}
 				if err := c.deleteEngine(e, es); err != nil {
-					return err
+					return false, err
 				}
 				log.Infof("Removing extra engine %v after switching the current engine to %v", e.Name, currentEngine.Name)
 			}
@@ -6780,30 +6840,22 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 			// v.Status.CurrentNodeID was already switched to the migration
 			// node above, so GetNewCurrentEngineFrontendAndExtras correctly
 			// picks the migration EF on the new node as the current one.
-			currentEngineFrontend, extraEngineFrontends, err := datastore.GetNewCurrentEngineFrontendAndExtras(v, efs)
+			// The extra EFs are already gone, see cleanupMigrationEngineFrontends.
+			currentEngineFrontend, _, err := datastore.GetNewCurrentEngineFrontendAndExtras(v, efs)
 			if err != nil {
 				log.WithError(err).Warn("Failed to finalize the migration engine frontend state")
 			} else {
-				for i := range extraEngineFrontends {
-					ef := extraEngineFrontends[i]
-					if ef.DeletionTimestamp == nil {
-						ef.Spec.Active = false
-						ef.Spec.DesireState = longhorn.InstanceStateStopped
-						ef.Spec.NodeID = ""
-						if err := c.deleteEngineFrontend(ef, efs); err != nil {
-							return err
-						}
-						log.Infof("Removing extra engine frontend %v after switching the current engine frontend to %v", ef.Name, currentEngineFrontend.Name)
-					}
-				}
 				currentEngineFrontend.Spec.Active = true
 			}
 		}
 
 		// cleanupCorruptedOrStaleReplicas() will take care of old replicas
 		if types.IsDataEngineV1(v.Spec.DataEngine) {
+			// The replicas left by a live upgrade are not cleaned up while the volume is migrating. They belong to the
+			// current engine and share the data directories with its replicas, so they must stay inactive.
 			c.switchActiveReplicas(rs, func(r *longhorn.Replica, engineName string) bool {
-				return r.Spec.EngineName == engineName && r.Spec.HealthyAt != ""
+				return r.Spec.EngineName == engineName && r.Spec.HealthyAt != "" && r.Spec.Image == v.Status.CurrentImage &&
+					r.DeletionTimestamp.IsZero()
 			}, currentEngine.Name)
 		} else {
 			for _, r := range rs {
@@ -6815,17 +6867,17 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		// migration rollback or confirmation finished
 		v.Status.CurrentMigrationNodeID = ""
 
-		return nil
+		return false, nil
 	}
 
 	// Only enter the migration flow when the volume is attached and running. Otherwise, the volume attachment
 	// controller will detach the volume soon and not reattach it until we resolve the migration above.
 	if v.Spec.NodeID == "" || v.Status.CurrentNodeID == "" || len(es) == 0 {
-		return nil
+		return false, nil
 	}
 	if v.Status.Robustness != longhorn.VolumeRobustnessDegraded && v.Status.Robustness != longhorn.VolumeRobustnessHealthy {
 		log.Warnf("Skip the migration processing since the volume current robustness is %v", v.Status.Robustness)
-		return nil
+		return false, nil
 	}
 
 	// init the volume migration
@@ -6892,13 +6944,13 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 
 	currentEngine, extras, err := datastore.PickAndPromoteCurrentEngine(v, es)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if currentEngine.Status.CurrentState != longhorn.InstanceStateRunning {
 		revertRequired = true
 		log.Warnf("Need to revert the migration since the current engine %v is state %v", currentEngine.Name, currentEngine.Status.CurrentState)
-		return nil
+		return false, nil
 	}
 
 	var availableEngines int
@@ -6925,13 +6977,13 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 		revertRequired = true
 		log.Warnf("Unexpected state for migration, current engine count %v has invalid migration engine %v",
 			len(es), invalidMigrationEngine)
-		return nil
+		return false, nil
 	}
 
 	if migrationEngine == nil {
 		migrationEngine, err = c.createEngine(v, currentEngine.Name)
 		if err != nil {
-			return err
+			return false, err
 		}
 		es[migrationEngine.Name] = migrationEngine
 	}
@@ -6941,23 +6993,23 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 	var migrationEngineFrontend *longhorn.EngineFrontend
 	if types.IsDataEngineV2(v.Spec.DataEngine) {
 		if migrationEngineFrontend, err = getEngineFrontendForNode(efs, v.Spec.MigrationNodeID); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	ready := false
 	if ready, revertRequired, err = c.prepareReplicasAndEngineForTargetNode(v, v.Spec.MigrationNodeID, currentEngine, migrationEngine, migrationEngineFrontend, rs); err != nil {
-		return err
+		return false, err
 	}
 	if !ready || revertRequired {
-		return nil
+		return false, nil
 	}
 
 	if types.IsDataEngineV2(v.Spec.DataEngine) {
 		if migrationEngineFrontend == nil {
 			currentEngineFrontend, err := pickCurrentEngineFrontend(v, efs)
 			if err != nil {
-				return err
+				return false, err
 			}
 			currentEngineFrontendName := ""
 			if currentEngineFrontend != nil {
@@ -6965,7 +7017,7 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 			}
 			migrationEngineFrontend, err = c.createEngineFrontend(v, migrationEngine, currentEngineFrontendName, migrationEngine.Name, v.Spec.MigrationNodeID)
 			if err != nil {
-				return err
+				return false, err
 			}
 			efs[migrationEngineFrontend.Name] = migrationEngineFrontend
 		}
@@ -6992,12 +7044,12 @@ func (c *VolumeController) processMigration(v *longhorn.Volume, es map[string]*l
 					migrationEngineFrontend.Status.TargetPort != migrationEngineFrontend.Spec.TargetPort)) {
 			log.WithField("migrationEngineFrontend", migrationEngineFrontend.Name).
 				Info("Volume migration engine frontend is not ready yet")
-			return nil
+			return false, nil
 		}
 	}
 
 	log.Info("Volume migration engine is ready")
-	return nil
+	return false, nil
 }
 
 func (c *VolumeController) processEngineSwitchover(v *longhorn.Volume, es map[string]*longhorn.Engine, rs map[string]*longhorn.Replica, efs map[string]*longhorn.EngineFrontend) (err error) {
@@ -7591,6 +7643,8 @@ func (c *VolumeController) ReconcileShareManagerState(volume *longhorn.Volume) e
 				return err
 			}
 		}
+		volume.Status.EndpointNetwork = ""
+		volume.Status.Conditions = types.RemoveCondition(volume.Status.Conditions, longhorn.VolumeConditionTypeEndpointNetworkReady)
 		return nil
 	}
 
@@ -7624,7 +7678,99 @@ func (c *VolumeController) ReconcileShareManagerState(volume *longhorn.Volume) e
 	// sync the share state and endpoint
 	volume.Status.ShareState = sm.Status.State
 	volume.Status.ShareEndpoint = sm.Status.Endpoint
+
+	return c.reconcileEndpointNetworkStatus(volume, sm)
+}
+
+// reconcileEndpointNetworkStatus reports the endpoint network of a regular RWX volume
+// and whether its share manager pod has an IP on that network.
+func (c *VolumeController) reconcileEndpointNetworkStatus(volume *longhorn.Volume, sm *longhorn.ShareManager) error {
+	podName := types.GetShareManagerPodNameFromShareManagerName(sm.Name)
+	pod, err := c.ds.GetPodRO(c.namespace, podName)
+	if err != nil {
+		return errors.Wrapf(err, "failed to get share manager pod %v", podName)
+	}
+
+	endpointNetwork := volume.Spec.EndpointNetwork
+	if endpointNetwork == types.CniNetworkNone {
+		setting, err := c.ds.GetSettingExactRO(types.SettingNameEndpointNetworkForRWXVolume)
+		if err != nil && !datastore.ErrorIsNotFound(err) {
+			return errors.Wrapf(err, "failed to get setting %v", types.SettingNameEndpointNetworkForRWXVolume)
+		}
+		// A missing setting means the default, which needs no applying.
+		if setting != nil {
+			endpointNetwork = setting.Value
+		}
+		if setting != nil && !setting.Status.Applied {
+			// The setting controller applies a change only once the RWX volumes on the
+			// setting are detached. Until then a pod stays on the network it was created
+			// with, so that is the network to report. If there is no pod, report the
+			// setting value, because the next pod will be created with it.
+			message := fmt.Sprintf("setting %v was changed to %v but is not applied yet", types.SettingNameEndpointNetworkForRWXVolume, describeEndpointNetwork(setting.Value))
+			if pod != nil {
+				podNetwork, err := types.GetCNINetworkFromAnnotation(pod.Annotations[string(types.CNIAnnotationNetworks)], types.EndpointNetworkInterface)
+				if err != nil {
+					// Keep the setting value and say why.
+					message = fmt.Sprintf("%v, and the network of share manager pod %v cannot be read: %v", message, podName, err)
+				} else if podNetwork != setting.Value {
+					endpointNetwork = podNetwork
+					message = fmt.Sprintf("%v, share manager pod %v stays on %v until all RWX volumes on the setting are detached", message, podName, describeEndpointNetwork(podNetwork))
+				}
+			}
+			volume.Status.EndpointNetwork = endpointNetwork
+			volume.Status.Conditions = types.SetCondition(volume.Status.Conditions,
+				longhorn.VolumeConditionTypeEndpointNetworkReady, longhorn.ConditionStatusUnknown,
+				longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied, message)
+			return nil
+		}
+	}
+
+	volume.Status.EndpointNetwork = endpointNetwork
+	if endpointNetwork == types.CniNetworkNone {
+		volume.Status.Conditions = types.RemoveCondition(volume.Status.Conditions, longhorn.VolumeConditionTypeEndpointNetworkReady)
+		return nil
+	}
+
+	status, reason := longhorn.ConditionStatusUnknown, ""
+	message := fmt.Sprintf("share manager is in state %q", sm.Status.State)
+	switch sm.Status.State {
+	case longhorn.ShareManagerStateStarting:
+		// A pod that cannot join the network stays pending, and the cause is only in its events.
+		status = longhorn.ConditionStatusFalse
+		reason = longhorn.VolumeConditionReasonShareManagerNotRunning
+		message = fmt.Sprintf("share manager pod %v is not running on network %v yet, check the pod events if this persists", podName, endpointNetwork)
+	case longhorn.ShareManagerStateRunning:
+		if pod == nil {
+			message = fmt.Sprintf("share manager pod %v is not found", podName)
+			break
+		}
+		if _, err := datastore.GetPodIPOnNetwork(pod, endpointNetwork); err != nil {
+			status = longhorn.ConditionStatusFalse
+			reason = longhorn.VolumeConditionReasonNetworkAttachmentFailed
+			message = err.Error()
+		} else if !podutil.IsPodReady(pod) {
+			// The share manager state stays running while the readiness probe fails,
+			// so the pod itself has to say whether the NFS server is still serving.
+			status = longhorn.ConditionStatusFalse
+			reason = longhorn.VolumeConditionReasonShareManagerNotRunning
+			message = fmt.Sprintf("share manager pod %v is on network %v but is not ready", podName, endpointNetwork)
+		} else {
+			status = longhorn.ConditionStatusTrue
+			message = ""
+		}
+	}
+
+	volume.Status.Conditions = types.SetCondition(volume.Status.Conditions,
+		longhorn.VolumeConditionTypeEndpointNetworkReady, status, reason, message)
 	return nil
+}
+
+// describeEndpointNetwork names a NAD for a condition message, or the cluster network when there is none.
+func describeEndpointNetwork(network string) string {
+	if network == types.CniNetworkNone {
+		return "the cluster network"
+	}
+	return fmt.Sprintf("network %v", network)
 }
 
 func (c *VolumeController) createShareManagerForVolume(volume *longhorn.Volume, image string) (*longhorn.ShareManager, error) {

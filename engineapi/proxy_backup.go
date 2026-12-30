@@ -37,6 +37,11 @@ func (p *Proxy) SnapshotBackup(obj DataEngineObject, snapshotName, backupName, b
 	if err != nil {
 		return "", "", err
 	}
+	encryptionEnv, err := getBackupEncryptionEnv(credential, p.proxyAPIVersion)
+	if err != nil {
+		return "", "", err
+	}
+	credentialEnv = append(credentialEnv, encryptionEnv...)
 
 	backupID, replicaAddress, err := p.grpcClient.SnapshotBackup(obj.GetDataEngine(), obj.GetEngineName(), obj.GetVolumeName(), p.DirectToURL(obj),
 		backupName, snapshotName, backupTarget, backingImageName, backingImageChecksum, compressionMethod, concurrentLimit, storageClassName, labels, credentialEnv, parameters,
@@ -67,6 +72,11 @@ func (p *Proxy) BackupRestore(e *longhorn.Engine, backupTarget, backupName, back
 	if err != nil {
 		return err
 	}
+	encryptionEnv, err := getBackupEncryptionEnv(credential, p.proxyAPIVersion)
+	if err != nil {
+		return err
+	}
+	envs = append(envs, encryptionEnv...)
 
 	return p.grpcClient.BackupRestore(string(e.Spec.DataEngine), e.Name, e.Spec.VolumeName, p.DirectToURL(e),
 		backupURL, backupTarget, backupVolumeName, envs, concurrentLimit, needCorrectEncryptedVolumeSize)

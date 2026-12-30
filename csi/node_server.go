@@ -15,6 +15,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/moby/sys/mountinfo"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -45,6 +46,9 @@ const (
 
 	mountOptionReadOnly = "ro"
 )
+
+// procMountInfoPath is a variable so tests can point it at a fixture.
+var procMountInfoPath = "/proc/self/mountinfo"
 
 type fsParameters struct {
 	formatParameters string
@@ -221,6 +225,16 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	}
 
 	restageRequired, err := restageRequired(volume, volumeID, stagingTargetPath, mounter, isBlock, storageNetworkSetting.Value != "")
+	if !restageRequired && err != nil {
+		log.WithError(err).Warnf("Skipping restaging condition check for volume %v", volumeID)
+	}
+	// The checks above can block on a hung mount past kubelet's timeout. Do not
+	// restage for a call kubelet has given up on. Once the pod is gone, kubelet
+	// may unstage the volume at the same time, and restaging would leave the
+	// staging mount behind.
+	if err := ctx.Err(); err != nil {
+		return nil, status.Errorf(status.FromContextError(err).Code(), "gave up publishing volume %v before restaging: %v", volumeID, err)
+	}
 	if restageRequired {
 		msg := fmt.Sprintf("Staging target path %v is no longer valid for volume %v", stagingTargetPath, volumeID)
 		log.WithError(err).Warn(msg)
@@ -230,6 +244,11 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			VolumeId:          volumeID,
 			StagingTargetPath: stagingTargetPath,
 		})
+
+		// Unmounting a hung mount can also run past kubelet's timeout.
+		if err := ctx.Err(); err != nil {
+			return nil, status.Errorf(status.FromContextError(err).Code(), "gave up publishing volume %v before staging: %v", volumeID, err)
+		}
 
 		log.Warnf("Calling NodeStageVolume for volume %v", volumeID)
 		_, err := ns.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{
@@ -244,6 +263,13 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			log.WithError(err).Errorf("Failed NodeStageVolume staging path is still in a bad state for volume %v", volumeID)
 			return nil, status.Error(codes.FailedPrecondition, msg)
 		}
+	}
+
+	// Restaging can also run past kubelet's timeout. Once kubelet gives up, it
+	// may call NodeUnpublishVolume and remove the pod. A mount made after that
+	// is never cleaned up and keeps the volume from being detached.
+	if err := ctx.Err(); err != nil {
+		return nil, status.Errorf(status.FromContextError(err).Code(), "gave up publishing volume %v before mounting: %v", volumeID, err)
 	}
 
 	if isBlock {
@@ -626,6 +652,13 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	}
 	if volume == nil {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", volumeID)
+	}
+
+	// ControllerPublishVolume rejects volumes with their own endpoint network.
+	// Keep this guard in NodeStageVolume in case a stage request still reaches the node.
+	// The NFS address is on a network this CSI pod cannot reach, so fail before mounting.
+	if err := checkVolumeEndpointNetwork(volume); err != nil {
+		return nil, err
 	}
 
 	mounter, err := ns.getMounter(volume, volumeCapability, req.VolumeContext)
@@ -1378,8 +1411,67 @@ func restageRequired(volume *longhornclient.Volume,
 		// - NodeUnstageVolume will do nothing for a volume staged with this flow.
 		// - NodeStageVolume will add an additional bind mount at stageBlockVolumePath. This additional bind mount will
 		//   not affect the original direct bind mount.
-		return !isStaged, err
+		if err != nil || !isStaged {
+			return !isStaged, err
+		}
+		// The staging bind mount stays after the device it was mounted from is removed, for example when the engine
+		// frontend restarts, but the kernel refuses to bind mount from it afterwards.
+		deleted, err := isDeletedBindMount(stageBlockVolumePath)
+		if err != nil {
+			return false, errors.Wrapf(err, "failed to check whether the staged device of volume %v was removed", volumeID)
+		}
+		if deleted {
+			return true, fmt.Errorf("device staged at %v for volume %v was removed", stageBlockVolumePath, volumeID)
+		}
+		return false, nil
 	}
 	isStaged, err := ensureMountPoint(stagingTargetPath, mounter)
 	return !isStaged, err
+}
+
+// isDeletedBindMount reports whether the file bind mounted at path has since been deleted.
+func isDeletedBindMount(path string) (bool, error) {
+	// mountinfo records resolved paths, as IsMountPoint also assumes.
+	resolvedPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false, err
+	}
+	file, err := os.Open(procMountInfoPath)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil {
+			logrus.WithError(closeErr).Warnf("Failed to close %v", procMountInfoPath)
+		}
+	}()
+	// This parser decodes escaped characters such as spaces in mount paths.
+	mountInfos, err := mountinfo.GetMountsFromReader(file, func(info *mountinfo.Info) (skip, stop bool) {
+		return info.Mountpoint != resolvedPath, false
+	})
+	if err != nil {
+		return false, err
+	}
+	if len(mountInfos) == 0 {
+		return false, nil
+	}
+	// A path can have several mounts stacked on it. Mountinfo lists them in the order they were created, which is
+	// not always the stacking order, so find the top mount by parent IDs: it is the only one no other mount uses
+	// as its parent.
+	parentIDs := make(map[int]bool, len(mountInfos))
+	for _, info := range mountInfos {
+		parentIDs[info.Parent] = true
+	}
+	var topMounts []*mountinfo.Info
+	for _, info := range mountInfos {
+		if !parentIDs[info.ID] {
+			topMounts = append(topMounts, info)
+		}
+	}
+	if len(topMounts) != 1 {
+		return false, fmt.Errorf("found %d top mounts at %v, expected 1", len(topMounts), resolvedPath)
+	}
+	// The kernel appends "//deleted" to the root field of a mount whose source has been deleted.
+	// Ref: https://github.com/torvalds/linux/blob/v7.3/fs/d_path.c#L373-L382
+	return strings.HasSuffix(topMounts[0].Root, "//deleted"), nil
 }

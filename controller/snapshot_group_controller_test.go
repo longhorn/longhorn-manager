@@ -76,6 +76,8 @@ func newSnapshotGroupControllerFixture(c *C) *snapshotGroupControllerFixture {
 	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
 	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
 
+	fakeLonghornNode(TestOwnerID1, c, informerFactories.LhInformerFactory, lhClient)
+
 	ctrl, err := NewSnapshotGroupController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, TestNamespace, TestOwnerID1)
 	c.Assert(err, IsNil)
 

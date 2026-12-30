@@ -369,6 +369,11 @@ func (e *EngineBinary) SnapshotBackup(obj DataEngineObject, snapName, backupName
 	if err != nil {
 		return "", "", err
 	}
+	encryptionEnv, err := getBackupEncryptionEnv(credential, MinProxyAPIVersionForBackupEncryption)
+	if err != nil {
+		return "", "", err
+	}
+	envs = append(envs, encryptionEnv...)
 	output, err := e.ExecuteEngineBinaryWithoutTimeout(envs, args...)
 	if err != nil {
 		return "", "", err
@@ -440,6 +445,11 @@ func (e *EngineBinary) BackupRestore(engine *longhorn.Engine, backupTarget, back
 	if err != nil {
 		return err
 	}
+	encryptionEnv, err := getBackupEncryptionEnv(credential, MinProxyAPIVersionForBackupEncryption)
+	if err != nil {
+		return err
+	}
+	envs = append(envs, encryptionEnv...)
 
 	args := []string{"backup", "restore", backup}
 	// TODO: Remove this compatible code and update the function signature

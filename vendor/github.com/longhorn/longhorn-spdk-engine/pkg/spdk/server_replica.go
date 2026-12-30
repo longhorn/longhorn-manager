@@ -53,6 +53,7 @@ func (s *Server) ReplicaCreate(ctx context.Context, req *spdkrpc.ReplicaCreateRe
 		// Always update the replica map
 		s.Lock()
 		s.replicaMap[req.Name] = r
+		delete(s.replicaCreatingMap, req.Name)
 		s.replicaMapGen++
 		s.Unlock()
 	}()
@@ -69,7 +70,7 @@ func (s *Server) ReplicaCreate(ctx context.Context, req *spdkrpc.ReplicaCreateRe
 		}
 	}
 
-	return r.Create(spdkClient, req.PortCount, s.portAllocator, backingImage)
+	return serverReplicaCreate(r, spdkClient, req.PortCount, s.portAllocator, backingImage)
 }
 
 // ReplicaDelete deletes a replica
@@ -752,6 +753,12 @@ func (s *Server) ReplicaBackupCreate(ctx context.Context, req *spdkrpc.BackupCre
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "%v", err)
 	}
 
+	encryption, err := backupstore.NewEncryptionConfig(req.Credential)
+	if err != nil {
+		err = errors.Wrapf(err, "failed to setup encryption for backup %v", backupName)
+		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "%v", err)
+	}
+
 	var labelMap map[string]string
 	if req.Labels != nil {
 		labelMap, err = util.ParseLabels(req.Labels)
@@ -811,7 +818,7 @@ func (s *Server) ReplicaBackupCreate(ctx context.Context, req *spdkrpc.BackupCre
 	}
 
 	var backup *Backup
-	backup, err = NewBackup(s.spdkClient, backupName, req.VolumeName, req.SnapshotName, replica, s.portAllocator, func() {
+	backup, err = newBackupFn(s.spdkClient, backupName, req.VolumeName, req.SnapshotName, replica, s.portAllocator, s.ipFamily, func() {
 		s.Lock()
 		defer s.Unlock()
 		s.onBackupTerminalLocked()
@@ -846,6 +853,7 @@ func (s *Server) ReplicaBackupCreate(ctx context.Context, req *spdkrpc.BackupCre
 		DeltaOps:   backup,
 		Labels:     labelMap,
 		Parameters: parameters,
+		Encryption: encryption,
 	}
 
 	s.trackBackupLocked(backupName, backup)

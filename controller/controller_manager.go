@@ -355,9 +355,13 @@ func isControllerResponsibleFor(controllerID string, ds *datastore.DataStore, na
 		return node == "" || isUnavailable
 	}
 
-	isPreferredOwner := controllerID == preferredOwnerID
+	// longhorn-manager can outlive the kubelet. Without this check, it keeps
+	// reclaiming objects from the managers on available nodes.
+	canAcquireOwnership := !isOwnerUnavailable(controllerID)
+
+	isPreferredOwner := canAcquireOwnership && controllerID == preferredOwnerID
 	continueToBeOwner := currentOwnerID == controllerID && isOwnerUnavailable(preferredOwnerID)
-	requiresNewOwner := isOwnerUnavailable(currentOwnerID) && isOwnerUnavailable(preferredOwnerID)
+	requiresNewOwner := canAcquireOwnership && isOwnerUnavailable(currentOwnerID) && isOwnerUnavailable(preferredOwnerID)
 	return isPreferredOwner || continueToBeOwner || requiresNewOwner
 }
 

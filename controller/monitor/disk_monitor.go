@@ -407,6 +407,9 @@ func (m *DiskMonitor) collectDiskData(node *longhorn.Node) map[string]*Collected
 		if err != nil {
 			m.logger.WithError(err).Warnf("Failed to get replica data stores for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
 			orphanedReplicaDataStores = nil
+		} else if replicaDataStores == nil {
+			// The replica data stores are unknown, for example because the saved disk status is not ready yet.
+			orphanedReplicaDataStores = nil
 		} else if orphanedReplicaDataStores, err = m.getOrphanedReplicaDataStores(disk.Type, diskConfig.DiskUUID, disk.Path, replicaDataStores); err != nil {
 			m.logger.WithError(err).Warnf("Failed to get orphaned replica data stores for disk %v(%v) on node %v", diskName, disk.Path, node.Name)
 			orphanedReplicaDataStores = nil
@@ -490,6 +493,12 @@ func getReplicaDataStores(diskType longhorn.DiskType, node *longhorn.Node, diskN
 	case longhorn.DiskTypeFilesystem:
 		return getReplicaDirectoryNames(node, diskName, diskUUID, diskPath)
 	case longhorn.DiskTypeBlock:
+		// Until the node status with the disk Ready is saved, other controllers can still read the old disk status and
+		// make wrong decisions about an orphan created from this disk. Report the data stores as unknown (nil), not
+		// empty, so that the existing orphans of the disk are not removed as missing.
+		if !canCollectDiskData(node, diskName, diskUUID, diskPath) {
+			return nil, nil
+		}
 		return getSpdkReplicaInstanceNames(client, string(diskType), diskName, diskDriver)
 	case longhorn.DiskTypeLVM:
 		// TODO: Discover replica LVs so abandoned local replica data can be

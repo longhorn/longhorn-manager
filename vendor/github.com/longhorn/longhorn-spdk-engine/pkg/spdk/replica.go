@@ -77,6 +77,7 @@ type Replica struct {
 	SpecSize   uint64
 	ActualSize uint64
 
+	ipFamily  commonnet.IPFamily
 	IP        string
 	PortStart int32
 	PortEnd   int32
@@ -301,7 +302,7 @@ func ServiceReplicaToProtoReplica(r *Replica) *spdkrpc.Replica {
 	return res
 }
 
-func NewReplica(ctx context.Context, replicaName, lvsName, lvsUUID string, specSize uint64, snapshotChecksumEnabled bool, updateCh chan interface{}, newServiceClient ServiceClientFactory) *Replica {
+func NewReplica(ctx context.Context, replicaName, lvsName, lvsUUID string, specSize uint64, snapshotChecksumEnabled bool, ipFamily commonnet.IPFamily, updateCh chan interface{}, newServiceClient ServiceClientFactory) *Replica {
 	if newServiceClient == nil {
 		newServiceClient = GetServiceClient
 	}
@@ -329,6 +330,8 @@ func NewReplica(ctx context.Context, replicaName, lvsName, lvsUUID string, specS
 
 		SpecSize: roundedSpecSize,
 		State:    types.InstanceStatePending,
+
+		ipFamily: ipFamily,
 
 		Head: nil,
 		ActiveChain: []*Lvol{
@@ -365,8 +368,7 @@ func (r *Replica) GetAddress() string {
 }
 
 func (r *Replica) prepareIPAndPorts(portCount int32, superiorPortAllocator *commonbitmap.Bitmap) error {
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	podIP, err := commonnet.GetIPForPod()
+	podIP, err := commonnet.GetIPForPodByNetworkAndFamily(r.ipFamily)
 	if err != nil {
 		return err
 	}
@@ -4865,6 +4867,12 @@ func (r *Replica) BackupRestore(spdkClient *spdkclient.Client, backupUrl, snapsh
 		return grpcstatus.Errorf(grpccodes.Internal, "%v", err)
 	}
 
+	encryption, err := backupstore.NewEncryptionConfig(credential)
+	if err != nil {
+		err = errors.Wrapf(err, "failed to setup encryption for restoring backup %v", backupUrl)
+		return grpcstatus.Errorf(grpccodes.InvalidArgument, "%v", err)
+	}
+
 	backupName, _, _, err := backupstore.DecodeBackupURL(util.UnescapeURL(backupUrl))
 	if err != nil {
 		err = errors.Wrapf(err, "failed to decode backup url %v", backupUrl)
@@ -4926,13 +4934,13 @@ func (r *Replica) BackupRestore(spdkClient *spdkclient.Client, backupUrl, snapsh
 
 	if isFullRestore {
 		r.log.Infof("Starting a new full restore for backup %v", backupUrl)
-		if err := r.backupRestore(backupUrl, newRestore.LvolName, concurrentLimit); err != nil {
+		if err := r.backupRestore(backupUrl, newRestore.LvolName, concurrentLimit, encryption); err != nil {
 			return errors.Wrapf(err, "failed to start full backup restore")
 		}
 		r.log.Infof("Successfully initiated full restore for %v to %v", backupUrl, newRestore.LvolName)
 	} else {
 		r.log.Infof("Starting an incremental restore for backup %v", backupUrl)
-		if err := r.backupRestoreIncrementally(backupUrl, newRestore.LastRestored, newRestore.LvolName, concurrentLimit); err != nil {
+		if err := r.backupRestoreIncrementally(backupUrl, newRestore.LastRestored, newRestore.LvolName, concurrentLimit, encryption); err != nil {
 			return errors.Wrapf(err, "failed to start incremental backup restore")
 		}
 		r.log.Infof("Successfully initiated incremental restore for %v to %v", backupUrl, newRestore.LvolName)
@@ -4948,7 +4956,7 @@ func (r *Replica) BackupRestore(spdkClient *spdkclient.Client, backupUrl, snapsh
 
 }
 
-func (r *Replica) backupRestoreIncrementally(backupURL, lastRestored, snapshotLvolName string, concurrentLimit int32) error {
+func (r *Replica) backupRestoreIncrementally(backupURL, lastRestored, snapshotLvolName string, concurrentLimit int32, encryption *backupstore.EncryptionConfig) error {
 	backupURL = butil.UnescapeURL(backupURL)
 
 	r.log.WithFields(logrus.Fields{
@@ -4958,16 +4966,17 @@ func (r *Replica) backupRestoreIncrementally(backupURL, lastRestored, snapshotLv
 		"concurrentLimit":  concurrentLimit,
 	}).Info("Start restoring backup incrementally")
 
-	return backupstore.RestoreDeltaBlockBackupIncrementally(r.ctx, &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupIncrementallyFn(r.ctx, &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        r.restore,
 		LastBackupName:  lastRestored,
 		Filename:        snapshotLvolName,
 		ConcurrentLimit: int32(concurrentLimit),
+		Encryption:      encryption,
 	})
 }
 
-func (r *Replica) backupRestore(backupURL, snapshotLvolName string, concurrentLimit int32) error {
+func (r *Replica) backupRestore(backupURL, snapshotLvolName string, concurrentLimit int32, encryption *backupstore.EncryptionConfig) error {
 	backupURL = butil.UnescapeURL(backupURL)
 
 	r.log.WithFields(logrus.Fields{
@@ -4976,11 +4985,12 @@ func (r *Replica) backupRestore(backupURL, snapshotLvolName string, concurrentLi
 		"concurrentLimit":  concurrentLimit,
 	}).Info("Start restoring backup")
 
-	return backupstore.RestoreDeltaBlockBackup(r.ctx, &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupFn(r.ctx, &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        r.restore,
 		Filename:        snapshotLvolName,
 		ConcurrentLimit: int32(concurrentLimit),
+		Encryption:      encryption,
 	})
 }
 

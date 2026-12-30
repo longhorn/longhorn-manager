@@ -74,6 +74,12 @@ type EngineRelocation struct {
 	// OriginalNodeID is the node where the engine was originally running.
 	OriginalNodeID string `json:"originalNodeID"`
 
+	// OriginalEngineNodeID is the volume spec.engineNodeID before the
+	// relocation. It is restored after the upgrade. An empty value means the
+	// engine follows the volume spec.nodeID.
+	// +optional
+	OriginalEngineNodeID string `json:"originalEngineNodeID,omitempty"`
+
 	// TemporaryNodeID is the node the engine is temporarily relocated to while
 	// the source instance manager is being upgraded.
 	TemporaryNodeID string `json:"temporaryNodeID,omitempty"`

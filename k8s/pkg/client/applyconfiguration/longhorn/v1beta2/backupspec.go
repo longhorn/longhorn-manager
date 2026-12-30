@@ -39,6 +39,10 @@ type BackupSpecApplyConfiguration struct {
 	BackupMode *longhornv1beta2.BackupMode `json:"backupMode,omitempty"`
 	// The backup block size. 0 means the legacy default size 2MiB, and -1 indicate the block size is invalid.
 	BackupBlockSize *int64 `json:"backupBlockSize,omitempty"`
+	// BackupEncryptionSecret is the Secret name resolved from the volume and global configuration when this
+	// backup was requested. An empty value means the backup is not encrypted. It is immutable, and it holds
+	// a Secret name only, never key material.
+	BackupEncryptionSecret *string `json:"backupEncryptionSecret,omitempty"`
 }
 
 // BackupSpecApplyConfiguration constructs a declarative configuration of the BackupSpec type for use with
@@ -90,5 +94,13 @@ func (b *BackupSpecApplyConfiguration) WithBackupMode(value longhornv1beta2.Back
 // If called multiple times, the BackupBlockSize field is set to the value of the last call.
 func (b *BackupSpecApplyConfiguration) WithBackupBlockSize(value int64) *BackupSpecApplyConfiguration {
 	b.BackupBlockSize = &value
+	return b
+}
+
+// WithBackupEncryptionSecret sets the BackupEncryptionSecret field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BackupEncryptionSecret field is set to the value of the last call.
+func (b *BackupSpecApplyConfiguration) WithBackupEncryptionSecret(value string) *BackupSpecApplyConfiguration {
+	b.BackupEncryptionSecret = &value
 	return b
 }

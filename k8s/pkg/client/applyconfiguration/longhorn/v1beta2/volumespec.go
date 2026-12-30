@@ -82,11 +82,14 @@ type VolumeSpecApplyConfiguration struct {
 	LastAttachedBy              *string                                      `json:"lastAttachedBy,omitempty"`
 	AccessMode                  *longhornv1beta2.AccessMode                  `json:"accessMode,omitempty"`
 	Migratable                  *bool                                        `json:"migratable,omitempty"`
-	Encrypted                   *bool                                        `json:"encrypted,omitempty"`
-	NumberOfReplicas            *int                                         `json:"numberOfReplicas,omitempty"`
-	ReplicaAutoBalance          *longhornv1beta2.ReplicaAutoBalance          `json:"replicaAutoBalance,omitempty"`
-	SnapshotDataIntegrity       *longhornv1beta2.SnapshotDataIntegrity       `json:"snapshotDataIntegrity,omitempty"`
-	BackupCompressionMethod     *longhornv1beta2.BackupCompressionMethod     `json:"backupCompressionMethod,omitempty"`
+	// EndpointNetwork is the NAD (<namespace>/<name>) the share manager of this RWX volume serves NFS on.
+	// Empty means the endpoint-network-for-rwx-volume setting applies.
+	EndpointNetwork         *string                                  `json:"endpointNetwork,omitempty"`
+	Encrypted               *bool                                    `json:"encrypted,omitempty"`
+	NumberOfReplicas        *int                                     `json:"numberOfReplicas,omitempty"`
+	ReplicaAutoBalance      *longhornv1beta2.ReplicaAutoBalance      `json:"replicaAutoBalance,omitempty"`
+	SnapshotDataIntegrity   *longhornv1beta2.SnapshotDataIntegrity   `json:"snapshotDataIntegrity,omitempty"`
+	BackupCompressionMethod *longhornv1beta2.BackupCompressionMethod `json:"backupCompressionMethod,omitempty"`
 	// BackupBlockSize indicate the block size to create backups. The block size is immutable.
 	BackupBlockSize *int64                          `json:"backupBlockSize,omitempty"`
 	DataEngine      *longhornv1beta2.DataEngineType `json:"dataEngine,omitempty"`
@@ -99,6 +102,10 @@ type VolumeSpecApplyConfiguration struct {
 	FreezeFilesystemForSnapshot *longhornv1beta2.FreezeFilesystemForSnapshot `json:"freezeFilesystemForSnapshot,omitempty"`
 	// The backup target name that the volume will be backed up to or is synced.
 	BackupTargetName *string `json:"backupTargetName,omitempty"`
+	// BackupEncryptionSecret is the name of the Kubernetes Secret in the Longhorn namespace whose key is
+	// used to encrypt this volume's backup data. It overrides the global `backup-encryption-secret` setting.
+	// An empty value means the global setting applies.
+	BackupEncryptionSecret *string `json:"backupEncryptionSecret,omitempty"`
 	// Specifies whether Longhorn should rebuild replicas while the detached volume is degraded.
 	// - ignored: Use the global setting for offline replica rebuilding.
 	// - enabled: Enable offline rebuilding for this volume, regardless of the global setting.
@@ -385,6 +392,14 @@ func (b *VolumeSpecApplyConfiguration) WithMigratable(value bool) *VolumeSpecApp
 	return b
 }
 
+// WithEndpointNetwork sets the EndpointNetwork field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EndpointNetwork field is set to the value of the last call.
+func (b *VolumeSpecApplyConfiguration) WithEndpointNetwork(value string) *VolumeSpecApplyConfiguration {
+	b.EndpointNetwork = &value
+	return b
+}
+
 // WithEncrypted sets the Encrypted field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Encrypted field is set to the value of the last call.
@@ -478,6 +493,14 @@ func (b *VolumeSpecApplyConfiguration) WithFreezeFilesystemForSnapshot(value lon
 // If called multiple times, the BackupTargetName field is set to the value of the last call.
 func (b *VolumeSpecApplyConfiguration) WithBackupTargetName(value string) *VolumeSpecApplyConfiguration {
 	b.BackupTargetName = &value
+	return b
+}
+
+// WithBackupEncryptionSecret sets the BackupEncryptionSecret field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BackupEncryptionSecret field is set to the value of the last call.
+func (b *VolumeSpecApplyConfiguration) WithBackupEncryptionSecret(value string) *VolumeSpecApplyConfiguration {
+	b.BackupEncryptionSecret = &value
 	return b
 }
 

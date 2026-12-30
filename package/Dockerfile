@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
-FROM registry.suse.com/bci/golang:1.27@sha256:ad10fed5242e70ffca7ef344dd57ac075634522ad729c1acb726c5a20bcff759 AS builder
+FROM registry.suse.com/bci/golang:1.27@sha256:161e35ab6168e322c09400a66cffb713fb6af1b22f5878fbc9c45bcafa73fc2e AS builder
 
 ARG LONGHORN_TWO_MINOR_UPGRADE_DISTROS
 ENV LONGHORN_TWO_MINOR_UPGRADE_DISTROS=${LONGHORN_TWO_MINOR_UPGRADE_DISTROS}
@@ -15,7 +15,7 @@ RUN chmod +x /app/scripts/build
 # Run the build script
 RUN /app/scripts/build
 
-FROM registry.suse.com/bci/bci-base:15.7@sha256:cabd2cbf00e74f2ea9018117f328f3c884d7104900cc549965c030b62b97569a AS release
+FROM registry.suse.com/bci/bci-base:15.7@sha256:76e1982c8f97d23ca29f870653ddceb57a7ee2eb5c45e28ce7032dc92c0299fb AS release
 
 ARG TARGETPLATFORM
 RUN if [ "$TARGETPLATFORM" != "linux/amd64" ] && [ "$TARGETPLATFORM" != "linux/arm64" ]; then \

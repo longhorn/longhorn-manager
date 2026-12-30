@@ -3,11 +3,14 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
+	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 
 	. "gopkg.in/check.v1"
 
@@ -1306,6 +1309,116 @@ func (s *TestSuite) TestVolumeLifeCycle(c *C) {
 	tc.replicaReplenishmentWaitInterval = strconv.Itoa(math.MaxInt32)
 	tc.copyCurrentToExpect()
 	testCases["replica rebuilding - delay replica replenishment"] = tc
+
+	s.runTestCases(c, testCases)
+}
+
+// https://github.com/longhorn/longhorn/issues/14798
+func (s *TestSuite) TestLiveUpgradeWithPendingMigration(c *C) {
+	datastore.SkipListerCheck = true
+
+	const oldImage = "longhorn-engine:old"
+
+	// The engine already runs the new image, and the volume does not record it yet.
+	newTestCase := func() (tc *VolumeTestCase, engine *longhorn.Engine) {
+		tc = generateVolumeTestCaseTemplate()
+		tc.replicaReplenishmentWaitInterval = strconv.Itoa(math.MaxInt32)
+		tc.volume.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+		tc.volume.Spec.Migratable = true
+		tc.volume.Spec.NumberOfReplicas = 3
+		tc.volume.Spec.NodeID = TestNode1
+		tc.volume.Spec.MigrationNodeID = TestNode2
+		tc.volume.Status.CurrentNodeID = TestNode1
+		tc.volume.Status.State = longhorn.VolumeStateAttached
+		tc.volume.Status.Robustness = longhorn.VolumeRobustnessDegraded
+		tc.volume.Status.LastDegradedAt = getTestNow()
+		tc.volume.Status.CurrentImage = oldImage
+		for _, engine = range tc.engines {
+			engine.Spec.NodeID = TestNode1
+			engine.Spec.DesireState = longhorn.InstanceStateRunning
+			engine.Status.CurrentState = longhorn.InstanceStateRunning
+			engine.Status.CurrentImage = TestEngineImage
+			engine.Status.CurrentSize = TestVolumeSize
+			engine.Status.ReplicaModeMap = map[string]longhorn.ReplicaMode{}
+			engine.Status.ReplicaTransitionTimeMap = map[string]string{}
+		}
+		for _, oldReplica := range maps.Clone(tc.replicas) {
+			newReplica := newReplicaForVolume(tc.volume, engine, oldReplica.Spec.NodeID, oldReplica.Spec.DiskID)
+			newReplica.Spec.DataDirectoryName = oldReplica.Spec.DataDirectoryName
+			newReplica.Spec.Active = false
+			tc.replicas[newReplica.Name] = newReplica
+			oldReplica.Spec.Image = oldImage
+			for _, r := range []*longhorn.Replica{oldReplica, newReplica} {
+				r.Spec.DesireState = longhorn.InstanceStateRunning
+				r.Spec.HealthyAt = getTestNow()
+				r.Spec.LastHealthyAt = r.Spec.HealthyAt
+				r.Status.CurrentState = longhorn.InstanceStateRunning
+				r.Status.IP = randomIP()
+				r.Status.StorageIP = r.Status.IP
+				r.Status.Port = randomPort()
+			}
+			engine.Spec.ReplicaAddressMap[oldReplica.Name] = imutil.GetURL(oldReplica.Status.StorageIP, oldReplica.Status.Port)
+			engine.Spec.UpgradedReplicaAddressMap[newReplica.Name] = imutil.GetURL(newReplica.Status.StorageIP, newReplica.Status.Port)
+			engine.Status.ReplicaModeMap[newReplica.Name] = longhorn.ReplicaModeRW
+			engine.Status.ReplicaTransitionTimeMap[newReplica.Name] = getTestNow()
+		}
+		return tc, engine
+	}
+
+	testCases := map[string]*VolumeTestCase{}
+
+	tc, engine := newTestCase()
+	tc.copyCurrentToExpect()
+	tc.expectVolume.Status.CurrentImage = TestEngineImage
+	tc.expectEngines[engine.Name].Spec.ReplicaAddressMap = engine.Spec.UpgradedReplicaAddressMap
+	tc.expectEngines[engine.Name].Spec.UpgradedReplicaAddressMap = map[string]string{}
+	for _, r := range tc.expectReplicas {
+		r.Spec.Active = r.Spec.Image == TestEngineImage
+	}
+	testCases["migration is not started in the sync that finishes the live upgrade"] = tc
+
+	tc, engine = newTestCase()
+	engine.Spec.ReplicaAddressMap = engine.Spec.UpgradedReplicaAddressMap
+	engine.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	for _, r := range tc.replicas {
+		r.Spec.Active = r.Spec.Image == TestEngineImage
+	}
+	tc.copyCurrentToExpect()
+	tc.expectVolume.Status.CurrentImage = TestEngineImage
+	testCases["finishing the live upgrade again keeps the replica address map"] = tc
+
+	// The upgrade is finished, and the old replicas are still there because of the migration.
+	tc, engine = newTestCase()
+	tc.volume.Spec.MigrationNodeID = ""
+	tc.volume.Status.CurrentImage = TestEngineImage
+	engine.Spec.ReplicaAddressMap = engine.Spec.UpgradedReplicaAddressMap
+	engine.Spec.UpgradedReplicaAddressMap = map[string]string{}
+	for _, r := range tc.replicas {
+		r.Spec.Active = r.Spec.Image == TestEngineImage
+	}
+	tc.copyCurrentToExpect()
+	for name, r := range tc.expectReplicas {
+		if r.Spec.Image == oldImage {
+			delete(tc.expectReplicas, name)
+		}
+	}
+	tc.volume.Status.CurrentMigrationNodeID = TestNode2
+	migrationEngine := newEngineForVolume(tc.volume)
+	migrationEngine.Spec.Active = false
+	migrationEngine.Spec.NodeID = TestNode2
+	tc.engines[migrationEngine.Name] = migrationEngine
+	for _, r := range tc.expectReplicas {
+		// It shares the data directory with a serving replica.
+		deletingReplica := r.DeepCopy()
+		deletingReplica.Name += "-deleting"
+		deletingReplica.Spec.Active = false
+		deletingReplica.Spec.DesireState = longhorn.InstanceStateStopped
+		deletingReplica.Status = longhorn.ReplicaStatus{InstanceStatus: longhorn.InstanceStatus{CurrentState: longhorn.InstanceStateStopped}}
+		deletingReplica.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		tc.replicas[deletingReplica.Name] = deletingReplica
+		break
+	}
+	testCases["old and deleting replicas are not set active by the migration rollback"] = tc
 
 	s.runTestCases(c, testCases)
 }
@@ -3934,7 +4047,7 @@ func (s *TestSuite) TestProcessMigrationV2CreatesMigrationEngineFrontend(c *C) {
 		currentEngineFrontend.Name: currentEngineFrontend,
 	}
 
-	err = vc.processMigration(v, es, rs, efs)
+	_, err = vc.processMigration(v, es, rs, efs)
 	c.Assert(err, IsNil)
 	c.Assert(v.Status.CurrentMigrationNodeID, Equals, TestNode2)
 
@@ -4003,14 +4116,147 @@ func (s *TestSuite) TestProcessMigrationV2RollbackCleanupRemovesExtraEngineFront
 		extraEngineFrontend.Name:   extraEngineFrontend,
 	}
 
-	err = vc.processMigration(v, es, rs, efs)
+	waiting, err := vc.processMigration(v, es, rs, efs)
 	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, true)
+	waiting, err = vc.processMigration(v, es, rs, efs)
+	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, false)
 	c.Assert(v.Status.CurrentMigrationNodeID, Equals, "")
 	c.Assert(efs[currentEngineFrontend.Name], NotNil)
 	c.Assert(efs[extraEngineFrontend.Name], IsNil)
 
 	_, err = lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Get(context.TODO(), extraEngineFrontend.Name, metav1.GetOptions{})
 	c.Assert(err, NotNil)
+}
+
+// The extra engine must stay untouched until its engine frontend is gone, otherwise the NVMe-oF target disappears under
+// a connected initiator. Ref: https://github.com/longhorn/longhorn/issues/14817
+func (s *TestSuite) TestMigrationV2DeletesExtraEngineFrontendBeforeExtraEngine(c *C) {
+	datastore.SkipListerCheck = true
+
+	// The volume is migrated from TestNode1 to TestNode2.
+	testCases := map[string]struct {
+		specNodeID      string // the node the volume ends up on
+		expectOldRemain bool
+	}{
+		"confirmation": {specNodeID: TestNode2, expectOldRemain: false},
+		"rollback":     {specNodeID: TestNode1, expectOldRemain: true},
+	}
+
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		vc, err := newTestVolumeController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+		c.Assert(err, IsNil)
+		lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+		v := newVolume(TestVolumeName, 1)
+		v.Spec.DataEngine = longhorn.DataEngineTypeV2
+		v.Spec.Migratable = true
+		v.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+		v.Spec.NodeID = tc.specNodeID
+		v.Status.CurrentNodeID = TestNode1
+		v.Status.CurrentEngineNodeID = TestNode1
+		v.Status.CurrentImage = TestEngineImage
+		v.Status.CurrentMigrationNodeID = TestNode2
+
+		es := map[string]*longhorn.Engine{}
+		rs := map[string]*longhorn.Replica{}
+		efs := map[string]*longhorn.EngineFrontend{}
+		addInstances := func(nodeID, currentEngineName, currentEFName string) (*longhorn.Engine, *longhorn.EngineFrontend) {
+			e := newEngineForVolume(v)
+			e.Name = types.GenerateEngineNameForVolume(v.Name, currentEngineName)
+			e.Spec.Active = currentEngineName == ""
+			e.Spec.NodeID = nodeID
+			e.Spec.DesireState = longhorn.InstanceStateRunning
+			e, err := lhClient.LonghornV1beta2().Engines(TestNamespace).Create(context.TODO(), e, metav1.CreateOptions{})
+			c.Assert(err, IsNil)
+			c.Assert(lhInformers.Engines().Informer().GetIndexer().Add(e), IsNil)
+			es[e.Name] = e
+
+			ef := newEngineFrontendForVolume(v, e.Name, nodeID, currentEFName)
+			ef.Spec.DesireState = longhorn.InstanceStateRunning
+			ef.Status.CurrentState = longhorn.InstanceStateRunning
+			ef, err = lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Create(context.TODO(), ef, metav1.CreateOptions{})
+			c.Assert(err, IsNil)
+			c.Assert(lhInformers.EngineFrontends().Informer().GetIndexer().Add(ef), IsNil)
+			efs[ef.Name] = ef
+			return e, ef
+		}
+		oldEngine, oldEF := addInstances(TestNode1, "", "")
+		newEngine, newEF := addInstances(TestNode2, oldEngine.Name, oldEF.Name)
+		remainEngine, remainEF, extraEngine, extraEF := newEngine, newEF, oldEngine, oldEF
+		if tc.expectOldRemain {
+			remainEngine, remainEF, extraEngine, extraEF = oldEngine, oldEF, newEngine, newEF
+		}
+
+		// The first sync deletes the extra engine frontend only.
+		statusBefore := v.Status.DeepCopy()
+		waiting, err := vc.processMigration(v, es, rs, efs)
+		c.Assert(err, IsNil)
+		c.Assert(waiting, Equals, true)
+		_, err = lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Get(context.TODO(), extraEF.Name, metav1.GetOptions{})
+		c.Assert(apierrors.IsNotFound(err), Equals, true)
+
+		// The next syncs wait while the finalizer still holds the extra engine frontend.
+		now := metav1.Now()
+		extraEF.DeletionTimestamp = &now
+		efs[extraEF.Name] = extraEF
+		waiting, err = vc.processMigration(v, es, rs, efs)
+		c.Assert(err, IsNil)
+		c.Assert(waiting, Equals, true)
+		c.Assert(v.Status, DeepEquals, *statusBefore)
+		e, err := lhClient.LonghornV1beta2().Engines(TestNamespace).Get(context.TODO(), extraEngine.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(e.Spec.DesireState, Equals, longhorn.InstanceStateRunning)
+
+		// The extra engine is deleted once the extra engine frontend is gone.
+		delete(efs, extraEF.Name)
+		waiting, err = vc.processMigration(v, es, rs, efs)
+		c.Assert(err, IsNil)
+		c.Assert(waiting, Equals, false)
+		_, err = lhClient.LonghornV1beta2().Engines(TestNamespace).Get(context.TODO(), extraEngine.Name, metav1.GetOptions{})
+		c.Assert(apierrors.IsNotFound(err), Equals, true)
+		c.Assert(remainEngine.Spec.Active, Equals, true)
+		c.Assert(remainEF.Spec.Active, Equals, true)
+		c.Assert(v.Status.CurrentNodeID, Equals, tc.specNodeID)
+		c.Assert(v.Status.CurrentMigrationNodeID, Equals, "")
+	}
+}
+
+// A migration that is still running, or was never started, must not be affected.
+func (s *TestSuite) TestProcessMigrationV2KeepsEngineFrontendsOfOngoingMigration(c *C) {
+	vc := &VolumeController{baseController: newBaseController("test", logrus.StandardLogger())}
+
+	v := newVolume(TestVolumeName, 1)
+	v.Spec.DataEngine = longhorn.DataEngineTypeV2
+	v.Spec.Migratable = true
+	v.Spec.AccessMode = longhorn.AccessModeReadWriteMany
+	v.Spec.NodeID = TestNode1
+	v.Status.CurrentNodeID = TestNode1
+
+	e := newEngineForVolume(v)
+	es := map[string]*longhorn.Engine{e.Name: e}
+	rs := map[string]*longhorn.Replica{}
+	oldEF := newEngineFrontendForVolume(v, e.Name, TestNode1, "")
+	efs := map[string]*longhorn.EngineFrontend{oldEF.Name: oldEF}
+	waiting, err := vc.processMigration(v, es, rs, efs)
+	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, false)
+
+	v.Spec.MigrationNodeID = TestNode2
+	v.Status.CurrentMigrationNodeID = TestNode2
+	newEF := newEngineFrontendForVolume(v, "e-1", TestNode2, oldEF.Name)
+	efs[newEF.Name] = newEF
+	waiting, err = vc.processMigration(v, es, rs, efs)
+	c.Assert(err, IsNil)
+	c.Assert(waiting, Equals, false)
+	c.Assert(efs, HasLen, 2)
 }
 
 func (s *TestSuite) TestShouldRejectEngineNodeMismatch(c *C) {
@@ -5777,4 +6023,240 @@ func (s *TestSuite) TestLocalVolumeSyncV2Image(c *C) {
 	v.Spec.Image = TestInstanceManagerImage
 	_, err = vc.syncV2VolumeImage(v, nil, nil, nil)
 	c.Assert(err, IsNil)
+}
+
+func TestReconcileShareManagerStateReportsEndpointNetwork(t *testing.T) {
+	const networkStatus = `[
+		{"name": "kube-system/rwx-net-a", "interface": "lhnet2", "ips": ["192.168.1.175"]},
+		{"name": "kube-system/rwx-net-b", "interface": "lhnet2", "ips": ["192.168.2.175"]}
+	]`
+
+	testCases := []struct {
+		name                    string
+		volumeNetwork           string
+		globalNetwork           string
+		notRWX                  bool
+		shareManagerState       longhorn.ShareManagerState
+		podWithoutNetworkStatus bool
+		settingNotApplied       bool
+		podRequestedNetwork     string
+		podNetworksAnnotation   string
+		noPod                   bool
+		podNotReady             bool
+
+		expectedNetwork string
+		expectedStatus  longhorn.ConditionStatus // empty means the condition is absent
+		expectedReason  string
+	}{
+		{
+			name:              "volume network, running pod with an IP on it",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusTrue,
+		},
+		{
+			name:                    "volume network, running pod without an IP on it",
+			volumeNetwork:           "kube-system/rwx-net-a",
+			shareManagerState:       longhorn.ShareManagerStateRunning,
+			podWithoutNetworkStatus: true,
+			expectedNetwork:         "kube-system/rwx-net-a",
+			expectedStatus:          longhorn.ConditionStatusFalse,
+			expectedReason:          longhorn.VolumeConditionReasonNetworkAttachmentFailed,
+		},
+		{
+			name:              "volume network, running pod that is not ready",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			podNotReady:       true,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusFalse,
+			expectedReason:    longhorn.VolumeConditionReasonShareManagerNotRunning,
+		},
+		{
+			name:              "volume network, starting share manager",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateStarting,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusFalse,
+			expectedReason:    longhorn.VolumeConditionReasonShareManagerNotRunning,
+		},
+		{
+			name:              "volume network, stopped share manager",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateStopped,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+		},
+		{
+			name:              "volume network, running share manager, no pod",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			noPod:             true,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+		},
+		{
+			name:              "global network, running pod with an IP on it",
+			globalNetwork:     "kube-system/rwx-net-b",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedNetwork:   "kube-system/rwx-net-b",
+			expectedStatus:    longhorn.ConditionStatusTrue,
+		},
+		{
+			name:                "global network, setting not applied, pod on the previous network",
+			globalNetwork:       "kube-system/rwx-net-b",
+			settingNotApplied:   true,
+			podRequestedNetwork: "kube-system/rwx-net-a",
+			shareManagerState:   longhorn.ShareManagerStateRunning,
+			expectedNetwork:     "kube-system/rwx-net-a",
+			expectedStatus:      longhorn.ConditionStatusUnknown,
+			expectedReason:      longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:                "global network, setting not applied, pod already on the new network",
+			globalNetwork:       "kube-system/rwx-net-b",
+			settingNotApplied:   true,
+			podRequestedNetwork: "kube-system/rwx-net-b",
+			shareManagerState:   longhorn.ShareManagerStateRunning,
+			expectedNetwork:     "kube-system/rwx-net-b",
+			expectedStatus:      longhorn.ConditionStatusUnknown,
+			expectedReason:      longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:              "global network, setting not applied, pod on the cluster network",
+			globalNetwork:     "kube-system/rwx-net-b",
+			settingNotApplied: true,
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+			expectedReason:    longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:                "global network cleared, setting not applied, pod on the previous network",
+			settingNotApplied:   true,
+			podRequestedNetwork: "kube-system/rwx-net-a",
+			shareManagerState:   longhorn.ShareManagerStateRunning,
+			expectedNetwork:     "kube-system/rwx-net-a",
+			expectedStatus:      longhorn.ConditionStatusUnknown,
+			expectedReason:      longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:                  "global network, setting not applied, pod annotation malformed",
+			globalNetwork:         "kube-system/rwx-net-b",
+			settingNotApplied:     true,
+			podNetworksAnnotation: "not-json",
+			shareManagerState:     longhorn.ShareManagerStateRunning,
+			expectedNetwork:       "kube-system/rwx-net-b",
+			expectedStatus:        longhorn.ConditionStatusUnknown,
+			expectedReason:        longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:              "global network, setting not applied, no pod",
+			globalNetwork:     "kube-system/rwx-net-b",
+			settingNotApplied: true,
+			noPod:             true,
+			shareManagerState: longhorn.ShareManagerStateStopped,
+			expectedNetwork:   "kube-system/rwx-net-b",
+			expectedStatus:    longhorn.ConditionStatusUnknown,
+			expectedReason:    longhorn.VolumeConditionReasonEndpointNetworkSettingNotApplied,
+		},
+		{
+			name:              "volume network, setting not applied",
+			volumeNetwork:     "kube-system/rwx-net-a",
+			globalNetwork:     "kube-system/rwx-net-b",
+			settingNotApplied: true,
+			shareManagerState: longhorn.ShareManagerStateRunning,
+			expectedNetwork:   "kube-system/rwx-net-a",
+			expectedStatus:    longhorn.ConditionStatusTrue,
+		},
+		{
+			name:              "no network",
+			shareManagerState: longhorn.ShareManagerStateRunning,
+		},
+		{
+			name:          "not an RWX volume",
+			globalNetwork: "kube-system/rwx-net-b",
+			notRWX:        true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, kubeClient, informerFactories := newEndpointNetworkTestDataStore(t, tc.volumeNetwork, tc.globalNetwork)
+			if tc.settingNotApplied {
+				setting := newSetting(string(types.SettingNameEndpointNetworkForRWXVolume), tc.globalNetwork)
+				settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+				require.NoError(t, settingIndexer.Update(setting))
+			}
+			vc, err := NewVolumeController(logrus.StandardLogger(), ds, scheme.Scheme, kubeClient, TestNamespace, TestOwnerID1,
+				TestShareManagerImage, util.NewAtomicCounter())
+			require.NoError(t, err)
+
+			if !tc.notRWX {
+				sm := &longhorn.ShareManager{
+					ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName, Namespace: TestNamespace},
+					Spec:       longhorn.ShareManagerSpec{Image: TestShareManagerImage},
+					Status:     longhorn.ShareManagerStatus{State: tc.shareManagerState},
+				}
+				smIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().ShareManagers().Informer().GetIndexer()
+				require.NoError(t, smIndexer.Add(sm))
+			}
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        types.GetShareManagerPodNameFromShareManagerName(TestVolumeName),
+					Namespace:   TestNamespace,
+					Annotations: map[string]string{},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			}
+			if tc.podNotReady {
+				pod.Status.Conditions = nil
+			}
+			if !tc.podWithoutNetworkStatus {
+				pod.Annotations[string(types.CNIAnnotationNetworkStatus)] = networkStatus
+			}
+			if tc.podRequestedNetwork != "" {
+				pod.Annotations[string(types.CNIAnnotationNetworks)] = types.CreateCniAnnotation(types.CniNetwork{
+					Name:      tc.podRequestedNetwork,
+					Interface: types.EndpointNetworkInterface,
+				})
+			}
+			if tc.podNetworksAnnotation != "" {
+				pod.Annotations[string(types.CNIAnnotationNetworks)] = tc.podNetworksAnnotation
+			}
+			if !tc.noPod {
+				require.NoError(t, informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod))
+			}
+
+			volume, err := ds.GetVolume(TestVolumeName)
+			require.NoError(t, err)
+			if tc.notRWX {
+				volume.Spec.AccessMode = longhorn.AccessModeReadWriteOnce
+			}
+			// Leftovers from when the volume used an endpoint network.
+			volume.Status.EndpointNetwork = "kube-system/rwx-net-c"
+			volume.Status.Conditions = types.SetCondition(volume.Status.Conditions,
+				longhorn.VolumeConditionTypeEndpointNetworkReady, longhorn.ConditionStatusTrue, "", "")
+
+			require.NoError(t, vc.ReconcileShareManagerState(volume))
+
+			require.Equal(t, tc.expectedNetwork, volume.Status.EndpointNetwork)
+
+			conditions := map[string]longhorn.Condition{}
+			for _, condition := range volume.Status.Conditions {
+				conditions[condition.Type] = condition
+			}
+			condition, exists := conditions[longhorn.VolumeConditionTypeEndpointNetworkReady]
+			if tc.expectedStatus == "" {
+				require.False(t, exists)
+				return
+			}
+			require.True(t, exists)
+			require.Equal(t, tc.expectedStatus, condition.Status)
+			require.Equal(t, tc.expectedReason, condition.Reason)
+		})
+	}
 }

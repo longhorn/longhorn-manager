@@ -11,6 +11,8 @@ type Backup struct {
 
 	BackupTargetName string `json:"backupTargetName,omitempty" yaml:"backup_target_name,omitempty"`
 
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty" yaml:"backup_encryption_secret,omitempty"`
+
 	BlockSize string `json:"blockSize,omitempty" yaml:"block_size,omitempty"`
 
 	CompressionMethod string `json:"compressionMethod,omitempty" yaml:"compression_method,omitempty"`

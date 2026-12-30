@@ -26,6 +26,10 @@ package v1beta2
 type EngineRelocationApplyConfiguration struct {
 	// OriginalNodeID is the node where the engine was originally running.
 	OriginalNodeID *string `json:"originalNodeID,omitempty"`
+	// OriginalEngineNodeID is the volume spec.engineNodeID before the
+	// relocation. It is restored after the upgrade. An empty value means the
+	// engine follows the volume spec.nodeID.
+	OriginalEngineNodeID *string `json:"originalEngineNodeID,omitempty"`
 	// TemporaryNodeID is the node the engine is temporarily relocated to while
 	// the source instance manager is being upgraded.
 	TemporaryNodeID *string `json:"temporaryNodeID,omitempty"`
@@ -42,6 +46,14 @@ func EngineRelocation() *EngineRelocationApplyConfiguration {
 // If called multiple times, the OriginalNodeID field is set to the value of the last call.
 func (b *EngineRelocationApplyConfiguration) WithOriginalNodeID(value string) *EngineRelocationApplyConfiguration {
 	b.OriginalNodeID = &value
+	return b
+}
+
+// WithOriginalEngineNodeID sets the OriginalEngineNodeID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the OriginalEngineNodeID field is set to the value of the last call.
+func (b *EngineRelocationApplyConfiguration) WithOriginalEngineNodeID(value string) *EngineRelocationApplyConfiguration {
+	b.OriginalEngineNodeID = &value
 	return b
 }
 

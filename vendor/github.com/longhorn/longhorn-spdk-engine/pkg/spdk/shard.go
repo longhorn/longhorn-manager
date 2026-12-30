@@ -48,6 +48,8 @@ type Shard struct {
 	SizeBytes uint64
 	UUID      string // lvol UUID populated after creation
 
+	ipFamily commonnet.IPFamily
+
 	IP   string
 	Port int32
 
@@ -79,7 +81,7 @@ func GetShardName(volumeName string, slotIndex uint32) string {
 	return fmt.Sprintf("%s-%d", volumeName, slotIndex)
 }
 
-func NewShard(volumeName string, slotIndex uint32, lvsName, lvsUUID string, sizeBytes uint64, updateCh chan interface{}) *Shard {
+func NewShard(volumeName string, slotIndex uint32, lvsName, lvsUUID string, sizeBytes uint64, ipFamily commonnet.IPFamily, updateCh chan interface{}) *Shard {
 	name := GetShardName(volumeName, slotIndex)
 	lvolName := GetShardLvolName(volumeName, slotIndex)
 
@@ -108,6 +110,8 @@ func NewShard(volumeName string, slotIndex uint32, lvsName, lvsUUID string, size
 		Nqn:        helpertypes.GetNQN(lvolName),
 
 		SizeBytes: roundedSize,
+
+		ipFamily: ipFamily,
 
 		State: types.InstanceStatePending,
 
@@ -467,8 +471,7 @@ func (s *Shard) validateAndSyncLvstore(spdkClient *spdkclient.Client) error {
 // shard serves one target, so it always uses one port and does not use the
 // request's port_count.
 func (s *Shard) prepareIPAndPort(superiorPortAllocator *commonbitmap.Bitmap) error {
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	podIP, err := commonnet.GetIPForPod()
+	podIP, err := commonnet.GetIPForPodByNetworkAndFamily(s.ipFamily)
 	if err != nil {
 		return err
 	}

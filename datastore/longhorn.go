@@ -681,6 +681,11 @@ func (s *DataStore) ValidateSetting(name, value string) (err error) {
 			}
 		}
 
+	case types.SettingNameDataPlaneIPFamily:
+		if err := s.validateDataPlaneIPFamilyChange(value); err != nil {
+			return err
+		}
+
 	case types.SettingNameAllowInstanceManagerAutomaticUpgrade:
 		definition, ok := types.GetSettingDefinition(types.SettingNameAllowInstanceManagerAutomaticUpgrade)
 		if !ok {
@@ -839,6 +844,38 @@ func (s *DataStore) ValidateSetting(name, value string) (err error) {
 		}
 	}
 	return nil
+}
+
+// validateDataPlaneIPFamilyChange rejects a change of the effective data plane
+// IP family while a volume is not detached.
+func (s *DataStore) validateDataPlaneIPFamilyChange(value string) error {
+	current, err := s.GetSettingDataPlaneIPFamily()
+	if err != nil {
+		return err
+	}
+	if current == value {
+		return nil
+	}
+
+	allDetached, err := s.AreAllVolumesDetachedState()
+	if err != nil {
+		return errors.Wrapf(err, "failed to check volume detachment for %v setting update", types.SettingNameDataPlaneIPFamily)
+	}
+	if !allDetached {
+		return &types.ErrorInvalidState{Reason: fmt.Sprintf("cannot change %v setting when there are volumes that are not detached", types.SettingNameDataPlaneIPFamily)}
+	}
+	return nil
+}
+
+// GetSettingDataPlaneIPFamily returns the IP family that the
+// data-plane-ip-family setting selects: "ipv4", "ipv6", or an empty
+// string (the default) for no family.
+func (s *DataStore) GetSettingDataPlaneIPFamily() (string, error) {
+	setting, err := s.GetSettingWithAutoFillingRO(types.SettingNameDataPlaneIPFamily)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get %v setting", types.SettingNameDataPlaneIPFamily)
+	}
+	return setting.Value, nil
 }
 
 func (s *DataStore) ValidateDataEngineCoreNumber(coreNum int, dataEngine longhorn.DataEngineType) error {
@@ -1049,7 +1086,10 @@ func (s *DataStore) getMinNumCPUsFromAvailableNodes() (int64, error) {
 	return minNumCPUs, nil
 }
 
-func (s *DataStore) AreAllRWXVolumesDetached() (bool, error) {
+// AreRWXVolumesOnEndpointNetworkSettingDetached reports whether every RWX volume that
+// follows the endpoint-network-for-rwx-volume setting is detached. A volume with its own
+// endpoint network uses neither the setting nor the CSI plugin and is skipped.
+func (s *DataStore) AreRWXVolumesOnEndpointNetworkSettingDetached() (bool, error) {
 	volumes, err := s.ListVolumesRO()
 	if err != nil {
 		return false, err
@@ -1060,6 +1100,10 @@ func (s *DataStore) AreAllRWXVolumesDetached() (bool, error) {
 		}
 
 		if volume.Spec.Migratable {
+			continue
+		}
+
+		if volume.Spec.EndpointNetwork != "" {
 			continue
 		}
 
@@ -6987,6 +7031,15 @@ func ValidateRecurringJob(job longhorn.RecurringJobSpec) error {
 		if _, err := util.ValidateSnapshotLabels(job.Labels); err != nil {
 			return err
 		}
+		if job.Task == longhorn.RecurringJobTypeSnapshotGroup {
+			if err := util.VerifySnapshotLabels(job.Labels); err != nil {
+				return err
+			}
+			if _, exists := job.Labels[types.RecurringJobLabel]; exists {
+				return fmt.Errorf("invalid label key: %v is reserved and cannot be set on '%v' recurring jobs",
+					types.RecurringJobLabel, longhorn.RecurringJobTypeSnapshotGroup)
+			}
+		}
 	}
 	if job.Parameters != nil {
 		if err := ValidateRecurringJobParameters(job.Task, job.Parameters); err != nil {
@@ -7044,7 +7097,8 @@ func isValidRecurringJobTask(task longhorn.RecurringJobType) bool {
 		task == longhorn.RecurringJobTypeSnapshotForceCreate ||
 		task == longhorn.RecurringJobTypeSnapshotCleanup ||
 		task == longhorn.RecurringJobTypeSnapshotDelete ||
-		task == longhorn.RecurringJobTypeSystemBackup
+		task == longhorn.RecurringJobTypeSystemBackup ||
+		task == longhorn.RecurringJobTypeSnapshotGroup
 }
 
 func isValidRecurringJobRetainPolicy(retainPolicy longhorn.RecurringJobRetentionPolicy) bool {
@@ -8204,6 +8258,31 @@ func (s *DataStore) IsEndpointNetworkForRWXVolumeInSetting() (bool, error) {
 	}
 
 	return endpointNetworkForRWXVolumeSetting.Value != "", nil
+}
+
+// GetVolumeEndpointNetwork returns the endpoint network of an RWX volume.
+//
+// Longhorn determines the endpoint network in the following order:
+//  1. The endpoint network specified in the volume (Spec.EndpointNetwork).
+//  2. The endpoint-network-for-rwx-volume setting.
+//
+// The returned value is a NetworkAttachmentDefinition in <namespace>/<name>
+// format. An empty value indicates that the volume uses the default Kubernetes
+// cluster network.
+func (s *DataStore) GetVolumeEndpointNetwork(volumeName string) (string, error) {
+	volume, err := s.GetVolumeRO(volumeName)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get volume %v", volumeName)
+	}
+	if volume.Spec.EndpointNetwork != "" {
+		return volume.Spec.EndpointNetwork, nil
+	}
+
+	setting, err := s.GetSettingWithAutoFillingRO(types.SettingNameEndpointNetworkForRWXVolume)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to get setting %v", types.SettingNameEndpointNetworkForRWXVolume)
+	}
+	return setting.Value, nil
 }
 
 func (s *DataStore) IsVolumeLinkedCloneVolume(volName string) (bool, error) {

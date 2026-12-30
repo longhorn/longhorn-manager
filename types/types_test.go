@@ -920,6 +920,25 @@ func (s *TestSuite) TestIobufPoolSizeSettingDefinitions(c *C) {
 	c.Assert(DefaultIobufLargePoolSize > BuiltinIobufLargePoolSize, Equals, true)
 }
 
+func (s *TestSuite) TestGetCNINetworkFromAnnotation(c *C) {
+	annotation := CreateCniAnnotation(CniNetwork{Name: "kube-system/rwx-net-a", Interface: EndpointNetworkInterface})
+
+	network, err := GetCNINetworkFromAnnotation(annotation, EndpointNetworkInterface)
+	c.Assert(err, IsNil)
+	c.Assert(network, Equals, "kube-system/rwx-net-a")
+
+	network, err = GetCNINetworkFromAnnotation(annotation, StorageNetworkInterface)
+	c.Assert(err, IsNil)
+	c.Assert(network, Equals, CniNetworkNone)
+
+	network, err = GetCNINetworkFromAnnotation("", EndpointNetworkInterface)
+	c.Assert(err, IsNil)
+	c.Assert(network, Equals, CniNetworkNone)
+
+	_, err = GetCNINetworkFromAnnotation("not-json", EndpointNetworkInterface)
+	c.Assert(err, NotNil)
+}
+
 func unmarshalDefaultDataPath(c *C, value string) map[longhorn.DataEngineType]string {
 	paths := map[longhorn.DataEngineType]string{}
 	c.Assert(json.Unmarshal([]byte(value), &paths), IsNil, Commentf("value %q is not JSON", value))
@@ -1013,6 +1032,14 @@ func (s *TestSuite) TestPrepareSettingValue(c *C) {
 		longhorn.DataEngineTypeV1: "",
 		longhorn.DataEngineTypeV2: "/dev/sdb",
 	})
+
+	replicaCounts := `{"v1":"3","v2":"2","local":"1"}`
+	result, err = PrepareSettingValue(SettingNameDefaultReplicaCount, replicaCounts)
+	c.Assert(err, IsNil)
+	c.Assert(result, Equals, replicaCounts)
+
+	_, err = PrepareSettingValue(SettingNameDefaultReplicaCount, "abc")
+	c.Assert(err, ErrorMatches, `failed to parse default replica count "abc".*`)
 
 	// Other settings keep the generic broadcast semantics, so their value is untouched.
 	for _, name := range []SettingName{SettingNameTaintToleration, SettingNameDataEngineLogLevel} {

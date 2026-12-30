@@ -379,6 +379,64 @@ func (s *TestSuite) TestSyncEngineFrontendPathStatus(c *C) {
 	c.Assert(ef.Status.Paths[1].TargetIP, Equals, "10.0.0.2")
 }
 
+func (s *TestSuite) TestGetEngineFrontendTargetFromPaths(c *C) {
+	newPaths := func(targets ...string) []longhorn.EngineFrontendNvmeTCPPath {
+		paths := make([]longhorn.EngineFrontendNvmeTCPPath, 0, len(targets))
+		for _, targetIP := range targets {
+			paths = append(paths, longhorn.EngineFrontendNvmeTCPPath{TargetIP: targetIP, TargetPort: 20006})
+		}
+		return paths
+	}
+
+	testCases := map[string]struct {
+		activePath string
+		targetPort int32
+		paths      []longhorn.EngineFrontendNvmeTCPPath
+
+		expectedIP   string
+		expectedPort int
+		expectedOK   bool
+	}{
+		"ipv4 active path among paths sharing a port": {
+			activePath:   "10.0.0.5:20006",
+			targetPort:   20006,
+			paths:        newPaths("10.0.0.4", "10.0.0.5"),
+			expectedIP:   "10.0.0.5",
+			expectedPort: 20006,
+			expectedOK:   true,
+		},
+		"ipv6 active path among paths sharing a port": {
+			activePath:   "[fd00::5]:20006",
+			targetPort:   20006,
+			paths:        newPaths("fd00::4", "fd00::5"),
+			expectedIP:   "fd00::5",
+			expectedPort: 20006,
+			expectedOK:   true,
+		},
+		"empty active path does not match an incomplete path": {
+			activePath:   "",
+			targetPort:   20006,
+			paths:        newPaths("", "fd00::5"),
+			expectedIP:   "fd00::5",
+			expectedPort: 20006,
+			expectedOK:   true,
+		},
+		"no match": {
+			activePath: "[fd00::6]:20007",
+			targetPort: 20007,
+			paths:      newPaths("fd00::4", "fd00::5"),
+		},
+	}
+
+	for name, tc := range testCases {
+		comment := Commentf("case=%s", name)
+		targetIP, targetPort, ok := getEngineFrontendTargetFromPaths(tc.activePath, tc.targetPort, tc.paths)
+		c.Assert(ok, Equals, tc.expectedOK, comment)
+		c.Assert(targetIP, Equals, tc.expectedIP, comment)
+		c.Assert(targetPort, Equals, tc.expectedPort, comment)
+	}
+}
+
 func newTestEngineFrontendController(
 	lhClient *lhfake.Clientset,
 	kubeClient *fake.Clientset,
@@ -533,6 +591,143 @@ func (s *TestSuite) TestSyncEngineFrontendInitializesIncompleteTargetStatus(c *C
 	c.Assert(updatedEF.Status.CurrentSize, Equals, volume.Spec.Size)
 	_, exists := efc.engineFrontendMonitorMap[ef.Name]
 	c.Assert(exists, Equals, true)
+}
+
+func (s *TestSuite) TestSyncEngineFrontendKeepsStatusWhileRecovering(c *C) {
+	datastore.SkipListerCheck = true
+
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+
+	efc, err := newTestEngineFrontendController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+
+	settingIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+	volumeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Volumes().Informer().GetIndexer()
+	efIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineFrontends().Informer().GetIndexer()
+	imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+	kubeNodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+	podIndexer := informerFactories.KubeNamespaceFilteredInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+
+	defaultEngineImageSetting := newSetting(string(types.SettingNameDefaultEngineImage), TestEngineImage)
+	v2DataEngineSetting := newSetting(string(types.SettingNameV2DataEngine), "true")
+	for _, setting := range []*longhorn.Setting{defaultEngineImageSetting, v2DataEngineSetting} {
+		createdSetting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(), setting, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(settingIndexer.Add(createdSetting), IsNil)
+	}
+
+	volume := newVolume(TestVolumeName, 1)
+	volume.Spec.DataEngine = longhorn.DataEngineTypeV2
+	volume.Status.CurrentImage = TestEngineImage
+	createdVolume, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), volume, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(volumeIndexer.Add(createdVolume), IsNil)
+
+	kubeNode := newKubernetesNode(TestOwnerID1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+	createdKubeNode, err := kubeClient.CoreV1().Nodes().Create(context.TODO(), kubeNode, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(kubeNodeIndexer.Add(createdKubeNode), IsNil)
+
+	imPod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning, PodIP: TestIP1}, TestInstanceManagerName, TestNamespace, TestOwnerID1)
+	createdPod, err := kubeClient.CoreV1().Pods(TestNamespace).Create(context.TODO(), imPod, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(podIndexer.Add(createdPod), IsNil)
+
+	// The status still targets the old engine on TestIP2, and the volume
+	// controller has already pointed the spec to the migration engine on
+	// TestIP1.
+	ef := &longhorn.EngineFrontend{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-engine-frontend",
+			Namespace: TestNamespace,
+		},
+		Spec: longhorn.EngineFrontendSpec{
+			InstanceSpec: longhorn.InstanceSpec{
+				VolumeName:  volume.Name,
+				VolumeSize:  volume.Spec.Size,
+				NodeID:      TestOwnerID1,
+				Image:       TestEngineImage,
+				DesireState: longhorn.InstanceStateRunning,
+				DataEngine:  longhorn.DataEngineTypeV2,
+			},
+			EngineName: "test-migration-engine",
+			TargetIP:   TestIP1,
+			TargetPort: TestPort1,
+		},
+		Status: longhorn.EngineFrontendStatus{
+			InstanceStatus: longhorn.InstanceStatus{
+				OwnerID:             TestOwnerID1,
+				InstanceManagerName: TestInstanceManagerName,
+				CurrentState:        longhorn.InstanceStateRunning,
+				Started:             true,
+			},
+			TargetIP:    TestIP2,
+			TargetPort:  TestPort1,
+			Endpoint:    "/dev/longhorn/" + volume.Name,
+			CurrentSize: volume.Spec.Size,
+		},
+	}
+
+	// The restarted instance manager has not recovered the frontend yet.
+	instanceManager := newInstanceManager(
+		TestInstanceManagerName,
+		longhorn.InstanceManagerStateRunning,
+		TestOwnerID1,
+		TestOwnerID1,
+		TestIP1,
+		nil,
+		map[string]longhorn.InstanceProcess{
+			ef.Name: {
+				Spec: longhorn.InstanceProcessSpec{
+					Name:       ef.Name,
+					DataEngine: longhorn.DataEngineTypeV2,
+				},
+				Status: longhorn.InstanceProcessStatus{
+					Type:      longhorn.InstanceTypeEngineFrontend,
+					State:     longhorn.InstanceStatePending,
+					PortStart: int32(TestPort1),
+					UUID:      "test-uuid",
+				},
+			},
+		},
+		nil,
+		longhorn.DataEngineTypeV2,
+		TestInstanceManagerImage,
+		false,
+	)
+	createdIM, err := lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), instanceManager, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(imIndexer.Add(createdIM), IsNil)
+
+	createdEF, err := lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Create(context.TODO(), ef, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(efIndexer.Add(createdEF), IsNil)
+
+	// The frontend was being monitored before the instance manager restarted.
+	efc.engineFrontendMonitorMap[ef.Name] = make(chan struct{})
+
+	err = efc.syncEngineFrontend(TestNamespace + "/" + ef.Name)
+	c.Assert(err, IsNil)
+
+	// A cleared status target would be filled from the spec in the next sync,
+	// as if the switchover to the migration engine had completed.
+	updatedEF, err := lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Get(context.TODO(), ef.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(updatedEF.Status.CurrentState, Equals, longhorn.InstanceStateStarting)
+	c.Assert(updatedEF.Status.TargetIP, Equals, ef.Status.TargetIP)
+	c.Assert(updatedEF.Status.TargetPort, Equals, ef.Status.TargetPort)
+	c.Assert(updatedEF.Status.Endpoint, Equals, ef.Status.Endpoint)
+	c.Assert(updatedEF.Status.CurrentSize, Equals, volume.Spec.Size)
+	stopCh, exists := efc.engineFrontendMonitorMap[ef.Name]
+	c.Assert(exists, Equals, true)
+	select {
+	case <-stopCh:
+		c.Fatal("monitor of the recovering engine frontend was stopped")
+	default:
+	}
 }
 
 func (s *TestSuite) TestSyncEngineFrontendDeletesStaleRunningInstance(c *C) {

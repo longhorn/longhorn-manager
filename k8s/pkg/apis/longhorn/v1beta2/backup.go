@@ -55,6 +55,11 @@ type BackupSpec struct {
 	// +kubebuilder:validation:Enum="-1";"2097152";"16777216"
 	// +optional
 	BackupBlockSize int64 `json:"backupBlockSize,string"`
+	// BackupEncryptionSecret is the Secret name resolved from the volume and global configuration when this
+	// backup was requested. An empty value means the backup is not encrypted. It is immutable, and it holds
+	// a Secret name only, never key material.
+	// +optional
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty"`
 }
 
 // BackupStatus defines the observed state of the Longhorn backup
@@ -117,6 +122,10 @@ type BackupStatus struct {
 	// Compression method
 	// +optional
 	CompressionMethod BackupCompressionMethod `json:"compressionMethod"`
+	// BackupEncryptionSecret is the Secret name recorded in the backup's metadata in the backup target.
+	// It is populated during backup synchronization and is the authoritative value for restore.
+	// +optional
+	BackupEncryptionSecret string `json:"backupEncryptionSecret,omitempty"`
 	// Size in bytes of newly uploaded data
 	// +optional
 	NewlyUploadedDataSize string `json:"newlyUploadDataSize"`

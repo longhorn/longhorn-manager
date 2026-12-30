@@ -245,6 +245,7 @@ const (
 	LonghornLabelRecurringJob                    = "job"
 	LonghornLabelRecurringJobGroup               = "job-group"
 	LonghornLabelRecurringJobSource              = "source"
+	LonghornLabelRecurringJobRunName             = "run-name"
 	LonghornLabelOrphan                          = "orphan"
 	LonghornLabelOrphanType                      = "orphan-type"
 	LonghornLabelRecoveryBackend                 = "recovery-backend"
@@ -410,15 +411,16 @@ const (
 )
 
 const (
-	EnvNodeName       = "NODE_NAME"
-	EnvPodName        = "POD_NAME"
-	EnvPodNamespace   = "POD_NAMESPACE"
-	EnvPodIP          = "POD_IP"
-	EnvServiceAccount = "SERVICE_ACCOUNT"
-	EnvDataEngine     = "DATA_ENGINE"
-	EnvTZ             = "TZ"
-	EnvDistro         = "LONGHORN_DISTRO"
-	EnvKubeletRootDir = "KUBELET_ROOT_DIR"
+	EnvNodeName            = "NODE_NAME"
+	EnvPodName             = "POD_NAME"
+	EnvPodNamespace        = "POD_NAMESPACE"
+	EnvPodIP               = "POD_IP"
+	EnvServiceAccount      = "SERVICE_ACCOUNT"
+	EnvDataEngine          = "DATA_ENGINE"
+	EnvTZ                  = "TZ"
+	EnvDistro              = "LONGHORN_DISTRO"
+	EnvKubeletRootDir      = "KUBELET_ROOT_DIR"
+	EnvRecurringJobRunName = "JOB_NAME"
 
 	BackupStoreTypeS3     = "s3"
 	BackupStoreTypeCIFS   = "cifs"
@@ -446,6 +448,10 @@ const (
 
 	VirtualHostedStyle = "VIRTUAL_HOSTED_STYLE"
 
+	// BackupEncryptionKeyField is the data field of the backup encryption Secret that holds the
+	// base64-encoded 32-byte key.
+	BackupEncryptionKeyField = "LONGHORN_BACKUP_ENCRYPTION_KEY"
+
 	AWSSignAcceptEncoding = "AWS_SIGN_ACCEPT_ENCODING"
 
 	OptionFromBackup          = "fromBackup"
@@ -461,6 +467,12 @@ const (
 
 	ImageChecksumNameLength             = 8
 	InstanceManagerSuffixChecksumLength = 32
+)
+
+const (
+	DataPlaneIPFamilyDefault = ""
+	DataPlaneIPFamilyIPv4    = "ipv4"
+	DataPlaneIPFamilyIPv6    = "ipv6"
 )
 
 // SettingsRelatedToVolume should match the items in datastore.GetLabelsForVolumesFollowsGlobalSettings
@@ -865,6 +877,12 @@ func GetRecurringJobLabelValueMap(labelType, recurringJobName string) map[string
 	return map[string]string{
 		GetRecurringJobLabelKey(labelType, recurringJobName): LonghornLabelValueEnabled,
 	}
+}
+
+// GetRecurringJobRunNameLabelKey returns "recurring-job.longhorn.io/run-name"
+func GetRecurringJobRunNameLabelKey() string {
+	prefix := fmt.Sprintf(LonghornLabelRecurringJobKeyPrefixFmt, LonghornLabelRecurringJob)
+	return fmt.Sprintf("%s/%s", prefix, LonghornLabelRecurringJobRunName)
 }
 
 // IsRecurringJobLabel checks if the given key is a recurring job label.
@@ -1658,10 +1676,38 @@ func CreateCniAnnotationFromSetting(setting *longhorn.Setting, interfaceName str
 // PrepareSettingValue converts legacy single values that cannot be broadcast
 // to every data engine. Call it before GetSettingValidValue.
 func PrepareSettingValue(name SettingName, value string) (string, error) {
-	if name == SettingNameDefaultDataPath {
+	switch name {
+	case SettingNameDefaultDataPath:
 		return ConvertDefaultDataPathSingleValue(value)
+	case SettingNameDefaultReplicaCount:
+		return convertDefaultReplicaCountSingleValue(value)
 	}
 	return value, nil
+}
+
+// convertDefaultReplicaCountSingleValue applies a plain count to the v1 and v2
+// data engines only, since local volumes always have exactly one replica. JSON
+// values are returned as is.
+func convertDefaultReplicaCountSingleValue(value string) (string, error) {
+	count := strings.TrimSpace(value)
+	if IsJSONFormat(count) {
+		return count, nil
+	}
+
+	if _, err := strconv.ParseInt(count, 10, 64); err != nil {
+		return "", errors.Wrapf(err, "failed to parse default replica count %q", value)
+	}
+
+	jsonBytes, err := json.Marshal(map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1:    count,
+		longhorn.DataEngineTypeV2:    count,
+		longhorn.DataEngineTypeLocal: "1",
+	})
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to marshal default replica count %v", value)
+	}
+
+	return string(jsonBytes), nil
 }
 
 // ConvertDefaultDataPathSingleValue converts a pre-data-engine-specific
@@ -1698,6 +1744,32 @@ func ConvertDefaultDataPathSingleValue(value string) (string, error) {
 	}
 
 	return string(jsonBytes), nil
+}
+
+// GetCNINetworkFromAnnotation returns the <namespace>/<name> of the network requested
+// on the given interface in a k8s.v1.cni.cncf.io/networks annotation written by
+// CreateCniAnnotation. It returns CniNetworkNone when the annotation is empty or has no
+// entry for the interface.
+func GetCNINetworkFromAnnotation(annotation, interfaceName string) (string, error) {
+	if annotation == "" {
+		return CniNetworkNone, nil
+	}
+
+	var networks []struct {
+		Namespace string `json:"namespace"`
+		Name      string `json:"name"`
+		Interface string `json:"interface"`
+	}
+	if err := json.Unmarshal([]byte(annotation), &networks); err != nil {
+		return "", errors.Wrapf(err, "failed to unmarshal the %v annotation %q", CNIAnnotationNetworks, annotation)
+	}
+
+	for _, network := range networks {
+		if network.Interface == interfaceName {
+			return network.Namespace + "/" + network.Name, nil
+		}
+	}
+	return CniNetworkNone, nil
 }
 
 func BackupStoreRequireCredential(backupType string) bool {

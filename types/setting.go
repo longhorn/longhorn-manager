@@ -143,6 +143,7 @@ const (
 	SettingNameOrphanResourceAutoDeletion                               = SettingName("orphan-resource-auto-deletion")
 	SettingNameOrphanResourceAutoDeletionGracePeriod                    = SettingName("orphan-resource-auto-deletion-grace-period")
 	SettingNameStorageNetwork                                           = SettingName("storage-network")
+	SettingNameDataPlaneIPFamily                                        = SettingName("data-plane-ip-family")
 	SettingNameEndpointNetworkForRWXVolume                              = SettingName("endpoint-network-for-rwx-volume")
 	SettingNameFailedBackupTTL                                          = SettingName("failed-backup-ttl")
 	SettingNameRecurringSuccessfulJobsHistoryLimit                      = SettingName("recurring-successful-jobs-history-limit")
@@ -164,6 +165,7 @@ const (
 	SettingNameLongGRPCTimeOut                                          = SettingName("long-grpc-timeout")
 	SettingNameBackupCompressionMethod                                  = SettingName("backup-compression-method")
 	SettingNameBackupConcurrentLimit                                    = SettingName("backup-concurrent-limit")
+	SettingNameBackupEncryptionSecret                                   = SettingName("backup-encryption-secret")
 	SettingNameRestoreConcurrentLimit                                   = SettingName("restore-concurrent-limit")
 	SettingNameLogLevel                                                 = SettingName("log-level")
 	SettingNameReplicaDiskSoftAntiAffinity                              = SettingName("replica-disk-soft-anti-affinity")
@@ -284,6 +286,7 @@ var (
 		SettingNameOrphanResourceAutoDeletion,
 		SettingNameOrphanResourceAutoDeletionGracePeriod,
 		SettingNameStorageNetwork,
+		SettingNameDataPlaneIPFamily,
 		SettingNameEndpointNetworkForRWXVolume,
 		SettingNameFailedBackupTTL,
 		SettingNameRecurringSuccessfulJobsHistoryLimit,
@@ -305,6 +308,7 @@ var (
 		SettingNameLongGRPCTimeOut,
 		SettingNameBackupCompressionMethod,
 		SettingNameBackupConcurrentLimit,
+		SettingNameBackupEncryptionSecret,
 		SettingNameRestoreConcurrentLimit,
 		SettingNameLogLevel,
 		SettingNameV1DataEngine,
@@ -372,14 +376,16 @@ var replacedSettingNames = map[SettingName]bool{
 type SettingCategory string
 
 const (
-	SettingCategorySystemInfo = SettingCategory("system info")
-	SettingCategoryGeneral    = SettingCategory("general")
-	SettingCategoryUpgrade    = SettingCategory("upgrade")
-	SettingCategoryBackup     = SettingCategory("backup")
-	SettingCategoryOrphan     = SettingCategory("orphan")
-	SettingCategoryScheduling = SettingCategory("scheduling")
-	SettingCategoryDangerZone = SettingCategory("danger Zone")
-	SettingCategorySnapshot   = SettingCategory("snapshot")
+	SettingCategorySystemInfo   = SettingCategory("system info")
+	SettingCategoryGeneral      = SettingCategory("general")
+	SettingCategoryUpgrade      = SettingCategory("upgrade")
+	SettingCategoryBackup       = SettingCategory("backup")
+	SettingCategoryOrphan       = SettingCategory("orphan")
+	SettingCategoryScheduling   = SettingCategory("scheduling")
+	SettingCategoryDangerZone   = SettingCategory("danger Zone")
+	SettingCategorySnapshot     = SettingCategory("snapshot")
+	SettingCategoryBackingImage = SettingCategory("backing image")
+	SettingCategoryRebuilding   = SettingCategory("rebuilding")
 )
 
 type SettingDefinition struct {
@@ -462,6 +468,7 @@ var (
 		SettingNameOrphanResourceAutoDeletion:                               SettingDefinitionOrphanResourceAutoDeletion,
 		SettingNameOrphanResourceAutoDeletionGracePeriod:                    SettingDefinitionOrphanResourceAutoDeletionGracePeriod,
 		SettingNameStorageNetwork:                                           SettingDefinitionStorageNetwork,
+		SettingNameDataPlaneIPFamily:                                        SettingDefinitionDataPlaneIPFamily,
 		SettingNameEndpointNetworkForRWXVolume:                              SettingDefinitionEndpointNetworkForRWXVolume,
 		SettingNameFailedBackupTTL:                                          SettingDefinitionFailedBackupTTL,
 		SettingNameRecurringSuccessfulJobsHistoryLimit:                      SettingDefinitionRecurringSuccessfulJobsHistoryLimit,
@@ -483,6 +490,7 @@ var (
 		SettingNameLongGRPCTimeOut:                                          SettingDefinitionLongGRPCTimeOut,
 		SettingNameBackupCompressionMethod:                                  SettingDefinitionBackupCompressionMethod,
 		SettingNameBackupConcurrentLimit:                                    SettingDefinitionBackupConcurrentLimit,
+		SettingNameBackupEncryptionSecret:                                   SettingDefinitionBackupEncryptionSecret,
 		SettingNameRestoreConcurrentLimit:                                   SettingDefinitionRestoreConcurrentLimit,
 		SettingNameLogLevel:                                                 SettingDefinitionLogLevel,
 		SettingNameV1DataEngine:                                             SettingDefinitionV1DataEngine,
@@ -886,7 +894,7 @@ var (
 			"- **disabled**. This is the default option. There may or may not be a replica on the same node as the attached volume (workload)\n" +
 			"- **best-effort**. This option instructs Longhorn to try to keep a replica on the same node as the attached volume (workload). Longhorn will not stop the volume, even if it cannot keep a replica local to the attached volume (workload) due to environment limitation, e.g. not enough disk space, incompatible disk tags, etc.\n" +
 			"- **strict-local**. This option enforces Longhorn keep the only one replica on the same node as the attached volume.\n",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryScheduling,
 		Type:               SettingTypeString,
 		Required:           true,
 		ReadOnly:           false,
@@ -999,7 +1007,7 @@ var (
 	}
 
 	SettingDefinitionAutoSalvage = SettingDefinition{
-		DisplayName:        "Automatic salvage",
+		DisplayName:        "Automatic Salvage",
 		Description:        "If enabled, volumes will be automatically salvaged when all the replicas become faulty e.g. due to network disconnection. Longhorn will try to figure out which replica(s) are usable, then use them for the volume.",
 		Category:           SettingCategoryGeneral,
 		Type:               SettingTypeBool,
@@ -1038,7 +1046,7 @@ var (
 	}
 
 	SettingDefinitionRegistrySecret = SettingDefinition{
-		DisplayName:        "Registry secret",
+		DisplayName:        "Registry Secret",
 		Description:        "The Kubernetes Secret name",
 		Category:           SettingCategoryGeneral,
 		Type:               SettingTypeString,
@@ -1199,10 +1207,10 @@ var (
 	}
 
 	SettingDefinitionReplicaRebuildConcurrentSyncLimit = SettingDefinition{
-		DisplayName: "Replica Rebuild Concurrent Sync Limit",
+		DisplayName: "Replica Rebuilding Concurrent Sync Limit",
 		Description: "This setting controls the maximum number of file synchronization operations that can run concurrently during a single replica rebuild. \n\n" +
 			"Right now, it's for v1 data engine only.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -1274,8 +1282,10 @@ var (
 	}
 
 	SettingDefinitionAutoCleanupSystemGeneratedSnapshot = SettingDefinition{
-		DisplayName:        "Automatically Cleanup System Generated Snapshot",
-		Description:        "This setting enables Longhorn to automatically cleanup the system generated snapshot before and after replica rebuilding.",
+		DisplayName: "Automatically Cleanup System Generated Snapshot",
+		Description: "This setting enables Longhorn to automatically cleanup the system generated snapshot before and after replica rebuilding. " +
+			"The cleanup before the rebuild is skipped for a failed replica that is reused, so that the rebuild only sends the differences, and the cleanup after the rebuild still runs. " +
+			"It is also done before the rebuild when the engine refuses the rebuild snapshot because the snapshot count or size limit of the volume is reached.",
 		Category:           SettingCategorySnapshot,
 		Type:               SettingTypeBool,
 		Required:           true,
@@ -1315,7 +1325,7 @@ var (
 	SettingDefinitionBackingImageCleanupWaitInterval = SettingDefinition{
 		DisplayName:        "Backing Image Cleanup Wait Interval",
 		Description:        "In minutes. The interval determines how long Longhorn will wait before cleaning up the backing image file when there is no replica in the disk using it.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryBackingImage,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -1332,7 +1342,7 @@ var (
 			"WARNING: \n\n" +
 			"  - This recovery only works for the backing image of which the creation type is \"download\". \n\n" +
 			"  - File state \"unknown\" means the related manager pods on the pod is not running or the node itself is down/disconnected.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryBackingImage,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -1438,6 +1448,27 @@ var (
 		ReadOnly:           false,
 		DataEngineSpecific: false,
 		Default:            CniNetworkNone,
+	}
+	SettingDefinitionDataPlaneIPFamily = SettingDefinition{
+		DisplayName: "Data Plane IP Family",
+		Description: "Selects the IP family used by Longhorn components for data engine and internal data transfer communications. \n\n" +
+			"  - Empty (default): Longhorn does not explicitly select an IP family, preserving the behavior of earlier releases. Each component uses its pod's primary IP, or its IP on the storage network if a storage network is configured. On a dual-stack cluster, the IP family depends on the primary IP selected for each pod based on the cluster and storage network configurations. \n\n" +
+			"  - **ipv4** or **ipv6**: Longhorn uses only addresses of the specified family and does not fall back to the other family. \n\n" +
+			"WARNING: \n\n" +
+			"  - All volumes must be detached before changing this setting. Longhorn will recreate the Instance Manager and Backing Image Manager pods to apply it. \n\n" +
+			"  - The setting does not apply to the local data engine. \n\n" +
+			"  - The pod network and the storage network, if configured, must both provide the selected family. Otherwise, the data plane may not work.",
+		Category: SettingCategoryDangerZone,
+		Type:     SettingTypeString,
+		Required: false,
+		ReadOnly: false,
+		Default:  DataPlaneIPFamilyDefault,
+		Choices: []any{
+			DataPlaneIPFamilyDefault,
+			DataPlaneIPFamilyIPv4,
+			DataPlaneIPFamilyIPv6,
+		},
+		DataEngineSpecific: false,
 	}
 
 	SettingDefinitionEndpointNetworkForRWXVolume = SettingDefinition{
@@ -1643,7 +1674,7 @@ var (
 		Description: "This setting allows Longhorn filesystem trim feature to automatically mark the latest snapshot and its ancestors as removed and stops at the snapshot containing multiple children.\n\n" +
 			"Since Longhorn filesystem trim feature can be applied to the volume head and the followed continuous removed or system snapshots only, trying to trim a removed file from a valid snapshot will do nothing but the filesystem will discard this kind of in-memory trimmable file info. " +
 			"Later on if you mark the snapshot as removed and want to retry the trim, you may need to unmount and remount the filesystem so that the filesystem can recollect the trimmable file info.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategorySnapshot,
 		Type:               SettingTypeBool,
 		Required:           true,
 		ReadOnly:           false,
@@ -1654,7 +1685,7 @@ var (
 	SettingDefinitionFastReplicaRebuildEnabled = SettingDefinition{
 		DisplayName:        "Fast Replica Rebuild Enabled",
 		Description:        "This setting enables the fast replica rebuilding feature. It relies on the checksums of snapshot disk files, so setting the snapshot-data-integrity to **enable** or **fast-check** is a prerequisite.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeBool,
 		Required:           true,
 		ReadOnly:           false,
@@ -1690,6 +1721,23 @@ var (
 			ValueIntRangeMinimum: 1,
 			ValueIntRangeMaximum: 604800,
 		},
+	}
+
+	SettingDefinitionBackupEncryptionSecret = SettingDefinition{
+		DisplayName: "Backup Encryption Secret",
+		Description: "The name of the Kubernetes Secret in the Longhorn namespace holding the key used to " +
+			"encrypt backup data before it is written to the backup target. The Secret must contain a " +
+			"32-byte key, base64-encoded, under the `LONGHORN_BACKUP_ENCRYPTION_KEY` field.\n\n" +
+			"An empty value disables client-side backup encryption by default. " +
+			"`Volume.Spec.BackupEncryptionSecret` overrides this setting for an individual volume.\n\n" +
+			"A volume's backup encryption state is fixed by its first backup and does not change afterwards.\n\n" +
+			"Losing the key permanently prevents restoring backups encrypted with it.",
+		Category:           SettingCategoryBackup,
+		Type:               SettingTypeString,
+		Required:           false,
+		ReadOnly:           false,
+		DataEngineSpecific: false,
+		Default:            "",
 	}
 
 	SettingDefinitionBackupCompressionMethod = SettingDefinition{
@@ -2031,7 +2079,7 @@ var (
 		Required:           true,
 		ReadOnly:           false,
 		DataEngineSpecific: true,
-		Default:            fmt.Sprintf("{%q:\"false\"}", longhorn.DataEngineTypeV2),
+		Default:            fmt.Sprintf("{%q:\"true\"}", longhorn.DataEngineTypeV2),
 	}
 
 	SettingDefinitionDataEngineCPUIsolationEnabled = SettingDefinition{
@@ -2138,7 +2186,7 @@ var (
 		Description: "Applies only to the V2 Data Engine. Specifies the default write bandwidth limit, in megabytes per second (MB/s), for volume replica rebuilding." +
 			"If this value is set to 0, there will be no write bandwidth limitation. " +
 			"Individual volumes can override this setting by specifying their own rebuilding bandwidth limit.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeInt,
 		Required:           false,
 		ReadOnly:           false,
@@ -2214,7 +2262,7 @@ var (
 	SettingDefinitionDefaultMinNumberOfBackingImageCopies = SettingDefinition{
 		DisplayName:        "Default Minimum Number of BackingImage Copies",
 		Description:        "The default minimum number of backing image copies Longhorn maintains",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryBackingImage,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -2261,7 +2309,7 @@ var (
 			"- **true**: Enables offline replica rebuilding for all detached volumes, unless overridden by individual volume settings. \n\n" +
 			"- **false**: Disables offline replica rebuilding globally, unless overridden by individual volume settings. \n\n" +
 			"**Note:** Offline rebuilding applies only when a volume is detached. Volumes in a faulted state will not trigger offline rebuilding.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategoryRebuilding,
 		Type:               SettingTypeBool,
 		Required:           true,
 		ReadOnly:           false,
@@ -2299,7 +2347,7 @@ var (
 		Description: "This setting controls how many snapshot heavy task operations (such as purge and clone) can run concurrently per node. " +
 			"This is a best-effort mechanism: due to the distributed nature of the system, temporary oversubscription may occur. " +
 			"The limiter reduces worst-case overload but does not guarantee perfect enforcement.",
-		Category:           SettingCategoryGeneral,
+		Category:           SettingCategorySnapshot,
 		Type:               SettingTypeInt,
 		Required:           true,
 		ReadOnly:           false,
@@ -2458,6 +2506,9 @@ func ValidateSetting(name, value string) (err error) {
 		err = validateSettingBool(definition, value)
 	case SettingTypeInt:
 		err = validateSettingInt(definition, value)
+		if err == nil && SettingName(name) == SettingNameDefaultReplicaCount {
+			err = validateLocalDefaultReplicaCount(definition, value)
+		}
 	case SettingTypeFloat:
 		err = validateSettingFloat(definition, value)
 	case SettingTypeString:
@@ -2465,6 +2516,23 @@ func ValidateSetting(name, value string) (err error) {
 	}
 
 	return err
+}
+
+// validateLocalDefaultReplicaCount rejects a default replica count other than
+// one for the local data engine, whose volumes always have exactly one replica.
+func validateLocalDefaultReplicaCount(definition SettingDefinition, value string) error {
+	value, err := PrepareSettingValue(SettingNameDefaultReplicaCount, value)
+	if err != nil {
+		return err
+	}
+	values, err := ParseDataEngineSpecificSetting(definition, value)
+	if err != nil {
+		return err
+	}
+	if count := values[longhorn.DataEngineTypeLocal]; count != int64(1) {
+		return fmt.Errorf("value %v for data engine %v must be 1", count, longhorn.DataEngineTypeLocal)
+	}
+	return nil
 }
 
 // isValidChoice checks if the passed value is part of the choices array,

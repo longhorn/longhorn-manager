@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -12,6 +13,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+
 	. "gopkg.in/check.v1"
 
 	"k8s.io/client-go/kubernetes/fake"
@@ -20,13 +23,16 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/kubernetes/pkg/controller"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	imrpc "github.com/longhorn/types/pkg/generated/imrpc"
 	spdkrpc "github.com/longhorn/types/pkg/generated/spdkrpc"
 
 	"github.com/longhorn/longhorn-manager/constant"
 	"github.com/longhorn/longhorn-manager/datastore"
+	"github.com/longhorn/longhorn-manager/engineapi"
 	"github.com/longhorn/longhorn-manager/types"
 	"github.com/longhorn/longhorn-manager/util"
 
@@ -839,4 +845,162 @@ func (s *ShardGroupControllerSuite) TestConcurrentShardRebuildLimit(c *C) {
 	can, err = s.controller.canStartShardRebuild(sgB)
 	c.Assert(err, IsNil)
 	c.Assert(can, Equals, true)
+}
+
+// shardAddressTestCases maps a storage IP to the host part expected in the
+// addresses built from it. SPDK parses these addresses with net.SplitHostPort,
+// so IPv6 hosts must be bracketed.
+var shardAddressTestCases = map[string]string{
+	"10.0.0.10": "10.0.0.10",
+	"fd00::5":   "[fd00::5]",
+}
+
+func (s *ShardGroupControllerSuite) TestSyncStatusBuildsShardAddressMap(c *C) {
+	for storageIP, expectedHost := range shardAddressTestCases {
+		sg := newTestShardGroup("vol-address-map", 2, 1, TestNode1)
+		shard := newTestShard(sg, 1, longhorn.ShardStateNormal)
+		shard.Status.StorageIP = storageIP
+		shard.Status.Port = 20001
+
+		rctx := &sgReconcileCtx{
+			shardGroup: sg,
+			shards:     map[string]*longhorn.Shard{shard.Name: shard},
+			log:        logrus.NewEntry(logrus.StandardLogger()),
+		}
+
+		c.Assert(s.controller.syncStatus(rctx), IsNil)
+		c.Assert(sg.Status.ECShardAddressMap, DeepEquals, map[string]string{"1": expectedHost + ":20001"})
+	}
+}
+
+func (s *ShardGroupControllerSuite) TestDialSPDKTarget(c *C) {
+	imIndexer := s.informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+	podIndexer := s.informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+
+	for storageIP, expectedHost := range shardAddressTestCases {
+		im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, storageIP,
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		pod := newPod(&corev1.PodStatus{PodIP: storageIP, Phase: corev1.PodRunning}, im.Name, im.Namespace, TestNode1)
+		c.Assert(imIndexer.Add(im), IsNil)
+		c.Assert(podIndexer.Add(pod), IsNil)
+
+		_, conn, err := s.controller.dialSPDK(TestNode1)
+		c.Assert(err, IsNil)
+		target := conn.Target()
+		c.Assert(conn.Close(), IsNil)
+		c.Assert(target, Equals, fmt.Sprintf("%s:%d", expectedHost, engineapi.InstanceManagerSpdkServiceDefaultPort))
+	}
+}
+
+// fakeShardInstanceServer reports every instance as running on port.
+type fakeShardInstanceServer struct {
+	fakeInstanceServiceLogServer
+
+	port int32
+}
+
+func (f *fakeShardInstanceServer) InstanceGet(_ context.Context, req *imrpc.InstanceGetRequest) (*imrpc.InstanceResponse, error) {
+	return &imrpc.InstanceResponse{
+		Spec:   &imrpc.InstanceSpec{Name: req.Name, Type: req.Type, DataEngine: req.DataEngine},
+		Status: &imrpc.InstanceStatus{State: string(longhorn.InstanceStateRunning), PortStart: f.port},
+	}, nil
+}
+
+type fakeShardReplaceClient struct {
+	spdkrpc.SPDKServiceClient
+
+	lastReq *spdkrpc.ShardGroupShardReplaceRequest
+}
+
+func (f *fakeShardReplaceClient) ShardGroupShardReplace(_ context.Context, in *spdkrpc.ShardGroupShardReplaceRequest, _ ...grpc.CallOption) (*spdkrpc.ShardGroupShardReplaceResponse, error) {
+	f.lastReq = in
+	return &spdkrpc.ShardGroupShardReplaceResponse{}, nil
+}
+
+func (s *ShardGroupControllerSuite) TestTriggerShardReplaceAddress(c *C) {
+	// The instance manager client dials the fixed instance service port, so serve a fake one on loopback.
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", engineapi.InstanceManagerInstanceServiceDefaultPort))
+	if err != nil {
+		c.Skip(fmt.Sprintf("instance service port is unavailable: %v", err))
+	}
+	server := grpc.NewServer()
+	instanceServer := &fakeShardInstanceServer{port: 20001}
+	imrpc.RegisterInstanceServiceServer(server, instanceServer)
+	healthpb.RegisterHealthServer(server, instanceServer)
+	go func() {
+		_ = server.Serve(listener)
+	}()
+	defer server.Stop()
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, "127.0.0.1",
+		nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+	im.Status.APIMinVersion = engineapi.MinInstanceManagerAPIVersion
+	im.Status.APIVersion = engineapi.CurrentInstanceManagerAPIVersion
+	c.Assert(s.informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+
+	sg := newTestShardGroup("vol-replace-address", 2, 1, TestNode1)
+	slot := 0
+	for storageIP, expectedHost := range shardAddressTestCases {
+		shard := newTestShard(sg, slot, longhorn.ShardStateFailed)
+		slot++
+		shard.Spec.NodeID = TestNode1
+		shard.Status.StorageIP = storageIP
+		shard, err = s.lhClient.LonghornV1beta2().Shards(TestNamespace).Create(context.TODO(), shard, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(s.lhShardIndexer.Add(shard), IsNil)
+
+		spdkClient := &fakeShardReplaceClient{}
+		rctx := &sgReconcileCtx{
+			shardGroup: sg,
+			spdkClient: spdkClient,
+			log:        logrus.NewEntry(logrus.StandardLogger()),
+		}
+
+		c.Assert(s.controller.triggerShardReplace(rctx, shard), IsNil)
+		c.Assert(spdkClient.lastReq, NotNil)
+		c.Assert(spdkClient.lastReq.ShardAddress, Equals, expectedHost+":20001")
+	}
+}
+
+// TestRefreshShardGroupProcessStatus verifies that the ShardGroup records the
+// identity of its process also when the instance manager pod cannot give a
+// storage IP of its IP family. syncProcess reads HeadLvolUUID to decide
+// salvage, and the teardown needs InstanceManagerName.
+func (s *ShardGroupControllerSuite) TestRefreshShardGroupProcessStatus(c *C) {
+	testCases := map[string]struct {
+		podIPs          []corev1.PodIP
+		expectStorageIP string
+	}{
+		"pod with an IPv6 address gives the storage IP": {
+			podIPs:          []corev1.PodIP{{IP: "192.0.2.10"}, {IP: "2001:db8::10"}},
+			expectStorageIP: "2001:db8::10",
+		},
+		"pod without an IPv6 address keeps the process identity": {
+			podIPs:          []corev1.PodIP{{IP: "192.0.2.10"}},
+			expectStorageIP: "",
+		},
+	}
+	podIndexer := s.informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+	for name, tc := range testCases {
+		im := newInstanceManager("im-sg", longhorn.InstanceManagerStateRunning, TestNode1, TestNode1, "192.0.2.10",
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		pod := newPod(&corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10", PodIPs: tc.podIPs}, im.Name, TestNamespace, TestNode1)
+		im.Status.IPFamily = types.DataPlaneIPFamilyIPv6
+		c.Assert(podIndexer.Add(pod), IsNil)
+
+		sg := newTestShardGroup("vol-refresh", 2, 1, TestNode1)
+		sg.Status.StorageIP = "2001:db8::99"
+		rctx := &sgReconcileCtx{shardGroup: sg, log: logrus.NewEntry(logrus.StandardLogger())}
+		instance := &longhorn.InstanceProcess{Status: longhorn.InstanceProcessStatus{
+			State: longhorn.InstanceStateRunning, PortStart: 20100, Endpoint: "nqn.test", UUID: "head-lvol-uuid",
+		}}
+
+		c.Assert(s.controller.refreshShardGroupProcessStatus(rctx, im, instance), IsNil, Commentf(name))
+		c.Assert(sg.Status.StorageIP, Equals, tc.expectStorageIP, Commentf(name))
+		c.Assert(sg.Status.InstanceManagerName, Equals, im.Name, Commentf(name))
+		c.Assert(sg.Status.HeadLvolUUID, Equals, "head-lvol-uuid", Commentf(name))
+		c.Assert(sg.Status.ProcessState, Equals, longhorn.InstanceStateRunning, Commentf(name))
+		c.Assert(sg.Status.Port, Equals, int32(20100), Commentf(name))
+		c.Assert(podIndexer.Delete(pod), IsNil)
+	}
 }

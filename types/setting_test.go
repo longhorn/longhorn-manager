@@ -69,3 +69,24 @@ func TestParseDataEngineSpecificSettingRejectsNull(t *testing.T) {
 		t.Fatal("a null JSON value must be rejected")
 	}
 }
+
+// Local volumes always have exactly one replica, so the local value is pinned
+// to 1 while a plain count stays valid for the other data engines.
+func TestValidateDefaultReplicaCountPinsLocal(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		wantErr bool
+	}{
+		{value: `{"v1":"3","v2":"2","local":"1"}`},
+		{value: `{"v1":"3","v2":"2"}`},
+		{value: "2"},
+		{value: `{"v1":"3","v2":"3","local":"2"}`, wantErr: true},
+		{value: `{"v1":"3","v2":"3","local":"0"}`, wantErr: true},
+		{value: "21", wantErr: true},
+		{value: "abc", wantErr: true},
+	} {
+		if err := ValidateSetting(string(SettingNameDefaultReplicaCount), tc.value); (err != nil) != tc.wantErr {
+			t.Errorf("ValidateSetting(%q) error = %v, wantErr %v", tc.value, err, tc.wantErr)
+		}
+	}
+}

@@ -539,9 +539,12 @@ func (efc *EngineFrontendController) syncEngineFrontend(key string) (err error) 
 		if !efc.isMonitoring(ef) {
 			efc.startMonitoring(ef)
 		}
-	} else if efc.isMonitoring(ef) && ef.Status.CurrentState != longhorn.InstanceStateSuspended {
-		// A suspended frontend keeps its device, so keep its status and
-		// monitor. The monitor skips polling until it is running again.
+	} else if efc.isMonitoring(ef) &&
+		ef.Status.CurrentState != longhorn.InstanceStateSuspended &&
+		(ef.Status.CurrentState != longhorn.InstanceStateStarting || !ef.Status.Started) {
+		// A suspended frontend, or a started frontend that a restarted
+		// instance manager recovers, keeps its device, so keep its status
+		// and monitor. The monitor skips polling until it is running again.
 		efc.resetAndStopMonitoring(ef)
 	}
 
@@ -1283,7 +1286,7 @@ func copyEngineFrontendNvmeTCPPaths(paths []longhorn.EngineFrontendNvmeTCPPath) 
 
 func getEngineFrontendTargetFromPaths(activePath string, targetPort int32, paths []longhorn.EngineFrontendNvmeTCPPath) (string, int, bool) {
 	for _, path := range paths {
-		if fmt.Sprintf("%s:%d", path.TargetIP, path.TargetPort) == activePath && path.TargetIP != "" && path.TargetPort != 0 {
+		if activePath != "" && util.BuildTargetAddress(path.TargetIP, path.TargetPort) == activePath {
 			return path.TargetIP, path.TargetPort, true
 		}
 	}

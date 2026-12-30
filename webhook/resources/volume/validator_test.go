@@ -229,6 +229,172 @@ func TestValidateVolumeAntiAffinity(t *testing.T) {
 	assert.NoError(t, validateShardedConstraints(ec))
 }
 
+func TestValidateEndpointNetwork(t *testing.T) {
+	testCases := []struct {
+		name            string
+		endpointNetwork string
+		accessMode      longhorn.AccessMode
+		migratable      bool
+		expectedError   string
+	}{
+		{
+			name:       "no endpoint network on an RWO volume",
+			accessMode: longhorn.AccessModeReadWriteOnce,
+		},
+		{
+			name:       "no endpoint network on a migratable volume",
+			accessMode: longhorn.AccessModeReadWriteMany,
+			migratable: true,
+		},
+		{
+			name:            "endpoint network on a regular RWX volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+		},
+		{
+			name:            "endpoint network without a namespace",
+			endpointNetwork: "rwx-net",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "<NAMESPACE>/<NETWORK-ATTACHMENT-DEFINITION>",
+		},
+		{
+			name:            "endpoint network with an empty namespace",
+			endpointNetwork: "/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid namespace",
+		},
+		{
+			name:            "endpoint network with an invalid namespace",
+			endpointNetwork: "Kube System/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid namespace",
+		},
+		{
+			name:            "endpoint network with an empty name",
+			endpointNetwork: "kube-system/",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid network attachment definition name",
+		},
+		{
+			name:            "endpoint network with an invalid name",
+			endpointNetwork: "kube-system/rwx net a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			expectedError:   "invalid network attachment definition name",
+		},
+		{
+			name:            "endpoint network on an RWO volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteOnce,
+			expectedError:   "only supported in ReadWriteMany",
+		},
+		{
+			name:            "endpoint network on an RWOP volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteOncePod,
+			expectedError:   "only supported in ReadWriteMany",
+		},
+		{
+			name:            "endpoint network on a migratable volume",
+			endpointNetwork: "kube-system/rwx-net-a",
+			accessMode:      longhorn.AccessModeReadWriteMany,
+			migratable:      true,
+			expectedError:   "not supported for migratable volumes",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateEndpointNetwork(&longhorn.Volume{
+				Spec: longhorn.VolumeSpec{
+					EndpointNetwork: tc.endpointNetwork,
+					AccessMode:      tc.accessMode,
+					Migratable:      tc.migratable,
+				},
+			})
+			if tc.expectedError == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.expectedError)
+		})
+	}
+}
+
+// newEndpointNetworkTestVolume returns an RWX volume that passes the checks in
+// Update up to the endpoint network checks.
+func newEndpointNetworkTestVolume(endpointNetwork string) *longhorn.Volume {
+	return &longhorn.Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-vol", Namespace: linkedCloneTestNamespace},
+		Spec: longhorn.VolumeSpec{
+			Size:                        1 << 30,
+			NumberOfReplicas:            1,
+			AccessMode:                  longhorn.AccessModeReadWriteMany,
+			DataEngine:                  longhorn.DataEngineTypeV1,
+			DataLocality:                longhorn.DataLocalityDisabled,
+			ReplicaAutoBalance:          longhorn.ReplicaAutoBalanceIgnored,
+			UnmapMarkSnapChainRemoved:   longhorn.UnmapMarkSnapChainRemovedIgnored,
+			ReplicaSoftAntiAffinity:     longhorn.ReplicaSoftAntiAffinityDefault,
+			ReplicaZoneSoftAntiAffinity: longhorn.ReplicaZoneSoftAntiAffinityDefault,
+			ReplicaDiskSoftAntiAffinity: longhorn.ReplicaDiskSoftAntiAffinityDefault,
+			OfflineRebuilding:           longhorn.VolumeOfflineRebuildingIgnored,
+			EndpointNetwork:             endpointNetwork,
+		},
+	}
+}
+
+func TestUpdateRejectsEndpointNetworkChange(t *testing.T) {
+	v := &volumeValidator{ds: newLinkedCloneTestDataStore(t, nil, nil)}
+	oldVolume := newEndpointNetworkTestVolume("kube-system/rwx-net-a")
+
+	// Update has later checks that this test does not set up. Without a change of
+	// the endpoint network, none of its errors is about the endpoint network.
+	if err := v.Update(nil, oldVolume, newEndpointNetworkTestVolume("kube-system/rwx-net-a")); err != nil {
+		assert.NotContains(t, err.Error(), "endpointNetwork")
+	}
+
+	for name, endpointNetwork := range map[string]string{
+		"changed": "kube-system/rwx-net-b",
+		"cleared": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := v.Update(nil, oldVolume, newEndpointNetworkTestVolume(endpointNetwork))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), ".spec.endpointNetwork")
+		})
+	}
+}
+
+func TestUpdateRechecksEndpointNetworkVolumeType(t *testing.T) {
+	v := &volumeValidator{ds: newLinkedCloneTestDataStore(t, nil, nil)}
+
+	t.Run("switched to RWO", func(t *testing.T) {
+		newVolume := newEndpointNetworkTestVolume("kube-system/rwx-net-a")
+		newVolume.Spec.AccessMode = longhorn.AccessModeReadWriteOnce
+		err := v.Update(nil, newEndpointNetworkTestVolume("kube-system/rwx-net-a"), newVolume)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "only supported in ReadWriteMany")
+	})
+
+	t.Run("made migratable", func(t *testing.T) {
+		newVolume := newEndpointNetworkTestVolume("kube-system/rwx-net-a")
+		newVolume.Spec.Migratable = true
+		err := v.Update(nil, newEndpointNetworkTestVolume("kube-system/rwx-net-a"), newVolume)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not supported for migratable volumes")
+	})
+
+	// The name is checked at creation only, so that an existing volume can still be
+	// updated and deleted if the name rules change.
+	t.Run("name that is rejected at creation", func(t *testing.T) {
+		const name = "Kube System/rwx-net-a"
+		require.Error(t, validateEndpointNetwork(newEndpointNetworkTestVolume(name)))
+		if err := v.Update(nil, newEndpointNetworkTestVolume(name), newEndpointNetworkTestVolume(name)); err != nil {
+			assert.NotContains(t, err.Error(), "endpointNetwork")
+		}
+	})
+}
+
 const linkedCloneTestNamespace = "longhorn-system"
 
 // newLinkedCloneTestDataStore returns a datastore whose volume and snapshot
@@ -624,6 +790,129 @@ func TestValidateLocalVolume(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("validateLocalVolume() error = %v, wantErr %v", err, tc.wantErr)
 			}
+		})
+	}
+}
+
+func TestValidateVolumeNameWithoutReplicaName(t *testing.T) {
+	testCases := map[string]struct {
+		name       string
+		dataEngine longhorn.DataEngineType
+		wantErr    bool
+	}{
+		"v2 dynamically provisioned":         {"pvc-0b7c5c0e-4a43-4c41-9b0b-3f0f7f9d3a11", longhorn.DataEngineTypeV2, false},
+		"v2 plain name":                      {"vol", longhorn.DataEngineTypeV2, false},
+		"v2 engine-like name":                {"vol-e-0", longhorn.DataEngineTypeV2, false},
+		"v2 non-hexadecimal ID":              {"vol-r-database", longhorn.DataEngineTypeV2, false},
+		"v2 longer ID":                       {"vol-r-111111112", longhorn.DataEngineTypeV2, false},
+		"v2 replica name":                    {"vol-r-1a2b3c4d", longhorn.DataEngineTypeV2, true},
+		"v2 replica name with a suffix":      {"vol-r-1a2b3c4d-copy", longhorn.DataEngineTypeV2, true},
+		"v2 replica name with a snap suffix": {"vol-r-1a2b3c4d-snap-foo", longhorn.DataEngineTypeV2, true},
+		"v2 generated replica name":          {types.GenerateReplicaNameForVolume("vol"), longhorn.DataEngineTypeV2, true},
+		"v1 replica name with a suffix":      {"vol-r-1a2b3c4d-copy", longhorn.DataEngineTypeV1, false},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			volume := &longhorn.Volume{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name},
+				Spec:       longhorn.VolumeSpec{DataEngine: tc.dataEngine},
+			}
+			err := validateVolumeNameWithoutReplicaName(volume)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateVolumeNameWithoutReplicaName(%q) error = %v, wantErr %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// The name is checked at creation only, so that an existing volume with such a name can still be updated.
+func TestReplicaNameInVolumeNameIsRejectedAtCreationOnly(t *testing.T) {
+	v := &volumeValidator{ds: newLinkedCloneTestDataStore(t, nil, nil)}
+	volume := newEndpointNetworkTestVolume("")
+	volume.Name = "vol-r-1a2b3c4d-copy"
+	volume.Spec.DataEngine = longhorn.DataEngineTypeV2
+	volume.Spec.UnmapMarkSnapChainRemoved = longhorn.UnmapMarkSnapChainRemovedDisabled
+	volume.Spec.BackupBlockSize = types.BackupBlockSize2Mi
+	volume.Spec.SnapshotMaxCount = types.MaxSnapshotNum
+	volume.Spec.BackupTargetName = types.DefaultBackupTargetName
+
+	err := v.Create(nil, volume)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot contain a replica name")
+
+	require.NoError(t, v.Update(nil, volume, volume.DeepCopy()))
+}
+
+// TestValidateEncryptedVolMigrationEngineImage covers the CLI API version check that starts a migration of an encrypted volume.
+// The check is about the engine image of a V1 volume. A V2 volume has no engine image, so it must not be rejected for it,
+// with or without the label of the extended LUKS2 header (longhorn/longhorn#14812).
+// The datastore is nil: a V2 volume must return before it reads anything.
+func TestValidateEncryptedVolMigrationEngineImage(t *testing.T) {
+	vol := func(dataEngine longhorn.DataEngineType, encrypted bool, migrationNodeID string) *longhorn.Volume {
+		return &longhorn.Volume{
+			Spec: longhorn.VolumeSpec{
+				DataEngine:      dataEngine,
+				Encrypted:       encrypted,
+				MigrationNodeID: migrationNodeID,
+			},
+		}
+	}
+	withLuksLabel := func(v *longhorn.Volume) *longhorn.Volume {
+		v.Labels = map[string]string{types.LonghornLabelV2EncryptedVolumeWithLuksHeader: longhorn.TrueValue}
+		return v
+	}
+
+	testCases := []struct {
+		name     string
+		oldVol   *longhorn.Volume
+		newVol   *longhorn.Volume
+		errMatch string
+	}{
+		{
+			name:   "v2 encrypted volume can start a migration",
+			oldVol: withLuksLabel(vol(longhorn.DataEngineTypeV2, true, "")),
+			newVol: withLuksLabel(vol(longhorn.DataEngineTypeV2, true, "node-2")),
+		},
+		{
+			name:   "v2 encrypted volume created before the luks header label can start a migration",
+			oldVol: vol(longhorn.DataEngineTypeV2, true, ""),
+			newVol: vol(longhorn.DataEngineTypeV2, true, "node-2"),
+		},
+		{
+			name:     "v1 encrypted volume without an engine image is still checked",
+			oldVol:   vol(longhorn.DataEngineTypeV1, true, ""),
+			newVol:   vol(longhorn.DataEngineTypeV1, true, "node-2"),
+			errMatch: "empty image name",
+		},
+		{
+			name:     "volume with an unset data engine is v1 and still checked",
+			oldVol:   vol("", true, ""),
+			newVol:   vol("", true, "node-2"),
+			errMatch: "empty image name",
+		},
+		{
+			name:   "v1 volume that is not encrypted is not checked",
+			oldVol: vol(longhorn.DataEngineTypeV1, false, ""),
+			newVol: vol(longhorn.DataEngineTypeV1, false, "node-2"),
+		},
+		{
+			name:   "v1 encrypted volume that is already migrating is not checked again",
+			oldVol: vol(longhorn.DataEngineTypeV1, true, "node-2"),
+			newVol: vol(longhorn.DataEngineTypeV1, true, "node-2"),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &volumeValidator{}
+			err := v.validateEncryptedVolMigrationEngineImage(tc.oldVol, tc.newVol)
+			if tc.errMatch == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.errMatch)
 		})
 	}
 }

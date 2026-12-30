@@ -120,7 +120,7 @@ func (b *backingImageMutator) Create(request *admission.Request, newObj runtime.
 			// If source backing image does not have checksum, it means the source is not ready yet.
 			// Reject the creation anyway because it won't be able to clone from that source backing image in the following operation.
 			if sourceBackingImage.Status.Checksum == "" {
-				return nil, errors.Wrapf(err, "failed to get checksum of source backing image %v", sourceBackingImageName)
+				return nil, errors.Errorf("source backing image %v is not ready yet: checksum is not available", sourceBackingImageName)
 			}
 			// Use the source backing image's checksum as truth
 			patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/checksum", "value": "%s"}`, sourceBackingImage.Status.Checksum))

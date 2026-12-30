@@ -6,9 +6,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -1048,15 +1052,14 @@ func (s *TestSuite) TestInterruptModeSettingRecreatesPodWithoutCPUIsolation(c *C
 
 		createDangerZoneSettingsForV2(c, lhClient, sIndexer)
 
-		if tc.interruptModeEnabled {
-			imSetting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Get(context.TODO(), string(types.SettingNameDataEngineInterruptModeEnabled), metav1.GetOptions{})
-			c.Assert(err, IsNil)
-			imSetting.Value = `{"v2":"true"}`
-			imSetting, err = lhClient.LonghornV1beta2().Settings(TestNamespace).Update(context.TODO(), imSetting, metav1.UpdateOptions{})
-			c.Assert(err, IsNil)
-			err = sIndexer.Update(imSetting)
-			c.Assert(err, IsNil)
-		}
+		// Set the value explicitly because the setting default is not polling mode.
+		imSetting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Get(context.TODO(), string(types.SettingNameDataEngineInterruptModeEnabled), metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		imSetting.Value = fmt.Sprintf(`{"v2":"%v"}`, tc.interruptModeEnabled)
+		imSetting, err = lhClient.LonghornV1beta2().Settings(TestNamespace).Update(context.TODO(), imSetting, metav1.UpdateOptions{})
+		c.Assert(err, IsNil)
+		err = sIndexer.Update(imSetting)
+		c.Assert(err, IsNil)
 
 		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
 		kubeNode.Status.Allocatable = corev1.ResourceList{
@@ -1192,6 +1195,15 @@ func (s *TestSuite) TestDedicatedMainCoreSettingRecreatesPod(c *C) {
 		setting, err = lhClient.LonghornV1beta2().Settings(TestNamespace).Update(context.TODO(), setting, metav1.UpdateOptions{})
 		c.Assert(err, IsNil)
 		err = sIndexer.Update(setting)
+		c.Assert(err, IsNil)
+
+		// The pod args below are for polling mode, but the setting default is interrupt mode.
+		imSetting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Get(context.TODO(), string(types.SettingNameDataEngineInterruptModeEnabled), metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		imSetting.Value = `{"v2":"false"}`
+		imSetting, err = lhClient.LonghornV1beta2().Settings(TestNamespace).Update(context.TODO(), imSetting, metav1.UpdateOptions{})
+		c.Assert(err, IsNil)
+		err = sIndexer.Update(imSetting)
 		c.Assert(err, IsNil)
 
 		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
@@ -1448,6 +1460,113 @@ func (s *TestSuite) TestHandleErrRetriesNotServingInstanceManager(c *C) {
 		} else {
 			c.Assert(imc.queue.NumRequeues(key), Equals, 0, Commentf(name))
 		}
+	}
+}
+
+func TestSyncInstanceManagerAPIVersion(t *testing.T) {
+	const oldVersion, newVersion = 8, 9
+	unavailable := errors.Wrap(status.Error(codes.Unavailable, "connection refused"), "failed to check client connection")
+
+	testCases := map[string]struct {
+		dataEngine   longhorn.DataEngineType
+		state        longhorn.InstanceManagerState
+		knownVersion int
+		versionErr   error
+
+		expectedQueried    bool
+		expectedVersion    int
+		expectedRequeued   bool
+		expectedNotServing bool
+	}{
+		"v2 container upgraded in place while running": {
+			dataEngine:      longhorn.DataEngineTypeV2,
+			state:           longhorn.InstanceManagerStateRunning,
+			knownVersion:    oldVersion,
+			expectedQueried: true,
+			expectedVersion: newVersion,
+		},
+		"v2 container restarting keeps the known versions without failing the sync": {
+			dataEngine:       longhorn.DataEngineTypeV2,
+			state:            longhorn.InstanceManagerStateRunning,
+			knownVersion:     oldVersion,
+			versionErr:       unavailable,
+			expectedQueried:  true,
+			expectedVersion:  oldVersion,
+			expectedRequeued: true,
+		},
+		"v2 permanent refresh failure is not retried": {
+			dataEngine:      longhorn.DataEngineTypeV2,
+			state:           longhorn.InstanceManagerStateRunning,
+			knownVersion:    oldVersion,
+			versionErr:      status.Error(codes.Unimplemented, "unknown service"),
+			expectedQueried: true,
+			expectedVersion: oldVersion,
+		},
+		"v2 unknown versions still fail the sync when not serving": {
+			dataEngine:         longhorn.DataEngineTypeV2,
+			state:              longhorn.InstanceManagerStateRunning,
+			versionErr:         unavailable,
+			expectedQueried:    true,
+			expectedNotServing: true,
+		},
+		"v2 unknown state is not queried": {
+			dataEngine:      longhorn.DataEngineTypeV2,
+			state:           longhorn.InstanceManagerStateUnknown,
+			knownVersion:    oldVersion,
+			expectedVersion: oldVersion,
+		},
+		"v1 known versions are not refreshed": {
+			dataEngine:      longhorn.DataEngineTypeV1,
+			state:           longhorn.InstanceManagerStateRunning,
+			knownVersion:    oldVersion,
+			expectedVersion: oldVersion,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			queue := &delayRecordingQueue{delayed: map[any]time.Duration{}}
+			queried := false
+			imc := &InstanceManagerController{
+				baseController: &baseController{logger: logrus.NewEntry(logrus.StandardLogger()), queue: queue},
+				versionUpdater: func(im *longhorn.InstanceManager) error {
+					queried = true
+					if tc.versionErr != nil {
+						return tc.versionErr
+					}
+					im.Status.APIVersion = newVersion
+					im.Status.ProxyAPIVersion = newVersion
+					return nil
+				},
+			}
+			im := &longhorn.InstanceManager{
+				ObjectMeta: metav1.ObjectMeta{Namespace: TestNamespace, Name: TestInstanceManagerName},
+				Spec:       longhorn.InstanceManagerSpec{DataEngine: tc.dataEngine},
+				Status: longhorn.InstanceManagerStatus{
+					CurrentState:    tc.state,
+					APIVersion:      tc.knownVersion,
+					ProxyAPIVersion: tc.knownVersion,
+				},
+			}
+
+			err := imc.syncInstanceManagerAPIVersion(im)
+
+			if tc.expectedNotServing {
+				require.True(t, errors.Is(err, errInstanceManagerNotServing))
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.expectedQueried, queried)
+			require.Equal(t, tc.expectedVersion, im.Status.APIVersion)
+			require.Equal(t, tc.expectedVersion, im.Status.ProxyAPIVersion)
+			if tc.expectedRequeued {
+				require.Equal(t, map[any]time.Duration{
+					TestNamespace + "/" + TestInstanceManagerName: instanceManagerVersionRefreshRetryInterval,
+				}, queue.delayed)
+			} else {
+				require.Empty(t, queue.delayed)
+			}
+		})
 	}
 }
 
@@ -2426,5 +2545,188 @@ func (s *TestSuite) TestHandlePodReplacesPodWithoutStorageNetworkDuringLiveUpgra
 			}
 		}
 		c.Assert(podDeleted, Equals, tc.expectPodDeleted, Commentf("test case: %v", name))
+	}
+}
+
+func newInstanceManagerIPFamilyOptionController(t *testing.T, family string) *InstanceManagerController {
+	t.Helper()
+	kubeClient := fake.NewSimpleClientset()
+	lhClient := lhfake.NewClientset()
+	extensionsClient := apiextensionsfake.NewSimpleClientset()
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+	ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+	require.NoError(t, ds.SettingInformer.GetStore().Add(newSetting(string(types.SettingNameDataPlaneIPFamily), family)))
+	require.NoError(t, ds.SettingInformer.GetStore().Add(newSetting(string(types.SettingNameV1DataEngine), "true")))
+	return &InstanceManagerController{
+		baseController:              &baseController{logger: logrus.New().WithField("test", "ip-family")},
+		namespace:                   TestNamespace,
+		kubeClient:                  kubeClient,
+		ds:                          ds,
+		instanceManagerMonitorMutex: &sync.Mutex{},
+		instanceManagerMonitorMap:   map[string]chan struct{}{},
+	}
+}
+
+func newInstanceManagerIPFamilyOptionPod(name string, family string) *corev1.Pod {
+	args := appendIPFamilyArgs([]string{"instance-manager", "--debug", "daemon"}, family)
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: TestNamespace}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "instance-manager", Args: args}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "2001:db8::10", PodIPs: []corev1.PodIP{{IP: "2001:db8::10"}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "instance-manager", Ready: true}}}}
+}
+
+func newIPFamilyConditionFixture(t *testing.T) (*InstanceManagerController, *longhorn.InstanceManager, *corev1.Pod) {
+	t.Helper()
+	imc := newInstanceManagerIPFamilyOptionController(t, types.DataPlaneIPFamilyIPv6)
+	for name := range types.GetDangerZoneSettings() {
+		if name == types.SettingNameDataPlaneIPFamily {
+			continue
+		}
+		definition, ok := types.GetSettingDefinition(name)
+		require.True(t, ok)
+		require.NoError(t, imc.ds.SettingInformer.GetStore().Update(newSetting(string(name), definition.Default)))
+	}
+	node := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	require.NoError(t, imc.ds.KubeNodeInformer.GetStore().Add(node))
+	require.NoError(t, imc.ds.NodeInformer.GetStore().Add(newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")))
+	im := &longhorn.InstanceManager{ObjectMeta: metav1.ObjectMeta{Name: TestInstanceManagerName, Namespace: TestNamespace}, Spec: longhorn.InstanceManagerSpec{NodeID: TestNode1, Image: TestInstanceManagerImage, DataEngine: longhorn.DataEngineTypeV1}, Status: longhorn.InstanceManagerStatus{CurrentState: longhorn.InstanceManagerStateRunning}}
+	require.NoError(t, imc.ds.InstanceManagerInformer.GetStore().Add(im))
+	tolerations, err := imc.ds.GetSettingTaintToleration()
+	require.NoError(t, err)
+	pod, err := imc.createInstanceManagerPodSpec(im, tolerations, "", nil, longhorn.DataEngineTypeV1)
+	require.NoError(t, err)
+	pod.Status = newInstanceManagerIPFamilyOptionPod(im.Name, types.DataPlaneIPFamilyIPv6).Status
+	require.NoError(t, imc.ds.PodInformer.GetStore().Add(pod))
+	_, err = imc.kubeClient.CoreV1().Pods(TestNamespace).Create(t.Context(), pod, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, imc.syncStatusWithPod(im))
+	synced, _, _, _, err := imc.areDangerZoneSettingsSyncedToIMPod(im)
+	require.NoError(t, err)
+	require.True(t, synced)
+	return imc, im, pod
+}
+
+func markIPFamilyConditionFixturePod(t *testing.T, imc *InstanceManagerController, pod *corev1.Pod) {
+	t.Helper()
+	imc.controllerID = TestNode1
+	imc.backoff = newBackoff(t.Context())
+	pod.UID = "ipv6-pod"
+	require.NoError(t, imc.ds.PodInformer.GetStore().Update(pod))
+	_, err := imc.kubeClient.CoreV1().Pods(TestNamespace).Update(t.Context(), pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
+func TestSyncStatusWithPod(t *testing.T) {
+	t.Run("selects the IP by family", func(t *testing.T) {
+		imc, im, pod := newIPFamilyConditionFixture(t)
+		pod.Status.PodIP = "192.0.2.20"
+		pod.Status.PodIPs = []corev1.PodIP{{IP: pod.Status.PodIP}, {IP: "2001:db8::10"}}
+		im.Status.IPFamily = types.DataPlaneIPFamilyIPv4
+		im.Status.IP = "192.0.2.10"
+		require.NoError(t, imc.syncStatusWithPod(im))
+		require.Equal(t, types.DataPlaneIPFamilyIPv6, im.Status.IPFamily)
+		require.Equal(t, "2001:db8::10", im.Status.IP)
+
+		pod.Status.PodIPs = []corev1.PodIP{{IP: pod.Status.PodIP}}
+		require.NoError(t, imc.syncStatusWithPod(im))
+		require.Equal(t, pod.Status.PodIP, im.Status.IP)
+	})
+	t.Run("refreshes the option while pending", func(t *testing.T) {
+		imc := newInstanceManagerIPFamilyOptionController(t, types.DataPlaneIPFamilyIPv6)
+		pod := newInstanceManagerIPFamilyOptionPod(TestInstanceManagerName, types.DataPlaneIPFamilyIPv6)
+		pod.Status.Phase = corev1.PodPending
+		require.NoError(t, imc.ds.PodInformer.GetStore().Add(pod))
+		oldFamily := types.DataPlaneIPFamilyIPv4
+		im := &longhorn.InstanceManager{ObjectMeta: metav1.ObjectMeta{Name: TestInstanceManagerName, Namespace: TestNamespace}, Status: longhorn.InstanceManagerStatus{CurrentState: longhorn.InstanceManagerStateStarting, IPFamily: oldFamily, IP: "192.0.2.10"}}
+		require.NoError(t, imc.syncStatusWithPod(im))
+		require.Equal(t, longhorn.InstanceManagerStateStarting, im.Status.CurrentState)
+		require.Equal(t, types.DataPlaneIPFamilyIPv6, im.Status.IPFamily)
+		require.Equal(t, "192.0.2.10", im.Status.IP)
+	})
+	t.Run("missing pod clears stale option", func(t *testing.T) {
+		imc := newInstanceManagerIPFamilyOptionController(t, types.DataPlaneIPFamilyIPv6)
+		im := &longhorn.InstanceManager{ObjectMeta: metav1.ObjectMeta{Name: TestInstanceManagerName, Namespace: TestNamespace}, Status: longhorn.InstanceManagerStatus{CurrentState: longhorn.InstanceManagerStateRunning, IPFamily: types.DataPlaneIPFamilyIPv4}}
+		require.NoError(t, imc.syncStatusWithPod(im))
+		require.Empty(t, im.Status.IPFamily)
+	})
+}
+
+func TestHandlePod(t *testing.T) {
+	t.Run("IP family mismatch reports setting not synced and recreates the pod", func(t *testing.T) {
+		imc, im, pod := newIPFamilyConditionFixture(t)
+		markIPFamilyConditionFixturePod(t, imc, pod)
+		require.NoError(t, imc.ds.SettingInformer.GetStore().Update(newSetting(string(types.SettingNameDataPlaneIPFamily), types.DataPlaneIPFamilyIPv4)))
+
+		require.NoError(t, imc.handlePod(im))
+		condition := types.GetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeSettingSynced)
+		require.Equal(t, longhorn.ConditionStatusFalse, condition.Status)
+		require.Equal(t, longhorn.InstanceManagerConditionReasonSettingNotSynced, condition.Reason)
+		require.Contains(t, condition.Message, string(types.SettingNameDataPlaneIPFamily))
+		recreatedPod, err := imc.kubeClient.CoreV1().Pods(TestNamespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NotEqual(t, pod.UID, recreatedPod.UID)
+		require.Equal(t, types.DataPlaneIPFamilyIPv4, getIPFamilyFromPod(recreatedPod, instanceManagerContainerName))
+	})
+	t.Run("IP family match reports setting synced and keeps the pod", func(t *testing.T) {
+		imc, im, pod := newIPFamilyConditionFixture(t)
+		markIPFamilyConditionFixturePod(t, imc, pod)
+
+		require.NoError(t, imc.handlePod(im))
+		condition := types.GetCondition(im.Status.Conditions, longhorn.InstanceManagerConditionTypeSettingSynced)
+		require.Equal(t, longhorn.ConditionStatusTrue, condition.Status)
+		keptPod, err := imc.kubeClient.CoreV1().Pods(TestNamespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, pod.UID, keptPod.UID)
+	})
+}
+
+func TestIsSettingDataPlaneIPFamilySynced(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		setting    string
+		podArgs    []string
+		dataEngine longhorn.DataEngineType
+		expected   bool
+	}{
+		{name: "local pod without family and ipv6 setting", setting: "ipv6", podArgs: []string{"daemon", "--local-data-engine-enabled"}, dataEngine: longhorn.DataEngineTypeLocal, expected: true},
+		{name: "pod without family and ipv4 setting", setting: "ipv4", podArgs: []string{"daemon"}, expected: false},
+		{name: "pod without family and default setting", setting: types.DataPlaneIPFamilyDefault, podArgs: []string{"daemon"}, expected: true},
+		{name: "ipv6 pod and default setting", setting: types.DataPlaneIPFamilyDefault, podArgs: []string{"daemon", "--ip-family", "ipv6"}, expected: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imc := newInstanceManagerIPFamilyOptionController(t, tc.setting)
+			im := &longhorn.InstanceManager{ObjectMeta: metav1.ObjectMeta{Name: TestInstanceManagerName, Namespace: TestNamespace}, Spec: longhorn.InstanceManagerSpec{DataEngine: tc.dataEngine}}
+			pod := newInstanceManagerIPFamilyOptionPod(im.Name, "")
+			pod.Spec.Containers[0].Args = tc.podArgs
+			setting := newSetting(string(types.SettingNameDataPlaneIPFamily), tc.setting)
+			require.Equal(t, tc.expected, imc.isSettingDataPlaneIPFamilySynced(setting, im, pod))
+		})
+	}
+}
+
+func TestCreateInstanceManagerPodSpec(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		dataEngine    longhorn.DataEngineType
+		wantFamily    string
+		wantLocalFlag bool
+	}{
+		{name: "v1 pod gets the ipv6 family", dataEngine: longhorn.DataEngineTypeV1, wantFamily: types.DataPlaneIPFamilyIPv6, wantLocalFlag: false},
+		{name: "v2 pod gets the ipv6 family", dataEngine: longhorn.DataEngineTypeV2, wantFamily: types.DataPlaneIPFamilyIPv6, wantLocalFlag: false},
+		{name: "local pod gets no family with the ipv6 setting", dataEngine: longhorn.DataEngineTypeLocal, wantFamily: "", wantLocalFlag: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imc, im, _ := newIPFamilyConditionFixture(t)
+			require.NoError(t, imc.ds.SettingInformer.GetStore().Update(newSetting(string(types.SettingNameLocalDataEngine), "true")))
+			require.NoError(t, imc.ds.SettingInformer.GetStore().Update(newSetting(string(types.SettingNameV2DataEngine), "true")))
+			im = im.DeepCopy()
+			im.Spec.DataEngine = tc.dataEngine
+			require.NoError(t, imc.ds.InstanceManagerInformer.GetStore().Update(im.DeepCopy()))
+			tolerations, err := imc.ds.GetSettingTaintToleration()
+			require.NoError(t, err)
+
+			pod, err := imc.createInstanceManagerPodSpec(im, tolerations, "", nil, tc.dataEngine)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantFamily, getIPFamilyFromPod(pod, instanceManagerContainerName))
+			require.Equal(t, tc.wantLocalFlag, slices.Contains(pod.Spec.Containers[0].Args, "--local-data-engine-enabled"))
+		})
 	}
 }

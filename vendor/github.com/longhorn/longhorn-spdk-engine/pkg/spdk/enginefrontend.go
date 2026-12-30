@@ -474,6 +474,16 @@ func (ef *EngineFrontend) syncCurrentNVMeTCPPathLocked() {
 	ef.upsertNVMeTCPPathLocked(ef.NvmeTcpFrontend.TargetIP, ef.NvmeTcpFrontend.TargetPort,
 		ef.EngineName, ef.NvmeTcpFrontend.Nqn, ef.NvmeTcpFrontend.Nguid, NvmeTCPANAStateOptimized)
 	ef.promoteNVMeTCPPathLocked(address)
+
+	// Keep only the current path. The old engine is normally deleted after the
+	// switchover. If the switchover is reverted, switching back adds its path
+	// again. Without this, superseded paths accumulate in the status and the
+	// persisted record, and PreferredPath keeps pointing to an old target.
+	for existingAddress := range ef.NvmeTCPPathMap {
+		if existingAddress != address {
+			ef.removeNVMeTCPPathLocked(existingAddress)
+		}
+	}
 }
 
 func (ef *EngineFrontend) setRemoteEngineTargetANAState(targetIP, engineName string, anaState NvmeTCPANAState) error {
