@@ -1451,9 +1451,10 @@ var (
 	}
 	SettingDefinitionDataPlaneIPFamily = SettingDefinition{
 		DisplayName: "Data Plane IP Family",
-		Description: "Selects the IP family that the Longhorn data plane uses. \n\n" +
-			"  - Empty (default): Keep the current address selection. \n\n" +
-			"  - **ipv4** or **ipv6**: Use only addresses of that family, without falling back to the other one. \n\n" +
+		Description: "Selects the IP family that the Longhorn data plane uses: the V1 and V2 Data Engines and the internal Backing Image transfers. \n\n" +
+			"  - Empty (default): Longhorn does not select an IP family, as in earlier releases. Each component uses the primary IP of its pod, which is the first address in the pod IP list of Kubernetes (status.podIPs). If a storage network is configured, the data traffic uses the address of the pod on the storage network. On a dual-stack cluster, the family thus depends on the configuration of the cluster and of the storage network. \n\n" +
+			"  - **ipv4**: Use only IPv4 addresses, without falling back to IPv6. \n\n" +
+			"  - **ipv6**: Use only IPv6 addresses, without falling back to IPv4. \n\n" +
 			"WARNING: \n\n" +
 			"  - All volumes must be detached before changing this setting. Longhorn will recreate the Instance Manager and Backing Image Manager pods to apply it. Running Backing Image Data Source pods keep their family until they finish. \n\n" +
 			"  - The setting does not apply to the local data engine. \n\n" +
