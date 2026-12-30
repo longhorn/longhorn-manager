@@ -2506,6 +2506,9 @@ func ValidateSetting(name, value string) (err error) {
 		err = validateSettingBool(definition, value)
 	case SettingTypeInt:
 		err = validateSettingInt(definition, value)
+		if err == nil && SettingName(name) == SettingNameDefaultReplicaCount {
+			err = validateLocalDefaultReplicaCount(definition, value)
+		}
 	case SettingTypeFloat:
 		err = validateSettingFloat(definition, value)
 	case SettingTypeString:
@@ -2513,6 +2516,23 @@ func ValidateSetting(name, value string) (err error) {
 	}
 
 	return err
+}
+
+// validateLocalDefaultReplicaCount rejects a default replica count other than
+// one for the local data engine, whose volumes always have exactly one replica.
+func validateLocalDefaultReplicaCount(definition SettingDefinition, value string) error {
+	value, err := PrepareSettingValue(SettingNameDefaultReplicaCount, value)
+	if err != nil {
+		return err
+	}
+	values, err := ParseDataEngineSpecificSetting(definition, value)
+	if err != nil {
+		return err
+	}
+	if count := values[longhorn.DataEngineTypeLocal]; count != int64(1) {
+		return fmt.Errorf("value %v for data engine %v must be 1", count, longhorn.DataEngineTypeLocal)
+	}
+	return nil
 }
 
 // isValidChoice checks if the passed value is part of the choices array,

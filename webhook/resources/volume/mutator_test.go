@@ -209,13 +209,11 @@ func TestMutateStandbyVolumeBackupBlockSize(t *testing.T) {
 }
 
 // TestMutateVolumeDefaultReplicaCount checks that a local volume always
-// defaults to one replica. The default-replica-count setting may carry a
-// higher value, e.g. a plain "3" that expands to every data engine; stamping
-// it onto a local volume would make the validator reject what the mutator
-// produced, so no local volume could be created without an explicit count.
+// defaults to one replica. A default-replica-count setting stored before the
+// local value was pinned to 1 may carry a higher value; stamping it onto a
+// local volume would make the validator reject what the mutator produced, so no
+// local volume could be created without an explicit count.
 func TestMutateVolumeDefaultReplicaCount(t *testing.T) {
-	// A user-set plain "3" is canonicalized onto every data engine key before
-	// it is stored, the local key included.
 	replicaCountSetting := &longhorn.Setting{
 		ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameDefaultReplicaCount), Namespace: mutatorTestNamespace},
 		Value:      `{"v1":"3","v2":"3","local":"3"}`,

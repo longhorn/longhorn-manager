@@ -1676,10 +1676,38 @@ func CreateCniAnnotationFromSetting(setting *longhorn.Setting, interfaceName str
 // PrepareSettingValue converts legacy single values that cannot be broadcast
 // to every data engine. Call it before GetSettingValidValue.
 func PrepareSettingValue(name SettingName, value string) (string, error) {
-	if name == SettingNameDefaultDataPath {
+	switch name {
+	case SettingNameDefaultDataPath:
 		return ConvertDefaultDataPathSingleValue(value)
+	case SettingNameDefaultReplicaCount:
+		return convertDefaultReplicaCountSingleValue(value)
 	}
 	return value, nil
+}
+
+// convertDefaultReplicaCountSingleValue applies a plain count to the v1 and v2
+// data engines only, since local volumes always have exactly one replica. JSON
+// values are returned as is.
+func convertDefaultReplicaCountSingleValue(value string) (string, error) {
+	count := strings.TrimSpace(value)
+	if IsJSONFormat(count) {
+		return count, nil
+	}
+
+	if _, err := strconv.ParseInt(count, 10, 64); err != nil {
+		return "", errors.Wrapf(err, "failed to parse default replica count %q", value)
+	}
+
+	jsonBytes, err := json.Marshal(map[longhorn.DataEngineType]string{
+		longhorn.DataEngineTypeV1:    count,
+		longhorn.DataEngineTypeV2:    count,
+		longhorn.DataEngineTypeLocal: "1",
+	})
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to marshal default replica count %v", value)
+	}
+
+	return string(jsonBytes), nil
 }
 
 // ConvertDefaultDataPathSingleValue converts a pre-data-engine-specific
