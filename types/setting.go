@@ -1451,12 +1451,11 @@ var (
 	}
 	SettingDefinitionDataPlaneIPFamily = SettingDefinition{
 		DisplayName: "Data Plane IP Family",
-		Description: "Selects the IP family that the Longhorn data plane uses: the V1 and V2 Data Engines and the internal Backing Image transfers. \n\n" +
-			"  - Empty (default): Longhorn does not select an IP family, as in earlier releases. Each component uses the primary IP of its pod, which is the first address in the pod IP list of Kubernetes (status.podIPs). If a storage network is configured, the data traffic uses the address of the pod on the storage network. On a dual-stack cluster, the family thus depends on the configuration of the cluster and of the storage network. \n\n" +
-			"  - **ipv4**: Use only IPv4 addresses, without falling back to IPv6. \n\n" +
-			"  - **ipv6**: Use only IPv6 addresses, without falling back to IPv4. \n\n" +
+		Description: "Selects the IP family used by Longhorn components for data engine and internal data transfer communications. \n\n" +
+			"  - Empty (default): Longhorn does not explicitly select an IP family, preserving the behavior of earlier releases. Each component uses its pod's primary IP, or its IP on the storage network if a storage network is configured. On a dual-stack cluster, the IP family depends on the primary IP selected for each pod based on the cluster and storage network configurations. \n\n" +
+			"  - **ipv4** or **ipv6**: Longhorn uses only addresses of the specified family and does not fall back to the other family. \n\n" +
 			"WARNING: \n\n" +
-			"  - All volumes must be detached before changing this setting. Longhorn will recreate the Instance Manager and Backing Image Manager pods to apply it. Running Backing Image Data Source pods keep their family until they finish. \n\n" +
+			"  - All volumes must be detached before changing this setting. Longhorn will recreate the Instance Manager and Backing Image Manager pods to apply it. \n\n" +
 			"  - The setting does not apply to the local data engine. \n\n" +
 			"  - The pod network and the storage network, if configured, must both provide the selected family. Otherwise, the data plane may not work.",
 		Category: SettingCategoryDangerZone,
