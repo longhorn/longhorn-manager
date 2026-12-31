@@ -320,6 +320,15 @@ func (knc *KubernetesNodeController) syncDefaultDisks(node *longhorn.Node) (err 
 		return nil
 	}
 
+	if types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels) {
+		for name, disk := range disks {
+			if disk.Type == longhorn.DiskTypeBlock {
+				knc.logger.Warnf("Skipping default block disk %v on node %v because the node is v2 initiator-only", name, node.Name)
+				delete(disks, name)
+			}
+		}
+	}
+
 	if len(disks) == 0 {
 		return nil
 	}

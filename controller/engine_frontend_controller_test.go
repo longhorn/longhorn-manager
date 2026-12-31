@@ -1022,3 +1022,94 @@ func (s *TestSuite) TestRecordEngineFrontendSwitchoverFailureEvent(c *C) {
 		}
 	}
 }
+
+func (s *TestSuite) TestSyncEngineFrontendKeepsTargetStatusWhileAwaitingInitiatorOnlyInstanceManager(c *C) {
+	datastore.SkipListerCheck = true
+
+	kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+	lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+	extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+	informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+
+	efc, err := newTestEngineFrontendController(lhClient, kubeClient, extensionsClient, informerFactories, TestOwnerID1)
+	c.Assert(err, IsNil)
+
+	lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+	for _, setting := range []*longhorn.Setting{
+		newSetting(string(types.SettingNameDefaultEngineImage), TestEngineImage),
+		newSetting(string(types.SettingNameV2DataEngine), "true"),
+	} {
+		created, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Create(context.TODO(), setting, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.Settings().Informer().GetIndexer().Add(created), IsNil)
+	}
+	c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(newNode(TestOwnerID1, TestNamespace, true, longhorn.ConditionStatusTrue, "")), IsNil)
+
+	volume := newVolume(TestVolumeName, 1)
+	volume.Spec.DataEngine = longhorn.DataEngineTypeV2
+	volume.Status.CurrentImage = TestEngineImage
+	volume.Status.SwitchoverState = longhorn.VolumeSwitchoverStateSwitchingOver
+	createdVolume, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), volume, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(lhInformers.Volumes().Informer().GetIndexer().Add(createdVolume), IsNil)
+
+	kubeNode := newKubernetesNode(TestOwnerID1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+	createdKubeNode, err := kubeClient.CoreV1().Nodes().Create(context.TODO(), kubeNode, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(createdKubeNode), IsNil)
+
+	im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateError, TestOwnerID1, TestOwnerID1, TestIP1,
+		nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+	im.Spec.DataEngineSpec.V2.InitiatorOnly = true
+	im.Status.DataEngineStatus.V2.InitiatorOnly = true
+	createdIM, err := lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Create(context.TODO(), im, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(lhInformers.InstanceManagers().Informer().GetIndexer().Add(createdIM), IsNil)
+
+	ef := &longhorn.EngineFrontend{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-engine-frontend", Namespace: TestNamespace},
+		Spec: longhorn.EngineFrontendSpec{
+			InstanceSpec: longhorn.InstanceSpec{
+				VolumeName:  volume.Name,
+				VolumeSize:  volume.Spec.Size,
+				NodeID:      TestOwnerID1,
+				Image:       TestEngineImage,
+				DesireState: longhorn.InstanceStateRunning,
+				DataEngine:  longhorn.DataEngineTypeV2,
+			},
+			EngineName: "test-engine-2",
+			TargetIP:   TestIP2,
+			TargetPort: TestPort1,
+		},
+		Status: longhorn.EngineFrontendStatus{
+			InstanceStatus: longhorn.InstanceStatus{
+				OwnerID:             TestOwnerID1,
+				InstanceManagerName: TestInstanceManagerName,
+				CurrentState:        longhorn.InstanceStateRunning,
+				Started:             true,
+			},
+			TargetIP:        TestIP1,
+			TargetPort:      TestPort1,
+			SwitchoverPhase: longhorn.EngineFrontendSwitchoverPhasePreparing,
+			Endpoint:        "/dev/longhorn/" + volume.Name,
+			CurrentSize:     volume.Spec.Size,
+		},
+	}
+	createdEF, err := lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Create(context.TODO(), ef, metav1.CreateOptions{})
+	c.Assert(err, IsNil)
+	efIndexer := lhInformers.EngineFrontends().Informer().GetIndexer()
+	c.Assert(efIndexer.Add(createdEF), IsNil)
+	efc.engineFrontendMonitorMap[ef.Name] = make(chan struct{})
+
+	for i := 0; i < 2; i++ {
+		_ = efc.syncEngineFrontend(TestNamespace + "/" + ef.Name)
+		got, err := lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Get(context.TODO(), ef.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(efIndexer.Update(got), IsNil)
+	}
+	got, err := lhClient.LonghornV1beta2().EngineFrontends(TestNamespace).Get(context.TODO(), ef.Name, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(got.Status.TargetIP, Equals, TestIP1)
+	c.Assert(got.Status.SwitchoverPhase, Equals, longhorn.EngineFrontendSwitchoverPhasePreparing)
+	c.Assert(got.Status.Endpoint, Equals, "/dev/longhorn/"+volume.Name)
+}

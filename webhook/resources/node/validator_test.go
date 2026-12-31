@@ -437,3 +437,119 @@ func newNodeValidatorUpdate() (*longhorn.Node, *longhorn.Node) {
 	}
 	return oldNode, oldNode.DeepCopy()
 }
+
+func TestNodeValidatorBlockDiskOnInitiatorOnlyNode(t *testing.T) {
+	blockDisk := longhorn.DiskSpec{Path: "/dev/nvme1n1", Type: longhorn.DiskTypeBlock, AllowScheduling: true}
+	filesystemDisk := longhorn.DiskSpec{Path: "/var/lib/longhorn/disk2", Type: longhorn.DiskTypeFilesystem, AllowScheduling: true}
+
+	testCases := []struct {
+		name             string
+		initiatorOnly    bool
+		create           bool
+		mutate           func(*longhorn.Node, *longhorn.Node)
+		expectedErrorMsg string
+	}{
+		{
+			name: "create with block disk on initiator-only node is rejected", initiatorOnly: true, create: true,
+			mutate:           func(_, newNode *longhorn.Node) { newNode.Spec.Disks["disk-2"] = blockDisk },
+			expectedErrorMsg: "v2 initiator-only",
+		},
+		{
+			name: "create with block disk on full node is allowed", create: true,
+			mutate: func(_, newNode *longhorn.Node) { newNode.Spec.Disks["disk-2"] = blockDisk },
+		},
+		{
+			name: "adding block disk to initiator-only node is rejected", initiatorOnly: true,
+			mutate:           func(_, newNode *longhorn.Node) { newNode.Spec.Disks["disk-2"] = blockDisk },
+			expectedErrorMsg: "v2 initiator-only",
+		},
+		{
+			name: "adding filesystem disk to initiator-only node is allowed", initiatorOnly: true,
+			mutate: func(_, newNode *longhorn.Node) { newNode.Spec.Disks["disk-2"] = filesystemDisk },
+		},
+		{
+			name: "unchanged block disk on initiator-only node is allowed", initiatorOnly: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				oldNode.Spec.Disks["disk-2"] = blockDisk
+				newNode.Spec.Disks["disk-2"] = blockDisk
+				newNode.Spec.Tags = []string{"changed"}
+			},
+		},
+		{
+			name: "disabling scheduling of a block disk left on initiator-only node is allowed", initiatorOnly: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				oldNode.Spec.Disks["disk-2"] = blockDisk
+				disabled := blockDisk
+				disabled.AllowScheduling = false
+				newNode.Spec.Disks["disk-2"] = disabled
+			},
+		},
+		{
+			name: "removing a block disk left on initiator-only node is allowed", initiatorOnly: true,
+			mutate: func(oldNode, _ *longhorn.Node) {
+				disabled := blockDisk
+				disabled.AllowScheduling = false
+				oldNode.Spec.Disks["disk-2"] = disabled
+				oldNode.Status.DiskStatus["disk-2"] = &longhorn.DiskStatus{}
+			},
+		},
+		{
+			name: "enabling scheduling of a block disk left on initiator-only node is rejected", initiatorOnly: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				disabled := blockDisk
+				disabled.AllowScheduling = false
+				oldNode.Spec.Disks["disk-2"] = disabled
+				newNode.Spec.Disks["disk-2"] = blockDisk
+			},
+			expectedErrorMsg: "v2 initiator-only",
+		},
+		{
+			name: "changing a filesystem disk to a block disk on initiator-only node is rejected", initiatorOnly: true,
+			mutate: func(oldNode, newNode *longhorn.Node) {
+				oldNode.Spec.Disks["disk-2"] = filesystemDisk
+				newNode.Spec.Disks["disk-2"] = blockDisk
+			},
+			expectedErrorMsg: "v2 initiator-only",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			validator := newNodeValidatorForTest(kubefake.NewSimpleClientset())
+			require.NoError(t, validator.ds.SettingInformer.GetStore().Add(&longhorn.Setting{
+				ObjectMeta: metav1.ObjectMeta{Name: string(types.SettingNameV2DataEngine), Namespace: nodeValidatorTestNamespace},
+				Value:      "true",
+			}))
+			kubeNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeValidatorTestName}}
+			if tc.initiatorOnly {
+				kubeNode.Labels = map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
+			}
+			require.NoError(t, validator.ds.KubeNodeInformer.GetStore().Add(kubeNode))
+
+			oldNode, newNode := newNodeValidatorUpdate()
+			oldNode.Status.DiskStatus["disk-1"] = &longhorn.DiskStatus{}
+			newNode.Status.DiskStatus["disk-1"] = &longhorn.DiskStatus{}
+			tc.mutate(oldNode, newNode)
+			for _, node := range []*longhorn.Node{oldNode, newNode} {
+				for name := range node.Spec.Disks {
+					if _, ok := node.Status.DiskStatus[name]; !ok {
+						node.Status.DiskStatus[name] = &longhorn.DiskStatus{}
+					}
+				}
+			}
+
+			var err error
+			if tc.create {
+				err = validator.Create(nil, newNode)
+			} else {
+				err = validator.Update(nil, oldNode, newNode)
+			}
+			if tc.expectedErrorMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.expectedErrorMsg)
+		})
+	}
+}

@@ -55,6 +55,9 @@ const (
 
 const (
 	InstanceConditionTypeInstanceCreation = "InstanceCreation"
+	// InstanceConditionTypeWaitingForInstanceManager is true on an engine frontend left unknown while
+	// its initiator-only instance manager is away.
+	InstanceConditionTypeWaitingForInstanceManager = "WaitingForInstanceManager"
 )
 
 const (
@@ -198,6 +201,13 @@ type V2DataEngineSpec struct {
 	// +optional
 	// +kubebuilder:validation:Enum="";"true";"false"
 	CPUIsolationEnabled string `json:"cpuIsolationEnabled"`
+
+	// InitiatorOnly runs the instance manager as the v2 initiator of an initiator-only node: its
+	// engine frontends connect to engines on other nodes from the host network namespace.
+	// The node controller sets it from the node label node.longhorn.io/v2-data-engine-initiator-only
+	// while the instance manager has no instance, and the instance manager pod is then recreated.
+	// +optional
+	InitiatorOnly bool `json:"initiatorOnly"`
 }
 
 type DataEngineSpec struct {
@@ -231,6 +241,11 @@ type V2DataEngineStatus struct {
 	// +optional
 	// +kubebuilder:validation:Enum="";"true";"false"
 	InterruptModeEnabled string `json:"interruptModeEnabled"`
+
+	// InitiatorOnly is the mode the instance manager pod runs in. It differs from
+	// spec.dataEngineSpec.v2.initiatorOnly until the pod is recreated.
+	// +optional
+	InitiatorOnly bool `json:"initiatorOnly"`
 }
 
 type DataEngineStatus struct {

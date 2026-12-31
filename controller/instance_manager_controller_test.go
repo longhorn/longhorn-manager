@@ -60,9 +60,10 @@ type InstanceManagerTestCase struct {
 
 func (s *TestSuite) TestGetLivenessProbeCommand(c *C) {
 	testCases := map[string]struct {
-		dataEngine longhorn.DataEngineType
-		timeout    int64
-		expected   string
+		dataEngine    longhorn.DataEngineType
+		initiatorOnly bool
+		timeout       int64
+		expected      string
 	}{
 		"v1 uses the default instance-manager liveness probe script with timeout": {
 			dataEngine: longhorn.DataEngineTypeV1,
@@ -84,10 +85,16 @@ func (s *TestSuite) TestGetLivenessProbeCommand(c *C) {
 			timeout:    15,
 			expected:   livenessProbeScript + " --timeout 15 --data-engine v2",
 		},
+		"v2 initiator-only skips the spdk_tgt check": {
+			dataEngine:    longhorn.DataEngineTypeV2,
+			initiatorOnly: true,
+			timeout:       15,
+			expected:      livenessProbeScript + " --timeout 15 --data-engine v2 --initiator-only",
+		},
 	}
 
 	for name, tc := range testCases {
-		c.Assert(getLivenessProbeCommand(tc.dataEngine, tc.timeout), Equals, tc.expected, Commentf("test case: %s", name))
+		c.Assert(getLivenessProbeCommand(tc.dataEngine, tc.initiatorOnly, tc.timeout), Equals, tc.expected, Commentf("test case: %s", name))
 	}
 }
 
@@ -1301,6 +1308,183 @@ func (s *TestSuite) TestDedicatedMainCoreSettingSyncedForNonV2(c *C) {
 		synced, err := imc.isSettingDedicatedMainCoreEnabledSynced(im, &corev1.Pod{})
 		c.Assert(err, IsNil, Commentf("data engine: %v", dataEngine))
 		c.Assert(synced, Equals, true, Commentf("data engine: %v", dataEngine))
+	}
+}
+
+func (s *TestSuite) TestInitiatorOnlyModeRecreatesPod(c *C) {
+	type testCase struct {
+		initiatorOnly    bool
+		podHasFlag       bool
+		initiatorOnlyPod bool
+		efRunning        bool
+		upgrading        bool
+		expectRecreated  bool
+	}
+
+	testCases := map[string]testCase{
+		"full keeps a pod without the flag":              {initiatorOnly: false, podHasFlag: false, expectRecreated: false},
+		"initiator-only keeps a pod with the flag":       {initiatorOnly: true, podHasFlag: true, expectRecreated: false},
+		"switching to initiator-only recreates the pod":  {initiatorOnly: true, podHasFlag: false, expectRecreated: true},
+		"switching to full recreates the pod":            {initiatorOnly: false, podHasFlag: true, expectRecreated: true},
+		"switching keeps the pod while an instance runs": {initiatorOnly: true, podHasFlag: false, efRunning: true, expectRecreated: false},
+		"initiator-only pod ignores the SPDK settings":   {initiatorOnly: true, initiatorOnlyPod: true, expectRecreated: false},
+		"an upgrade in progress records the mode":        {initiatorOnly: true, initiatorOnlyPod: true, upgrading: true, expectRecreated: false},
+	}
+
+	for name, tc := range testCases {
+		fmt.Printf("testing %v\n", name)
+
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		pIndexer := informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+		kubeNodeIndexer := informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer()
+		imIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagers().Informer().GetIndexer()
+		sIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Settings().Informer().GetIndexer()
+		lhNodeIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer()
+
+		imc, err := newTestInstanceManagerController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+
+		createDangerZoneSettingsForV2(c, lhClient, sIndexer)
+
+		// The full pod args below are for polling mode, but the setting default is interrupt mode.
+		imSetting, err := lhClient.LonghornV1beta2().Settings(TestNamespace).Get(context.TODO(), string(types.SettingNameDataEngineInterruptModeEnabled), metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		imSetting.Value = `{"v2":"false"}`
+		imSetting, err = lhClient.LonghornV1beta2().Settings(TestNamespace).Update(context.TODO(), imSetting, metav1.UpdateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(sIndexer.Update(imSetting), IsNil)
+
+		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		kubeNode.Status.Allocatable = corev1.ResourceList{
+			"cpu":                                resource.MustParse("4"),
+			corev1.ResourceName("hugepages-2Mi"): resource.MustParse("2Gi"),
+		}
+		kubeNode.Status.Capacity = corev1.ResourceList{
+			corev1.ResourceName("hugepages-2Mi"): resource.MustParse("2Gi"),
+		}
+		err = kubeNodeIndexer.Add(kubeNode)
+		c.Assert(err, IsNil)
+		_, err = kubeClient.CoreV1().Nodes().Create(context.TODO(), kubeNode, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+
+		lhNode := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		err = lhNodeIndexer.Add(lhNode)
+		c.Assert(err, IsNil)
+		_, err = lhClient.LonghornV1beta2().Nodes(lhNode.Namespace).Create(context.TODO(), lhNode, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+
+		if tc.upgrading {
+			imuIndexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer()
+			err = imuIndexer.Add(newInstanceManagerUpgrade("imu", TestNode1, TestInstanceManagerImage, longhorn.InstanceManagerUpgradeStatePending))
+			c.Assert(err, IsNil)
+		}
+
+		var efs map[string]longhorn.InstanceProcess
+		if tc.efRunning {
+			efs = map[string]longhorn.InstanceProcess{TestVolumeName + "-ef": {Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStateRunning}}}
+		}
+		im := newInstanceManager(
+			TestInstanceManagerName,
+			longhorn.InstanceManagerStateRunning,
+			TestNode1, TestNode1, TestIP1,
+			nil, efs, nil,
+			longhorn.DataEngineTypeV2,
+			TestInstanceManagerImage,
+			false,
+		)
+		im.Status.DataEngineStatus.V2.CPUMask = "0x1"
+		im.Status.DataEngineStatus.V2.InterruptModeEnabled = longhorn.FalseValue
+		im.Spec.DataEngineSpec.V2.InitiatorOnly = tc.initiatorOnly
+		// The recorded mode starts out wrong, as after a status update that failed.
+		im.Status.DataEngineStatus.V2.InitiatorOnly = !tc.podHasFlag && !tc.initiatorOnlyPod
+		err = imIndexer.Add(im)
+		c.Assert(err, IsNil)
+		_, err = lhClient.LonghornV1beta2().InstanceManagers(im.Namespace).Create(context.TODO(), im, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+
+		// Every other danger zone setting is at its default, which these args match.
+		podArgs := []string{
+			"--spdk-memory-size", "1024",
+			"--spdk-iobuf-large-pool-size", fmt.Sprintf("%d", types.DefaultIobufLargePoolSize),
+			"--enable-irq-affinity", "--enable-workqueue-affinity", "--enable-rps",
+		}
+		if tc.podHasFlag {
+			podArgs = append(podArgs, instanceManagerInitiatorOnlyArg)
+		}
+		hugepageLimits := corev1.ResourceList{
+			corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1024Mi"),
+		}
+		if tc.initiatorOnlyPod {
+			podArgs = []string{"start-spdk-tgt", "--longhorn-control-path", types.DefaultControlPath, "--enable-spdk", "--debug", "daemon", "--spdk-enabled", "--listen", "0.0.0.0:8500", instanceManagerInitiatorOnlyArg}
+			hugepageLimits = nil
+		}
+		pod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, im.Name, im.Namespace, im.Spec.NodeID)
+		pod.Spec.Containers = []corev1.Container{{
+			Name:    "instance-manager",
+			Command: []string{"instance-manager"},
+			Args:    podArgs,
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"cpu": resource.MustParse("480m")},
+				Limits:   hugepageLimits,
+			},
+		}}
+		err = pIndexer.Add(pod)
+		c.Assert(err, IsNil)
+		_, err = kubeClient.CoreV1().Pods(im.Namespace).Create(context.TODO(), pod, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+
+		err = imc.syncInstanceManager(getKey(im, c))
+		c.Assert(err, IsNil)
+
+		podList, err := kubeClient.CoreV1().Pods(im.Namespace).List(context.TODO(), metav1.ListOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(podList.Items, HasLen, 1, Commentf("test case: %v", name))
+
+		args := podList.Items[0].Spec.Containers[0].Args
+		updatedIM, err := lhClient.LonghornV1beta2().InstanceManagers(im.Namespace).Get(context.TODO(), im.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(updatedIM.Status.DataEngineStatus.V2.InitiatorOnly, Equals, slices.Contains(podArgs, instanceManagerInitiatorOnlyArg), Commentf("test case: %v", name))
+		if !tc.expectRecreated {
+			c.Assert(args, DeepEquals, podArgs, Commentf("test case: %v", name))
+			continue
+		}
+		c.Assert(slices.Contains(args, instanceManagerInitiatorOnlyArg), Equals, tc.initiatorOnly, Commentf("test case: %v, args: %v", name, args))
+
+		container := podList.Items[0].Spec.Containers[0]
+		_, hasHugepageLimit := container.Resources.Limits[corev1.ResourceName("hugepages-2Mi")]
+		livenessCommand := strings.Join(container.LivenessProbe.Exec.Command, " ")
+		hasHugepageVolume := false
+		for _, v := range podList.Items[0].Spec.Volumes {
+			if v.EmptyDir != nil && v.EmptyDir.Medium == corev1.StorageMediumHugePages {
+				hasHugepageVolume = true
+			}
+		}
+		hasHugepageMount := false
+		for _, m := range container.VolumeMounts {
+			if m.Name == instanceManagerHugepageVolumeName {
+				hasHugepageMount = true
+			}
+		}
+		if tc.initiatorOnly {
+			c.Assert(args, DeepEquals, []string{"start-spdk-tgt", "--longhorn-control-path", types.DefaultControlPath, "--enable-spdk", "--debug",
+				"daemon", "--spdk-enabled", "--listen", "0.0.0.0:8500", instanceManagerInitiatorOnlyArg}, Commentf("test case: %v", name))
+			c.Assert(hasHugepageLimit, Equals, false, Commentf("test case: %v", name))
+			c.Assert(hasHugepageVolume, Equals, false, Commentf("test case: %v", name))
+			c.Assert(hasHugepageMount, Equals, false, Commentf("test case: %v", name))
+			c.Assert(container.Lifecycle, IsNil, Commentf("test case: %v", name))
+			c.Assert(strings.HasSuffix(livenessCommand, "--data-engine v2 --initiator-only"), Equals, true, Commentf("test case: %v, liveness: %v", name, livenessCommand))
+			continue
+		}
+		c.Assert(args[0], Equals, "start-spdk-tgt", Commentf("test case: %v, args: %v", name, args))
+		c.Assert(hasHugepageLimit, Equals, true, Commentf("test case: %v", name))
+		c.Assert(hasHugepageVolume, Equals, true, Commentf("test case: %v", name))
+		c.Assert(hasHugepageMount, Equals, true, Commentf("test case: %v", name))
+		c.Assert(container.Lifecycle, NotNil, Commentf("test case: %v", name))
+		c.Assert(strings.Contains(livenessCommand, "--initiator-only"), Equals, false, Commentf("test case: %v, liveness: %v", name, livenessCommand))
 	}
 }
 
@@ -2708,9 +2892,11 @@ func TestCreateInstanceManagerPodSpec(t *testing.T) {
 		dataEngine    longhorn.DataEngineType
 		wantFamily    string
 		wantLocalFlag bool
+		initiatorOnly bool
 	}{
 		{name: "v1 pod gets the ipv6 family", dataEngine: longhorn.DataEngineTypeV1, wantFamily: types.DataPlaneIPFamilyIPv6, wantLocalFlag: false},
 		{name: "v2 pod gets the ipv6 family", dataEngine: longhorn.DataEngineTypeV2, wantFamily: types.DataPlaneIPFamilyIPv6, wantLocalFlag: false},
+		{name: "v2 initiator-only pod gets the ipv6 family", dataEngine: longhorn.DataEngineTypeV2, wantFamily: types.DataPlaneIPFamilyIPv6, wantLocalFlag: false, initiatorOnly: true},
 		{name: "local pod gets no family with the ipv6 setting", dataEngine: longhorn.DataEngineTypeLocal, wantFamily: "", wantLocalFlag: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2719,6 +2905,7 @@ func TestCreateInstanceManagerPodSpec(t *testing.T) {
 			require.NoError(t, imc.ds.SettingInformer.GetStore().Update(newSetting(string(types.SettingNameV2DataEngine), "true")))
 			im = im.DeepCopy()
 			im.Spec.DataEngine = tc.dataEngine
+			im.Spec.DataEngineSpec.V2.InitiatorOnly = tc.initiatorOnly
 			require.NoError(t, imc.ds.InstanceManagerInformer.GetStore().Update(im.DeepCopy()))
 			tolerations, err := imc.ds.GetSettingTaintToleration()
 			require.NoError(t, err)
@@ -2727,6 +2914,7 @@ func TestCreateInstanceManagerPodSpec(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.wantFamily, getIPFamilyFromPod(pod, instanceManagerContainerName))
 			require.Equal(t, tc.wantLocalFlag, slices.Contains(pod.Spec.Containers[0].Args, "--local-data-engine-enabled"))
+			require.Equal(t, tc.initiatorOnly, slices.Contains(pod.Spec.Containers[0].Args, instanceManagerInitiatorOnlyArg))
 		})
 	}
 }

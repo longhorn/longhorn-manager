@@ -900,7 +900,8 @@ func TestCreateDefaultDisks(t *testing.T) {
 		// v1IsFile replaces the V1 path with a regular file, so creating the disk fails.
 		v1IsFile bool
 		// v2DisabledOnNode labels the Kubernetes node to disable the V2 Data Engine.
-		v2DisabledOnNode bool
+		v2DisabledOnNode    bool
+		initiatorOnlyOnNode bool
 		// noKubeNode leaves the Kubernetes node out of the lister.
 		noKubeNode bool
 		wantFS     bool
@@ -921,6 +922,8 @@ func TestCreateDefaultDisks(t *testing.T) {
 		{name: "both empty with V1 disabled creates no disk", v1Enabled: "false", v2Enabled: "true"},
 		{name: "V2 disabled on node skips the block disk", v1: tempDir, v2: bdfAddress, v2Enabled: "true",
 			v2DisabledOnNode: true, wantFS: true},
+		{name: "v2 initiator-only node skips the block disk", v1: tempDir, v2: bdfAddress, v2Enabled: "true",
+			initiatorOnlyOnNode: true, wantFS: true},
 		{name: "missing Kubernetes node", v1: tempDir, v2: bdfAddress, v2Enabled: "true", noKubeNode: true,
 			wantErr: "failed to check whether the V2 Data Engine is disabled on node"},
 		// The node is only looked up when a block-type disk would be created.
@@ -968,6 +971,9 @@ func TestCreateDefaultDisks(t *testing.T) {
 			kubeNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNodeName}}
 			if tc.v2DisabledOnNode {
 				kubeNode.Labels = map[string]string{types.NodeDisableV2DataEngineLabelKey: types.NodeDisableV2DataEngineLabelKeyTrue}
+			}
+			if tc.initiatorOnlyOnNode {
+				kubeNode.Labels = map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
 			}
 			if tc.noKubeNode {
 				setTestKubeNodes(t, ds)
@@ -1545,6 +1551,91 @@ func TestGetSettingDataPlaneIPFamily(t *testing.T) {
 			family, err := ds.GetSettingDataPlaneIPFamily()
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, family)
+		})
+	}
+}
+
+func TestCanHostV2Target(t *testing.T) {
+	nodes := []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "full"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "initiator-only", Labels: map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "v2-disabled", Labels: map[string]string{types.NodeDisableV2DataEngineLabelKey: types.NodeDisableV2DataEngineLabelKeyTrue}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "label-false", Labels: map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: "false"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "label-removed"}},
+	}
+	factory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0) // nolint: staticcheck
+	nodeInformer := factory.Core().V1().Nodes()
+	for _, node := range nodes {
+		require.NoError(t, nodeInformer.Informer().GetIndexer().Add(node))
+	}
+	imInformer := lhinformerfactory.NewSharedInformerFactory(lhfake.NewSimpleClientset(), 0).Longhorn().V1beta2().InstanceManagers() // nolint: staticcheck
+	for node, initiatorOnly := range map[string]bool{"full": false, "label-removed": true} {
+		require.NoError(t, imInformer.Informer().GetIndexer().Add(&longhorn.InstanceManager{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "instance-manager-" + node,
+				Labels: types.GetInstanceManagerLabels(node, "", longhorn.InstanceManagerTypeAllInOne, longhorn.DataEngineTypeV2),
+			},
+			Status: longhorn.InstanceManagerStatus{DataEngineStatus: longhorn.DataEngineStatus{V2: longhorn.V2DataEngineStatus{InitiatorOnly: initiatorOnly}}},
+		}))
+	}
+	ds := &DataStore{kubeNodeLister: nodeInformer.Lister(), instanceManagerLister: imInformer.Lister()}
+
+	for _, tc := range []struct {
+		node          string
+		canHostTarget bool
+		initiatorOnly bool
+	}{
+		{node: "full", canHostTarget: true},
+		{node: "initiator-only", canHostTarget: false, initiatorOnly: true},
+		{node: "v2-disabled", canHostTarget: false},
+		{node: "label-false", canHostTarget: true},
+		{node: "label-removed", canHostTarget: false, initiatorOnly: true},
+	} {
+		canHost, err := ds.CanHostV2Target(tc.node)
+		require.NoError(t, err)
+		assert.Equal(t, tc.canHostTarget, canHost, tc.node)
+
+		initiatorOnly, err := ds.IsV2DataEngineInitiatorOnlyForNode(tc.node)
+		require.NoError(t, err)
+		assert.Equal(t, tc.initiatorOnly, initiatorOnly, tc.node)
+	}
+
+	_, err := ds.CanHostV2Target("missing")
+	assert.Error(t, err)
+}
+
+func TestValidateV2DataEngineEnabledSkipsHugepagesOfInitiatorOnlyNodes(t *testing.T) {
+	const (
+		testNamespace = "longhorn-system"
+		testNodeName  = "test-node"
+	)
+
+	for name, tc := range map[string]struct {
+		labels      map[string]string
+		expectError bool
+	}{
+		"full node without hugepages":           {expectError: true},
+		"initiator-only node without hugepages": {labels: map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lhClient := lhfake.NewSimpleClientset()                    // nolint:staticcheck
+			kubeClient := fake.NewSimpleClientset()                    // nolint:staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint:staticcheck
+			informerFactories := util.NewInformerFactories(testNamespace, kubeClient, lhClient, 0)
+			ds := NewDataStoreForGlobal(testNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+
+			node := &longhorn.Node{ObjectMeta: metav1.ObjectMeta{Name: testNodeName, Namespace: testNamespace}}
+			require.NoError(t, informerFactories.LhInformerFactory.Longhorn().V1beta2().Nodes().Informer().GetIndexer().Add(node))
+			kubeNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNodeName, Labels: tc.labels}}
+			require.NoError(t, informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(kubeNode))
+
+			_, err := ds.ValidateV2DataEngineEnabled(true)
+			if tc.expectError {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "hugepages-2Mi")
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

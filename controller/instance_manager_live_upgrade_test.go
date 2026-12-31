@@ -1829,6 +1829,7 @@ func (s *TestSuite) TestRestoringEnginesRestoresOriginalEngineNodeID(c *C) {
 		volume.Namespace = TestNamespace
 		volume.Spec.NodeID = tc.nodeID
 		volume.Spec.EngineNodeID = TestNode2
+		volume.Status.CurrentNodeID = volume.Spec.NodeID
 		volume.Status.CurrentEngineNodeID = TestNode2
 		_, err = lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), volume, metav1.CreateOptions{})
 		c.Assert(err, IsNil)
@@ -1844,6 +1845,124 @@ func (s *TestSuite) TestRestoringEnginesRestoresOriginalEngineNodeID(c *C) {
 		c.Assert(volumeIndexer.Update(updated), IsNil)
 		c.Assert(imuc.reconcileRestoringEngines(imu, logrus.NewEntry(logrus.StandardLogger())), IsNil)
 		c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStateWaitingForHealthyVolumes, Commentf("%s", name))
+	}
+}
+
+func (s *TestSuite) TestRestoreKeepsEngineOffInitiatorOnlyAttachNode(c *C) {
+	const initiatorOnlyNode = "test-node-name-3"
+	for name, tc := range map[string]struct {
+		nodeID   string
+		original string
+		// fullIM is an initiator-only node whose instance manager is still in full mode.
+		fullIM   bool
+		expected string
+	}{
+		"empty value would place the engine on the initiator-only node": {initiatorOnlyNode, "", false, TestNode2},
+		"same while its instance manager is still full":                 {initiatorOnlyNode, "", true, TestNode2},
+		"recorded node can run the engine":                              {initiatorOnlyNode, "test-node-name-4", false, "test-node-name-4"},
+		"detached volume takes the recorded value":                      {"", "", false, ""},
+	} {
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+		imuc, err := newTestInstanceManagerUpgradeController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(newNode(TestNode1, TestNamespace, false, longhorn.ConditionStatusTrue, "")), IsNil)
+		im := newInstanceManager("im-initiator-only", longhorn.InstanceManagerStateRunning, initiatorOnlyNode, initiatorOnlyNode, TestIP1, nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Status.DataEngineStatus.V2.InitiatorOnly = !tc.fullIM
+		c.Assert(lhInformers.InstanceManagers().Informer().GetIndexer().Add(im), IsNil)
+
+		kubeNode := newKubernetesNode(initiatorOnlyNode, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		kubeNode.Labels = map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().Nodes().Informer().GetIndexer().Add(kubeNode), IsNil)
+
+		reloc := longhorn.EngineRelocation{OriginalNodeID: TestNode1, OriginalEngineNodeID: tc.original, TemporaryNodeID: TestNode2}
+		newVol := func() *longhorn.Volume {
+			volume := newVolume(TestVolumeName, 2)
+			volume.Namespace = TestNamespace
+			volume.Spec.NodeID = tc.nodeID
+			volume.Spec.EngineNodeID = TestNode2
+			if tc.nodeID != "" {
+				volume.Status.CurrentNodeID = tc.nodeID
+				volume.Status.CurrentEngineNodeID = TestNode2
+			}
+			return volume
+		}
+		volume, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), newVol(), metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.Volumes().Informer().GetIndexer().Add(volume), IsNil)
+
+		imu := newInstanceManagerUpgrade("imu-test", TestNode1, TestExtraInstanceManagerImage, longhorn.InstanceManagerUpgradeStateRestoringEngines)
+		imu.Status.Engines = map[string]longhorn.EngineRelocation{TestVolumeName: reloc}
+		c.Assert(imuc.reconcileRestoringEngines(imu, logrus.NewEntry(logrus.StandardLogger())), IsNil)
+		updated, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), TestVolumeName, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(updated.Spec.EngineNodeID, Equals, tc.expected, Commentf("%s", name))
+		if tc.expected == TestNode2 {
+			c.Assert(imu.Status.State, Equals, longhorn.InstanceManagerUpgradeStateWaitingForHealthyVolumes, Commentf("%s", name))
+		}
+
+		// The temporary node has no instance manager and no replica node can replace it.
+		_, err = lhClient.LonghornV1beta2().Volumes(TestNamespace).Update(context.TODO(), newVol(), metav1.UpdateOptions{})
+		c.Assert(err, IsNil)
+		abort, newTempNode, err := imuc.handleTemporaryNodeFailureForVolume(imu, TestVolumeName, reloc, newVol(), logrus.NewEntry(logrus.StandardLogger()))
+		c.Assert(err, IsNil)
+		c.Assert(abort, Equals, true, Commentf("%s", name))
+		c.Assert(newTempNode, Equals, "")
+		updated, err = lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), TestVolumeName, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(updated.Spec.EngineNodeID, Equals, tc.expected, Commentf("%s", name))
+	}
+}
+
+func (s *TestSuite) TestLiveUpgradeLeavesAttachingVolume(c *C) {
+	const attachNode = "test-node-name-3"
+	for state, engineNodeID := range map[longhorn.InstanceManagerUpgradeState]string{
+		longhorn.InstanceManagerUpgradeStateRelocatingEngines:  "",
+		longhorn.InstanceManagerUpgradeStateWaitingForSourceIM: TestNode2,
+		longhorn.InstanceManagerUpgradeStateRestoringEngines:   TestNode2,
+	} {
+		kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+		lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+		extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+		informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, controller.NoResyncPeriodFunc())
+		lhInformers := informerFactories.LhInformerFactory.Longhorn().V1beta2()
+		imuc, err := newTestInstanceManagerUpgradeController(lhClient, kubeClient, extensionsClient, informerFactories, TestNode1)
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.Nodes().Informer().GetIndexer().Add(newNode(TestNode1, TestNamespace, false, longhorn.ConditionStatusTrue, "")), IsNil)
+
+		sourceIM := newInstanceManager("im-source", longhorn.InstanceManagerStateStarting, TestNode1, TestNode1, TestIP1, nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		c.Assert(lhInformers.InstanceManagers().Informer().GetIndexer().Add(sourceIM), IsNil)
+		sourcePod := newPod(&corev1.PodStatus{PodIP: TestIP1, Phase: corev1.PodRunning}, sourceIM.Name, TestNamespace, TestNode1)
+		c.Assert(informerFactories.KubeInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(sourcePod), IsNil)
+
+		volume := newVolume(TestVolumeName, 2)
+		volume.Namespace = TestNamespace
+		volume.Spec.NodeID = attachNode
+		volume.Spec.EngineNodeID = engineNodeID
+		volume.Status.State = longhorn.VolumeStateAttaching
+		volume, err = lhClient.LonghornV1beta2().Volumes(TestNamespace).Create(context.TODO(), volume, metav1.CreateOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(lhInformers.Volumes().Informer().GetIndexer().Add(volume), IsNil)
+
+		imu := newInstanceManagerUpgrade("imu-test", TestNode1, TestExtraInstanceManagerImage, state)
+		imu.Status.Engines = map[string]longhorn.EngineRelocation{TestVolumeName: {OriginalNodeID: TestNode1, TemporaryNodeID: TestNode2}}
+		log := logrus.NewEntry(logrus.StandardLogger())
+		switch state {
+		case longhorn.InstanceManagerUpgradeStateRelocatingEngines:
+			err = imuc.reconcileRelocatingEngines(imu, log)
+		case longhorn.InstanceManagerUpgradeStateWaitingForSourceIM:
+			err = imuc.reconcileWaitingForSourceIM(imu, log)
+		default:
+			err = imuc.reconcileRestoringEngines(imu, log)
+		}
+		c.Assert(err, IsNil, Commentf("%s", state))
+		c.Assert(imu.Status.State, Equals, state)
+		updated, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), TestVolumeName, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(updated.Spec.EngineNodeID, Equals, engineNodeID, Commentf("%s", state))
 	}
 }
 

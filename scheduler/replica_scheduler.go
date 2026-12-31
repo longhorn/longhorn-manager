@@ -342,13 +342,13 @@ func (rcs *ReplicaScheduler) getNodeCandidates(nodes map[string]*longhorn.Node, 
 		log := logrus.WithField("node", node.Name)
 
 		if types.IsDataEngineV2(schedulingReplica.Spec.DataEngine) {
-			disabled, err := rcs.ds.IsV2DataEngineDisabledForNode(node.Name)
+			canHost, err := rcs.ds.CanHostV2Target(node.Name)
 			if err != nil {
-				log.WithError(err).Errorf("Failed to check if v2 data engine is disabled on node %v", node.Name)
+				log.WithError(err).Errorf("Failed to check if node %v can host v2 replicas", node.Name)
 				continue
 			}
-			if disabled {
-				log.Debugf("Excluding node %v from candidates because v2 data engine is disabled on it", node.Name)
+			if !canHost {
+				log.Debugf("Excluding node %v from candidates because v2 data engine is disabled or initiator-only on it", node.Name)
 				continue
 			}
 		}
@@ -766,14 +766,14 @@ func (rcs *ReplicaScheduler) ListSchedulableNodes(dataEngine longhorn.DataEngine
 		if !node.Spec.AllowScheduling {
 			continue
 		}
-		// Exclude nodes where the data engine is disabled.
+		// Exclude nodes where the data engine is disabled or initiator-only.
 		if types.IsDataEngineV2(dataEngine) {
-			kubeNode, err := rcs.ds.GetKubernetesNodeRO(node.Name)
+			canHost, err := rcs.ds.CanHostV2Target(node.Name)
 			if err != nil {
 				logrus.WithField("node", node.Name).WithError(err).Warn("Skipping node because failed to get corresponding kubernetes node")
 				continue
 			}
-			if val, ok := kubeNode.Labels[types.NodeDisableV2DataEngineLabelKey]; ok && val == types.NodeDisableV2DataEngineLabelKeyTrue {
+			if !canHost {
 				continue
 			}
 		}
@@ -1562,6 +1562,11 @@ func (rcs *ReplicaScheduler) pickPreferredAttachableNodeForVolumeAttach(
 		return "", err
 	}
 
+	needsTargetNode, err := rcs.ds.NeedsV2TargetNodeToAttach(volume)
+	if err != nil {
+		return "", err
+	}
+
 	chosen := ""
 	for nodeID := range candidateNodes {
 		if attachableNodes[nodeID] == nil {
@@ -1574,6 +1579,16 @@ func (rcs *ReplicaScheduler) pickPreferredAttachableNodeForVolumeAttach(
 				continue
 			}
 			if disabled {
+				continue
+			}
+		}
+		if needsTargetNode {
+			canHost, err := rcs.ds.CanHostV2Target(nodeID)
+			if err != nil {
+				logrus.WithError(err).WithField("node", nodeID).Debug("Excluding node because V2 target availability could not be checked")
+				continue
+			}
+			if !canHost {
 				continue
 			}
 		}

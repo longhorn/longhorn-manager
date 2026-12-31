@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/longhorn/longhorn-manager/datastore"
 	"github.com/longhorn/longhorn-manager/types"
@@ -105,6 +106,10 @@ func (n *nodeValidator) Create(request *admission.Request, newObj runtime.Object
 		return werror.NewInvalidError(fmt.Sprintf("create node %v error: %v", node.Name, err), "")
 	}
 
+	if err := n.validateNoBlockDiskOnInitiatorOnlyNode(nil, node); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -153,6 +158,34 @@ func validateLVMDiskDevices(disks map[string]longhorn.DiskSpec) error {
 			}
 			owners[device] = name
 		}
+	}
+	return nil
+}
+
+// validateNoBlockDiskOnInitiatorOnlyNode rejects adding a block disk to a v2 initiator-only node, and
+// enabling scheduling on one left there. Other updates pass, so that it can be disabled and removed.
+func (n *nodeValidator) validateNoBlockDiskOnInitiatorOnlyNode(oldNode, newNode *longhorn.Node) error {
+	kubeNode, err := n.ds.GetKubernetesNodeRO(newNode.Name)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return werror.NewInternalError(err.Error())
+	}
+	if !types.IsV2DataEngineInitiatorOnlyNode(kubeNode.Labels) {
+		return nil
+	}
+	for name, disk := range newNode.Spec.Disks {
+		if disk.Type != longhorn.DiskTypeBlock {
+			continue
+		}
+		if oldNode != nil {
+			oldDisk, existed := oldNode.Spec.Disks[name]
+			if existed && oldDisk.Type == longhorn.DiskTypeBlock && (oldDisk.AllowScheduling || !disk.AllowScheduling) {
+				continue
+			}
+		}
+		return werror.NewInvalidError(fmt.Sprintf("disk %v on node %v is a block disk, but the node is v2 initiator-only", name, newNode.Name), "")
 	}
 	return nil
 }
@@ -326,6 +359,10 @@ func (n *nodeValidator) Update(request *admission.Request, oldObj runtime.Object
 	}
 	if err := validateLVMDiskDevices(newNode.Spec.Disks); err != nil {
 		return werror.NewInvalidError(fmt.Sprintf("update node %v error: %v", newNode.Name, err), "")
+	}
+
+	if err := n.validateNoBlockDiskOnInitiatorOnlyNode(oldNode, newNode); err != nil {
+		return err
 	}
 
 	// Validate delete disks

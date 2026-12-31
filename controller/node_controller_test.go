@@ -4065,3 +4065,274 @@ func TestSyncOrphansKeepsOrphansOfDiskWithUnknownDataStores(t *testing.T) {
 		})
 	}
 }
+
+func (s *NodeControllerSuite) TestSyncV2InstanceManagerInitiatorOnly(c *C) {
+	runningEF := map[string]longhorn.InstanceProcess{TestVolumeName + "-ef": {Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStateRunning}}}
+
+	testCases := map[string]struct {
+		labeled         bool
+		blockDisk       bool
+		imInitiatorOnly bool
+		imState         longhorn.InstanceManagerState
+		imEFs           map[string]longhorn.InstanceProcess
+		efCRRunning     bool
+		// startingEngine puts an engine on the node that no instance manager reports yet.
+		startingEngine bool
+		upgrading      bool
+		expected       bool
+	}{
+		"label switches an empty running IM":             {labeled: true, imState: longhorn.InstanceManagerStateRunning, expected: true},
+		"upgrade of the node keeps the mode":             {labeled: true, imState: longhorn.InstanceManagerStateRunning, upgrading: true, expected: false},
+		"label removal switches an empty running IM":     {labeled: false, imInitiatorOnly: true, imState: longhorn.InstanceManagerStateRunning, expected: false},
+		"IM reporting an instance keeps its mode":        {labeled: true, imState: longhorn.InstanceManagerStateRunning, imEFs: runningEF, expected: false},
+		"IM held engine frontend keeps its mode":         {labeled: true, imState: longhorn.InstanceManagerStateRunning, efCRRunning: true, expected: false},
+		"engine about to start keeps the mode":           {labeled: true, imState: longhorn.InstanceManagerStateRunning, startingEngine: true, expected: false},
+		"IM not running keeps its mode":                  {labeled: true, imState: longhorn.InstanceManagerStateError, expected: false},
+		"label removal keeps a restarting IM's mode":     {labeled: false, imInitiatorOnly: true, imState: longhorn.InstanceManagerStateStarting, expected: true},
+		"label keeps an empty IM full with a block disk": {labeled: true, blockDisk: true, imState: longhorn.InstanceManagerStateRunning, expected: false},
+		"block disk switches an empty IM back to full":   {labeled: true, blockDisk: true, imInitiatorOnly: true, imState: longhorn.InstanceManagerStateRunning, expected: false},
+	}
+
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+		s.SetUpTest(c)
+
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		if tc.blockDisk {
+			node.Spec.Disks["block-disk"] = longhorn.DiskSpec{Type: longhorn.DiskTypeBlock, Path: "/dev/vdb"}
+		}
+		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		if tc.labeled {
+			kubeNode.Labels = map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
+		}
+		im := newInstanceManager(TestInstanceManagerName, tc.imState, TestOwnerID1, TestNode1, TestIP1,
+			nil, tc.imEFs, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Spec.DataEngineSpec.V2.InitiatorOnly = tc.imInitiatorOnly
+
+		s.initTest(c, &NodeControllerFixture{
+			lhNodes:            map[string]*longhorn.Node{TestNode1: node},
+			lhInstanceManagers: map[string]*longhorn.InstanceManager{im.Name: im},
+			nodes:              map[string]*corev1.Node{TestNode1: kubeNode},
+		})
+		if tc.efCRRunning {
+			ef := &longhorn.EngineFrontend{
+				ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName + "-ef", Namespace: TestNamespace},
+				Status: longhorn.EngineFrontendStatus{InstanceStatus: longhorn.InstanceStatus{
+					CurrentState: longhorn.InstanceStateRunning, InstanceManagerName: im.Name}},
+			}
+			c.Assert(s.informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineFrontends().Informer().GetIndexer().Add(ef), IsNil)
+		}
+
+		if tc.startingEngine {
+			e := newEngine(TestEngineName, "", "", TestNode1, "", 0, false, longhorn.InstanceStateStopped, longhorn.InstanceStateRunning)
+			e.Spec.DataEngine = longhorn.DataEngineTypeV2
+			e.Labels[types.LonghornNodeKey] = TestNode1
+			c.Assert(s.informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer().Add(e), IsNil)
+		}
+
+		if tc.upgrading {
+			imu := newInstanceManagerUpgrade("imu", TestNode1, "new-image", longhorn.InstanceManagerUpgradeStatePending)
+			c.Assert(s.informerFactories.LhInformerFactory.Longhorn().V1beta2().InstanceManagerUpgrades().Informer().GetIndexer().Add(imu), IsNil)
+		}
+
+		c.Assert(s.controller.syncV2InstanceManagerInitiatorOnly(node, kubeNode), IsNil)
+
+		updated, err := s.lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Get(context.TODO(), im.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(updated.Spec.DataEngineSpec.V2.InitiatorOnly, Equals, tc.expected, Commentf("case=%s", name))
+	}
+}
+
+func (s *NodeControllerSuite) TestCreateV2InstanceManagerFollowsInitiatorOnlyLabel(c *C) {
+	oldSkipListerCheck := datastore.SkipListerCheck
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = oldSkipListerCheck
+	}()
+
+	for _, tc := range []struct {
+		labeled   bool
+		blockDisk bool
+		expected  bool
+	}{
+		{labeled: false, expected: false},
+		{labeled: true, expected: true},
+		{labeled: true, blockDisk: true, expected: false},
+	} {
+		labeled := tc.labeled
+		s.SetUpTest(c)
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		if tc.blockDisk {
+			node.Spec.Disks["block-disk"] = longhorn.DiskSpec{Type: longhorn.DiskTypeBlock, Path: "/dev/vdb"}
+		}
+		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		if labeled {
+			kubeNode.Labels = map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
+		}
+		s.initTest(c, &NodeControllerFixture{
+			lhNodes: map[string]*longhorn.Node{TestNode1: node},
+			nodes:   map[string]*corev1.Node{TestNode1: kubeNode},
+		})
+
+		im, err := s.controller.createInstanceManager(node, "v2-im", TestInstanceManagerImage, longhorn.InstanceManagerTypeAllInOne, longhorn.DataEngineTypeV2)
+		c.Assert(err, IsNil)
+		c.Assert(im.Spec.DataEngineSpec.V2.InitiatorOnly, Equals, tc.expected, Commentf("%+v", tc))
+	}
+}
+
+func (s *NodeControllerSuite) TestSyncInstanceManagersKeepsAwayInitiatorOnlyIMWithEngineFrontends(c *C) {
+	oldSkipListerCheck := datastore.SkipListerCheck
+	datastore.SkipListerCheck = true
+	defer func() {
+		datastore.SkipListerCheck = oldSkipListerCheck
+	}()
+
+	testCases := map[string]struct {
+		imState          longhorn.InstanceManagerState
+		instanceEFs      map[string]longhorn.InstanceProcess
+		withPod          bool
+		automaticUpgrade bool
+		initiatorOnly    bool
+		efCRRunning      bool
+		expectedKeepsIM  bool
+	}{
+		"away with a held engine frontend": {
+			imState: longhorn.InstanceManagerStateError, initiatorOnly: true, efCRRunning: true, expectedKeepsIM: true,
+		},
+		"away with a held engine frontend and automatic upgrade": {
+			imState: longhorn.InstanceManagerStateError, automaticUpgrade: true, initiatorOnly: true, efCRRunning: true, expectedKeepsIM: true,
+		},
+		"running status left after the pod is gone and automatic upgrade": {
+			imState: longhorn.InstanceManagerStateRunning, automaticUpgrade: true, initiatorOnly: true, efCRRunning: true, expectedKeepsIM: true,
+			instanceEFs: map[string]longhorn.InstanceProcess{TestVolumeName + "-ef": {Status: longhorn.InstanceProcessStatus{State: longhorn.InstanceStateRunning}}},
+		},
+		"running and recovering a held engine frontend": {
+			imState: longhorn.InstanceManagerStateRunning, withPod: true, initiatorOnly: true, efCRRunning: true, expectedKeepsIM: true,
+			instanceEFs: map[string]longhorn.InstanceProcess{TestVolumeName + "-ef": {Status: longhorn.InstanceProcessStatus{State: "pending"}}},
+		},
+		"away without engine frontends": {
+			imState: longhorn.InstanceManagerStateError, initiatorOnly: true,
+		},
+		"full mode away with an engine frontend": {
+			imState: longhorn.InstanceManagerStateError, efCRRunning: true,
+		},
+	}
+	for name, tc := range testCases {
+		c.Logf("testing %v", name)
+		s.SetUpTest(c)
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		oldIM := newInstanceManager("old-v2-im", tc.imState, TestOwnerID1, TestNode1, TestIP1,
+			nil, tc.instanceEFs, nil, longhorn.DataEngineTypeV2, TestExtraInstanceManagerImage, false)
+		oldIM.Status.DataEngineStatus.V2.InitiatorOnly = tc.initiatorOnly
+		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		kubeNode.Status.Capacity = corev1.ResourceList{
+			corev1.ResourceName("hugepages-2Mi"): resource.MustParse("4096Mi"),
+		}
+		pods := map[string]*corev1.Pod{}
+		if tc.withPod {
+			pods[oldIM.Name] = &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: oldIM.Name, Namespace: TestNamespace},
+				Spec:       corev1.PodSpec{NodeName: TestNode1},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: TestIP1},
+			}
+		}
+		automaticUpgrade := `{"v2":"false"}`
+		if tc.automaticUpgrade {
+			automaticUpgrade = `{"v2":"true"}`
+		}
+
+		s.initTest(c, &NodeControllerFixture{
+			lhNodes: map[string]*longhorn.Node{TestNode1: node},
+			lhSettings: map[string]*longhorn.Setting{
+				string(types.SettingNameDefaultInstanceManagerImage):          newDefaultInstanceManagerImageSetting(),
+				string(types.SettingNameAllowInstanceManagerAutomaticUpgrade): newSetting(string(types.SettingNameAllowInstanceManagerAutomaticUpgrade), automaticUpgrade),
+				string(types.SettingNameV1DataEngine):                         newSetting(string(types.SettingNameV1DataEngine), "false"),
+				string(types.SettingNameV2DataEngine):                         newSetting(string(types.SettingNameV2DataEngine), "true"),
+			},
+			lhInstanceManagers: map[string]*longhorn.InstanceManager{oldIM.Name: oldIM},
+			pods:               pods,
+			nodes:              map[string]*corev1.Node{TestNode1: kubeNode},
+		})
+		if tc.efCRRunning {
+			ef := &longhorn.EngineFrontend{
+				ObjectMeta: metav1.ObjectMeta{Name: TestVolumeName + "-ef", Namespace: TestNamespace},
+				Status: longhorn.EngineFrontendStatus{InstanceStatus: longhorn.InstanceStatus{
+					CurrentState: longhorn.InstanceStateRunning, InstanceManagerName: oldIM.Name}},
+			}
+			c.Assert(s.informerFactories.LhInformerFactory.Longhorn().V1beta2().EngineFrontends().Informer().GetIndexer().Add(ef), IsNil)
+		}
+
+		c.Assert(s.controller.syncInstanceManagers(node), IsNil)
+
+		ims, err := s.lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).List(context.TODO(), metav1.ListOptions{})
+		c.Assert(err, IsNil)
+		names := []string{}
+		for _, im := range ims.Items {
+			names = append(names, im.Name)
+		}
+		if tc.expectedKeepsIM {
+			c.Assert(names, DeepEquals, []string{oldIM.Name})
+		} else {
+			for _, n := range names {
+				c.Assert(n, Not(Equals), oldIM.Name)
+			}
+		}
+	}
+}
+
+func (s *NodeControllerSuite) TestSyncV2InstanceManagerInitiatorOnlyAttachRace(c *C) {
+	const otherNode = "test-node-name-3"
+	for name, tc := range map[string]struct {
+		labeled, imInitiatorOnly                                bool
+		volumeNodeID, volumeEngineNodeID, volumeMigrationNodeID string
+		engineOnNode                                            bool
+		engineIMName                                            string
+		engineDesire                                            longhorn.InstanceState
+		expected                                                bool
+	}{
+		"attach picked the node, engine not placed yet":  {labeled: true, volumeNodeID: TestNode1, engineDesire: longhorn.InstanceStateStopped, expected: false},
+		"attach picked the node, engine on another node": {labeled: true, volumeNodeID: TestNode1, volumeEngineNodeID: TestNode2, engineDesire: longhorn.InstanceStateStopped, expected: false},
+		"migration picked the node":                      {labeled: true, volumeNodeID: TestNode2, volumeMigrationNodeID: TestNode1, engineDesire: longhorn.InstanceStateStopped, expected: false},
+		"volume attaching elsewhere":                     {labeled: true, volumeNodeID: TestNode2, volumeEngineNodeID: otherNode, engineDesire: longhorn.InstanceStateStopped, expected: true},
+		"label removed after the engine failed to start": {labeled: false, imInitiatorOnly: true, volumeNodeID: TestNode1, engineOnNode: true, engineIMName: TestInstanceManagerName, engineDesire: longhorn.InstanceStateRunning, expected: false},
+	} {
+		c.Logf("testing %v", name)
+		s.SetUpTest(c)
+
+		node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+		kubeNode := newKubernetesNode(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+		if tc.labeled {
+			kubeNode.Labels = map[string]string{types.NodeV2DataEngineInitiatorOnlyLabelKey: types.NodeV2DataEngineInitiatorOnlyLabelTrue}
+		}
+		im := newInstanceManager(TestInstanceManagerName, longhorn.InstanceManagerStateRunning, TestOwnerID1, TestNode1, TestIP1,
+			nil, nil, nil, longhorn.DataEngineTypeV2, TestInstanceManagerImage, false)
+		im.Spec.DataEngineSpec.V2.InitiatorOnly = tc.imInitiatorOnly
+		s.initTest(c, &NodeControllerFixture{
+			lhNodes:            map[string]*longhorn.Node{TestNode1: node},
+			lhInstanceManagers: map[string]*longhorn.InstanceManager{im.Name: im},
+			nodes:              map[string]*corev1.Node{TestNode1: kubeNode},
+		})
+		lhInformers := s.informerFactories.LhInformerFactory.Longhorn().V1beta2()
+
+		v := newVolume(TestVolumeName, 1)
+		v.Namespace = TestNamespace
+		v.Spec.DataEngine = longhorn.DataEngineTypeV2
+		v.Spec.NodeID = tc.volumeNodeID
+		v.Spec.EngineNodeID = tc.volumeEngineNodeID
+		v.Spec.MigrationNodeID = tc.volumeMigrationNodeID
+		v.Status.State = longhorn.VolumeStateAttaching
+		e := newEngine(TestEngineName, "", tc.engineIMName, "", "", 0, false, longhorn.InstanceStateStopped, tc.engineDesire)
+		e.Spec.DataEngine = longhorn.DataEngineTypeV2
+		if tc.engineOnNode {
+			e.Spec.NodeID = TestNode1
+			e.Labels[types.LonghornNodeKey] = TestNode1
+		}
+		c.Assert(lhInformers.Volumes().Informer().GetIndexer().Add(v), IsNil)
+		c.Assert(lhInformers.Engines().Informer().GetIndexer().Add(e), IsNil)
+
+		c.Assert(s.controller.syncV2InstanceManagerInitiatorOnly(node, kubeNode), IsNil)
+		updated, err := s.lhClient.LonghornV1beta2().InstanceManagers(TestNamespace).Get(context.TODO(), im.Name, metav1.GetOptions{})
+		c.Assert(err, IsNil)
+		c.Assert(updated.Spec.DataEngineSpec.V2.InitiatorOnly, Equals, tc.expected, Commentf("case=%s", name))
+	}
+}

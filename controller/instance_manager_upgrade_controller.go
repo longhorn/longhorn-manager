@@ -937,6 +937,10 @@ func (imuc *InstanceManagerUpgradeController) reconcileRelocatingEngines(imu *lo
 		}
 
 		allRelocated = false
+		if isVolumeAttaching(volume) {
+			log.Debugf("Waiting for volume %v to finish attaching before relocating its engine", volumeName)
+			continue
+		}
 
 		// Volume has been directed to the temporary node but switchover is not yet complete.
 		// Check whether the temporary node's IM is still healthy. If it is
@@ -1037,6 +1041,9 @@ func (imuc *InstanceManagerUpgradeController) reconcileWaitingForSourceIM(imu *l
 				continue
 			}
 			return err
+		}
+		if isVolumeAttaching(volume) {
+			continue
 		}
 		abortUpgrade, newTempNode, err := imuc.handleTemporaryNodeFailureForVolume(imu, volumeName, reloc, volume, log)
 		if err != nil {
@@ -1165,15 +1172,23 @@ func (imuc *InstanceManagerUpgradeController) reconcileRestoringEngines(imu *lon
 		// the observed engine node matches the restored target. A pending
 		// original-to-temporary switchover can still report the original observed
 		// node while its desired node points to the temporary node.
-		restoredNodeID := resolveEngineNodeID(volume, reloc.OriginalEngineNodeID)
+		restoredEngineNodeID, err := imuc.getEngineNodeIDToRestore(volume, reloc)
+		if err != nil {
+			return err
+		}
+		restoredNodeID := resolveEngineNodeID(volume, restoredEngineNodeID)
 		// A detached volume has no engine to move back.
 		detached := volume.Spec.NodeID == "" && volume.Status.CurrentEngineNodeID == ""
-		if volume.Spec.EngineNodeID == reloc.OriginalEngineNodeID &&
+		if volume.Spec.EngineNodeID == restoredEngineNodeID &&
 			(detached || volume.Status.CurrentEngineNodeID == restoredNodeID) {
 			continue
 		}
 
 		allRestored = false
+		if isVolumeAttaching(volume) {
+			log.Debugf("Waiting for volume %v to finish attaching before restoring its engine", volumeName)
+			continue
+		}
 		ready, err := imuc.isReadyToRestoreEngine(imu.Spec.NodeID, restoredNodeID)
 		if err != nil {
 			return err
@@ -1184,10 +1199,10 @@ func (imuc *InstanceManagerUpgradeController) reconcileRestoringEngines(imu *lon
 		}
 
 		// Kick off restoration by updating spec.EngineNodeID if not yet done.
-		if volume.Spec.EngineNodeID != reloc.OriginalEngineNodeID {
+		if volume.Spec.EngineNodeID != restoredEngineNodeID {
 			log.Infof("Restoring volume %v from temporary node %v: set spec.engineNodeID to %q (engine node %q, original node %v)",
-				volumeName, reloc.TemporaryNodeID, reloc.OriginalEngineNodeID, restoredNodeID, reloc.OriginalNodeID)
-			volume.Spec.EngineNodeID = reloc.OriginalEngineNodeID
+				volumeName, reloc.TemporaryNodeID, restoredEngineNodeID, restoredNodeID, reloc.OriginalNodeID)
+			volume.Spec.EngineNodeID = restoredEngineNodeID
 			if _, err := imuc.ds.UpdateVolume(volume); err != nil {
 				return errors.Wrapf(err, "failed to update volume %v for restoration", volumeName)
 			}
@@ -1674,6 +1689,34 @@ func resolveEngineNodeID(volume *longhorn.Volume, engineNodeID string) string {
 	return volume.Spec.NodeID
 }
 
+// isVolumeAttaching reports whether the volume is being attached. No switchover can move its engine
+// until that is done, so changing spec.engineNodeID now would leave the volume attaching.
+func isVolumeAttaching(volume *longhorn.Volume) bool {
+	return volume.Spec.NodeID != "" && volume.Status.CurrentNodeID == ""
+}
+
+// getEngineNodeIDToRestore returns the spec.engineNodeID to write back after a live upgrade: the
+// recorded one, unless the volume was reattached during the upgrade and the recorded value would now
+// place the engine on an initiator-only node.
+func (imuc *InstanceManagerUpgradeController) getEngineNodeIDToRestore(volume *longhorn.Volume, reloc longhorn.EngineRelocation) (string, error) {
+	restoredNodeID := resolveEngineNodeID(volume, reloc.OriginalEngineNodeID)
+	if restoredNodeID == "" {
+		return reloc.OriginalEngineNodeID, nil
+	}
+	isInitiatorOnly := imuc.ds.IsV2DataEngineInitiatorOnlyForNode
+	if restoredNodeID == reloc.OriginalNodeID {
+		isInitiatorOnly = imuc.ds.IsV2InstanceManagerInitiatorOnlyForNode
+	}
+	initiatorOnly, err := isInitiatorOnly(restoredNodeID)
+	if err != nil && !datastore.ErrorIsNotFound(err) {
+		return "", err
+	}
+	if initiatorOnly {
+		return volume.Spec.EngineNodeID, nil
+	}
+	return reloc.OriginalEngineNodeID, nil
+}
+
 // isReadyToRestoreEngine reports whether an engine can be restored to
 // restoredNodeID. The source IM is only needed when the engine moves back to the
 // source node. A volume reattached or detached during the upgrade does not.
@@ -2066,7 +2109,11 @@ func (imuc *InstanceManagerUpgradeController) handleTemporaryNodeFailureForVolum
 	newTempNode, err := imuc.selectTemporaryNode(imu.Spec.NodeID, volumeName, imu.Status.Engines)
 	if err != nil || newTempNode == reloc.TemporaryNodeID {
 		// Do not move the engine to the original node until its IM is running.
-		restoredNodeID := resolveEngineNodeID(volume, reloc.OriginalEngineNodeID)
+		restoredEngineNodeID, restoreErr := imuc.getEngineNodeIDToRestore(volume, reloc)
+		if restoreErr != nil {
+			return false, "", restoreErr
+		}
+		restoredNodeID := resolveEngineNodeID(volume, restoredEngineNodeID)
 		ready, readyErr := imuc.isReadyToRestoreEngine(imu.Spec.NodeID, restoredNodeID)
 		if readyErr != nil {
 			return false, "", readyErr
@@ -2079,12 +2126,12 @@ func (imuc *InstanceManagerUpgradeController) handleTemporaryNodeFailureForVolum
 		// No alternative temp node — restore the original spec.engineNodeID and
 		// abort this upgrade attempt rather than letting reconcile flip-flop
 		// EngineNodeID or wait indefinitely for the source IM upgrade to finish.
-		if volume.Spec.EngineNodeID != reloc.OriginalEngineNodeID {
+		if volume.Spec.EngineNodeID != restoredEngineNodeID {
 			log.WithError(err).Warnf("No new temporary node for volume %v, setting spec.engineNodeID back to %q (engine node %q, original node %v)",
-				volumeName, reloc.OriginalEngineNodeID, restoredNodeID, reloc.OriginalNodeID)
-			volume.Spec.EngineNodeID = reloc.OriginalEngineNodeID
+				volumeName, restoredEngineNodeID, restoredNodeID, reloc.OriginalNodeID)
+			volume.Spec.EngineNodeID = restoredEngineNodeID
 			if _, updateErr := imuc.ds.UpdateVolume(volume); updateErr != nil {
-				return false, "", errors.Wrapf(updateErr, "failed to set spec.engineNodeID of volume %v back to %q", volumeName, reloc.OriginalEngineNodeID)
+				return false, "", errors.Wrapf(updateErr, "failed to set spec.engineNodeID of volume %v back to %q", volumeName, restoredEngineNodeID)
 			}
 		}
 		return true, "", nil
@@ -2175,6 +2222,13 @@ func (imuc *InstanceManagerUpgradeController) selectTemporaryNode(sourceNodeID, 
 			return "", errors.Wrapf(err, "failed to get running v2 instance manager on candidate temporary node %v for volume %v", nodeID, volumeName)
 		}
 		if im != nil {
+			canHost, err := imuc.ds.CanHostV2Target(nodeID)
+			if err != nil {
+				return "", errors.Wrapf(err, "failed to check if candidate temporary node %v can run the engine of volume %v", nodeID, volumeName)
+			}
+			if !canHost {
+				continue
+			}
 			hasSchedulableDisk, err := imuc.hasSchedulableBlockDisk(nodeID)
 			if err != nil {
 				return "", errors.Wrapf(err, "failed to check schedulable block disk on candidate temporary node %v for volume %v", nodeID, volumeName)

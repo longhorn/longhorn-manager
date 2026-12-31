@@ -583,9 +583,20 @@ type EngineFrontendInstanceCreateRequest struct {
 	NvmeTcpNrIoQueues             int
 	TargetIP                      string
 	TargetPort                    int
+	RemoteEngine                  bool
 	EngineName                    string
 	Encrypted                     bool
 	ExtraLUKS2HeaderSpaceRequired bool
+}
+
+// engineFrontendTargetAddress returns the address an engine frontend reaches its engine by. An engine
+// with the frontend disabled exposes no target port, so one on another node is given by the address of
+// its engine service.
+func engineFrontendTargetAddress(req *EngineFrontendInstanceCreateRequest) string {
+	if req.TargetPort == 0 && req.RemoteEngine {
+		return util.BuildTargetAddress(req.TargetIP, InstanceManagerSpdkServiceDefaultPort)
+	}
+	return util.BuildTargetAddress(req.TargetIP, req.TargetPort)
 }
 
 func getEngineFrontendInstanceSize(ef *longhorn.EngineFrontend) int64 {
@@ -622,7 +633,7 @@ func (c *InstanceManagerClient) EngineFrontendInstanceCreate(req *EngineFrontend
 		}
 	}
 
-	targetAddress := util.BuildTargetAddress(req.TargetIP, req.TargetPort)
+	targetAddress := engineFrontendTargetAddress(req)
 
 	instance, err := c.instanceServiceGrpcClient.InstanceCreate(&imclient.InstanceCreateRequest{
 		BackendStoreDriver: string(req.EngineFrontend.Spec.DataEngine), // nolint: staticcheck

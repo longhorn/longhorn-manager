@@ -57,6 +57,9 @@ const (
 	livenessProbeScript = "/usr/local/bin/instance-manager-liveness-probe"
 
 	instanceManagerContainerName = "instance-manager"
+
+	instanceManagerInitiatorOnlyArg   = "--spdk-initiator-only"
+	instanceManagerHugepageVolumeName = "hugepage"
 )
 
 var (
@@ -856,7 +859,7 @@ func (imc *InstanceManagerController) syncInstanceStatus(im *longhorn.InstanceMa
 }
 
 func (imc *InstanceManagerController) isDateEngineCPUMaskCoreNumberApplied(im *longhorn.InstanceManager) (bool, error) {
-	if !types.IsDataEngineV2(im.Spec.DataEngine) {
+	if !runsSPDKTarget(im) {
 		return true, nil
 	}
 
@@ -968,6 +971,10 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 	if err != nil {
 		return errors.Wrapf(err, "failed to get pod for instance manager %v", im.Name)
 	}
+	if initiatorOnly, ok := isInitiatorOnlyPod(im, pod); ok {
+		// Kept while there is no pod: it tells which mode the existing instances were created in.
+		im.Status.DataEngineStatus.V2.InitiatorOnly = initiatorOnly
+	}
 	replacePodForStorageNetwork := isStorageNetworkAttachmentMissing(im)
 	if instanceManagerUpgradeInProgress && isInstanceManagerUpgradeTransientPodState(pod) && !replacePodForStorageNetwork {
 		return nil
@@ -1010,6 +1017,8 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 		return err
 	}
 
+	initiatorOnlyApplied := isInitiatorOnlyApplied(im, pod)
+
 	recreatePodDuringInstanceManagerUpgrade := instanceManagerUpgradeInProgress &&
 		(shouldRecreateInstanceManagerPodDuringInstanceManagerUpgrade(pod) || replacePodForStorageNetwork)
 
@@ -1033,7 +1042,7 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 	}
 
 	isPodDeletionNotRequired := !recreatePodDuringInstanceManagerUpgrade &&
-		((isSettingSynced && dataEngineCPUMaskIsApplied && hugepageSettingApplied) || areInstancesRunningInPod || isPodDeletedOrNotRunning)
+		((isSettingSynced && dataEngineCPUMaskIsApplied && hugepageSettingApplied && initiatorOnlyApplied) || areInstancesRunningInPod || isPodDeletedOrNotRunning)
 	if im.Status.CurrentState != longhorn.InstanceManagerStateError &&
 		im.Status.CurrentState != longhorn.InstanceManagerStateStopped &&
 		isPodDeletionNotRequired {
@@ -1046,7 +1055,8 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 		log.Warnf("Instance manager pod %v is deleted or not running, recreating the pod", im.Name)
 	} else {
 		log.Warnf("Deleting instance manager pod %v because some danger zone settings are not synced since no instances are running and the following conditions are met: "+
-			"setting is not synced (%v) or data engine CPU mask is not applied (%v) or hugepage setting is not applied (%v)", im.Name, !isSettingSynced, !dataEngineCPUMaskIsApplied, !hugepageSettingApplied)
+			"setting is not synced (%v) or data engine CPU mask is not applied (%v) or hugepage setting is not applied (%v) or initiator-only mode is not applied (%v)",
+			im.Name, !isSettingSynced, !dataEngineCPUMaskIsApplied, !hugepageSettingApplied, !initiatorOnlyApplied)
 	}
 
 	if err := imc.cleanupInstanceManagerPod(im.Name); err != nil {
@@ -1081,6 +1091,32 @@ func (imc *InstanceManagerController) handlePod(im *longhorn.InstanceManager) er
 	}
 
 	return nil
+}
+
+func runsSPDKTarget(im *longhorn.InstanceManager) bool {
+	return types.IsDataEngineV2(im.Spec.DataEngine) && !im.Spec.DataEngineSpec.V2.InitiatorOnly
+}
+
+// spdkTargetDangerZoneSettings do not apply to an instance manager pod without spdk_tgt.
+var spdkTargetDangerZoneSettings = map[types.SettingName]bool{
+	types.SettingNameDataEngineInterruptModeEnabled:     true,
+	types.SettingNameDataEngineIobufLargePoolSize:       true,
+	types.SettingNameDataEngineIobufSmallPoolSize:       true,
+	types.SettingNameDataEngineCPUIsolationEnabled:      true,
+	types.SettingNameDataEngineDedicatedMainCoreEnabled: true,
+}
+
+func isInitiatorOnlyApplied(im *longhorn.InstanceManager, pod *corev1.Pod) bool {
+	initiatorOnly, ok := isInitiatorOnlyPod(im, pod)
+	return !ok || initiatorOnly == im.Spec.DataEngineSpec.V2.InitiatorOnly
+}
+
+// isInitiatorOnlyPod returns the mode of the pod; ok is false without a v2 pod.
+func isInitiatorOnlyPod(im *longhorn.InstanceManager, pod *corev1.Pod) (initiatorOnly, ok bool) {
+	if pod == nil || !types.IsDataEngineV2(im.Spec.DataEngine) || len(pod.Spec.Containers) == 0 {
+		return false, false
+	}
+	return slices.Contains(pod.Spec.Containers[0].Args, instanceManagerInitiatorOnlyArg), true
 }
 
 func (imc *InstanceManagerController) annotateCASafeToEvict(im *longhorn.InstanceManager) error {
@@ -1143,6 +1179,9 @@ func (imc *InstanceManagerController) areDangerZoneSettingsSyncedToIMPod(im *lon
 
 	unSyncedDangerSettings = []types.SettingName{}
 	for settingName := range types.GetDangerZoneSettings() {
+		if spdkTargetDangerZoneSettings[settingName] && !runsSPDKTarget(im) {
+			continue
+		}
 		isSettingSynced := true
 		setting, err := imc.ds.GetSettingWithAutoFillingRO(settingName)
 		if err != nil {
@@ -1507,7 +1546,7 @@ func (imc *InstanceManagerController) isSettingCPUIsolationEnabledSynced(setting
 //   - The settings are NOT synced but the node lacks sufficient total hugepage
 //     capacity to reschedule the pod, making deletion unsafe
 func (imc *InstanceManagerController) isHugepageSettingApplied(im *longhorn.InstanceManager) (applied, synced bool, err error) {
-	if !types.IsDataEngineV2(im.Spec.DataEngine) {
+	if !runsSPDKTarget(im) {
 		return true, true, nil
 	}
 
@@ -2464,15 +2503,41 @@ func (imc *InstanceManagerController) setPodExtraAnnotations(podSpec *corev1.Pod
 	return nil
 }
 
+// setV2InitiatorOnlyPodSpec sets up a pod without spdk_tgt. It still starts through the start-spdk-tgt
+// wrapper, which undoes the host CPU isolation that a pod with spdk_tgt may have left on the node.
+func setV2InitiatorOnlyPodSpec(im *longhorn.InstanceManager, podSpec *corev1.Pod, ipFamily string) {
+	im.Status.DataEngineStatus.V2.CPUMask = ""
+	im.Status.DataEngineStatus.V2.CPUCoreNumber = 0
+	im.Status.DataEngineStatus.V2.InterruptModeEnabled = ""
+
+	podSpec.Spec.Containers[0].Args = appendIPFamilyArgs([]string{
+		"start-spdk-tgt",
+		"--longhorn-control-path", types.DefaultControlPath,
+		"--enable-spdk", "--debug",
+		"daemon",
+		"--spdk-enabled",
+		"--listen", fmt.Sprintf("0.0.0.0:%d", engineapi.InstanceManagerProcessManagerServiceDefaultPort),
+		instanceManagerInitiatorOnlyArg,
+	}, ipFamily)
+
+	if podSpec.Spec.Containers[0].Resources.Requests == nil {
+		podSpec.Spec.Containers[0].Resources.Requests = corev1.ResourceList{}
+	}
+	podSpec.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("128Mi")
+}
+
 // getLivenessProbeCommand returns the command string for the liveness probe of the instance manager pod.
 //
 // podProbeTimeout is used to set the timeout for the probe command (nc) and it should be between TimeoutSeconds and PeriodSeconds to avoid false alarms and accumulate pending nc processes.
-func getLivenessProbeCommand(dataEngine longhorn.DataEngineType, podProbeTimeout int64) string {
+func getLivenessProbeCommand(dataEngine longhorn.DataEngineType, initiatorOnly bool, podProbeTimeout int64) string {
 	var livenessProbes = []string{livenessProbeScript}
 
 	livenessProbes = append(livenessProbes, "--timeout", fmt.Sprintf("%d", podProbeTimeout))
 	if types.IsDataEngineV2(dataEngine) {
 		livenessProbes = append(livenessProbes, "--data-engine", "v2")
+		if initiatorOnly {
+			livenessProbes = append(livenessProbes, "--initiator-only")
+		}
 	}
 
 	return strings.Join(livenessProbes, " ")
@@ -2530,7 +2595,9 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		}
 	}
 
-	if types.IsDataEngineV2(dataEngine) {
+	if types.IsDataEngineV2(dataEngine) && im.Spec.DataEngineSpec.V2.InitiatorOnly {
+		setV2InitiatorOnlyPodSpec(im, podSpec, ipFamily)
+	} else if types.IsDataEngineV2(dataEngine) {
 		// spdk_tgt doesn't support log level option, so we don't need to pass the log level to the instance manager.
 		// The log level will be applied in the reconciliation of instance manager controller.
 		logFlagsSetting, err := imc.ds.GetSettingValueExistedByDataEngine(types.SettingNameDataEngineLogFlags, dataEngine)
@@ -2714,7 +2781,7 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 					"-c",
 					// timeout is used for the nc command to check the port availability
 					// and it should be between TimeoutSeconds and PeriodSeconds to avoid false alarms and accumulate pending nc processes.
-					getLivenessProbeCommand(dataEngine, podProbeTimeout+1),
+					getLivenessProbeCommand(dataEngine, im.Spec.DataEngineSpec.V2.InitiatorOnly, podProbeTimeout+1),
 				},
 			},
 		},
@@ -2857,14 +2924,15 @@ func (imc *InstanceManagerController) createInstanceManagerPodSpec(im *longhorn.
 		)
 	}
 
-	if types.IsDataEngineV2(dataEngine) {
+	// A hugepages volume cannot be mounted by a pod that requests no hugepages.
+	if runsSPDKTarget(im) {
 		podSpec.Spec.Containers[0].VolumeMounts = append(podSpec.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 			MountPath: "/hugepages",
-			Name:      "hugepage",
+			Name:      instanceManagerHugepageVolumeName,
 		})
 
 		podSpec.Spec.Volumes = append(podSpec.Spec.Volumes, corev1.Volume{
-			Name: "hugepage",
+			Name: instanceManagerHugepageVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				EmptyDir: &corev1.EmptyDirVolumeSource{
 					Medium: corev1.StorageMediumHugePages,

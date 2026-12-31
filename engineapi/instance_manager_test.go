@@ -3,6 +3,7 @@ package engineapi
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	iscsidevtypes "github.com/longhorn/go-iscsi-helper/types"
@@ -88,4 +89,25 @@ func TestGetBinaryAndArgsForEngineProcessUpgrade(t *testing.T) {
 
 	_, _, err = upgrade(MinCLIAPIVersionForIPFamily - 1)
 	require.ErrorContains(t, err, "requires engine CLI API version 13 or later")
+}
+
+func TestEngineFrontendTargetAddress(t *testing.T) {
+	testCases := []struct {
+		name         string
+		targetPort   int
+		remoteEngine bool
+		expected     string
+	}{
+		{name: "frontend enabled", targetPort: 20001, expected: "10.0.0.1:20001"},
+		{name: "frontend enabled, remote engine", targetPort: 20001, remoteEngine: true, expected: "10.0.0.1:20001"},
+		// The engine frontend then takes the engine to be in its own pod.
+		{name: "frontend disabled", expected: ""},
+		{name: "frontend disabled, remote engine", remoteEngine: true, expected: "10.0.0.1:8504"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &EngineFrontendInstanceCreateRequest{TargetIP: "10.0.0.1", TargetPort: tc.targetPort, RemoteEngine: tc.remoteEngine}
+			assert.Equal(t, tc.expected, engineFrontendTargetAddress(req))
+		})
+	}
 }

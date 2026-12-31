@@ -32,6 +32,11 @@ type V2DataEngineSpecApplyConfiguration struct {
 	// This field is ignored when interrupt mode is enabled, since the SPDK
 	// reactors no longer busy-poll and CPU isolation is always disabled.
 	CPUIsolationEnabled *string `json:"cpuIsolationEnabled,omitempty"`
+	// InitiatorOnly runs the instance manager as the v2 initiator of an initiator-only node: its
+	// engine frontends connect to engines on other nodes from the host network namespace.
+	// The node controller sets it from the node label node.longhorn.io/v2-data-engine-initiator-only
+	// while the instance manager has no instance, and the instance manager pod is then recreated.
+	InitiatorOnly *bool `json:"initiatorOnly,omitempty"`
 }
 
 // V2DataEngineSpecApplyConfiguration constructs a declarative configuration of the V2DataEngineSpec type for use with
@@ -53,5 +58,13 @@ func (b *V2DataEngineSpecApplyConfiguration) WithCPUMask(value string) *V2DataEn
 // If called multiple times, the CPUIsolationEnabled field is set to the value of the last call.
 func (b *V2DataEngineSpecApplyConfiguration) WithCPUIsolationEnabled(value string) *V2DataEngineSpecApplyConfiguration {
 	b.CPUIsolationEnabled = &value
+	return b
+}
+
+// WithInitiatorOnly sets the InitiatorOnly field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the InitiatorOnly field is set to the value of the last call.
+func (b *V2DataEngineSpecApplyConfiguration) WithInitiatorOnly(value bool) *V2DataEngineSpecApplyConfiguration {
+	b.InitiatorOnly = &value
 	return b
 }

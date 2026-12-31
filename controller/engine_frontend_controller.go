@@ -541,10 +541,13 @@ func (efc *EngineFrontendController) syncEngineFrontend(key string) (err error) 
 		}
 	} else if efc.isMonitoring(ef) &&
 		ef.Status.CurrentState != longhorn.InstanceStateSuspended &&
-		(ef.Status.CurrentState != longhorn.InstanceStateStarting || !ef.Status.Started) {
-		// A suspended frontend, or a started frontend that a restarted
-		// instance manager recovers, keeps its device, so keep its status
-		// and monitor. The monitor skips polling until it is running again.
+		(ef.Status.CurrentState != longhorn.InstanceStateStarting || !ef.Status.Started) &&
+		!datastore.IsEngineFrontendAwaitingInitiatorOnlyInstanceManager(ef) {
+		// A suspended frontend, a started frontend that a restarted
+		// instance manager recovers, or a frontend waiting for its
+		// initiator-only instance manager, keeps its device, so keep its
+		// status and monitor. The monitor skips polling until it is running
+		// again.
 		efc.resetAndStopMonitoring(ef)
 	}
 
@@ -735,6 +738,15 @@ func (efc *EngineFrontendController) CreateInstance(obj interface{}) (*longhorn.
 		return nil, err
 	}
 
+	remoteEngine := false
+	if ef.Spec.TargetPort == 0 && ef.Spec.EngineName != "" {
+		engine, err := efc.ds.GetEngineRO(ef.Spec.EngineName)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get engine %v for engine frontend %v", ef.Spec.EngineName, ef.Name)
+		}
+		remoteEngine = engine.Spec.NodeID != ef.Spec.NodeID
+	}
+
 	// Create initiator instance via Instance Manager
 	// Note: This requires Instance Manager to have EngineFrontendInstanceCreate method
 	return c.EngineFrontendInstanceCreate(&engineapi.EngineFrontendInstanceCreateRequest{
@@ -745,6 +757,7 @@ func (efc *EngineFrontendController) CreateInstance(obj interface{}) (*longhorn.
 		NvmeTcpNrIoQueues:             nvmeTcpNrIoQueues,
 		TargetIP:                      ef.Spec.TargetIP,
 		TargetPort:                    ef.Spec.TargetPort,
+		RemoteEngine:                  remoteEngine,
 		EngineName:                    ef.Spec.EngineName,
 		Encrypted:                     volume.Spec.Encrypted,
 		ExtraLUKS2HeaderSpaceRequired: types.IsVolumeV2EncryptedVolumeWithLuksHeaderLabelTrue(volume),

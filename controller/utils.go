@@ -294,7 +294,8 @@ func pickAttachmentTicketNodeID(ds *datastore.DataStore, log logrus.FieldLogger,
 
 // listNodesAbleToRunVolume returns the nodes that could host the volume right now: those
 // with a ready instance manager for its data engine and, for data engine v1, with its
-// engine image deployed.
+// engine image deployed. A v2 volume that needs a node for its first replica gets only the
+// nodes that can hold one (datastore NeedsV2TargetNodeToAttach).
 //
 // The engine image half matters because the two are deployed independently. An engine
 // image DaemonSet pod can go away while the instance manager keeps running, leaving a node
@@ -303,6 +304,25 @@ func listNodesAbleToRunVolume(ds *datastore.DataStore, vol *longhorn.Volume) (ma
 	attachableNodes, err := ds.ListNodesWithReadyInstanceManagerRO(vol.Spec.DataEngine)
 	if err != nil {
 		return nil, err
+	}
+
+	needsTargetNode, err := ds.NeedsV2TargetNodeToAttach(vol)
+	if err != nil {
+		return nil, err
+	}
+	if needsTargetNode {
+		for nodeID := range attachableNodes {
+			canHost, err := ds.CanHostV2Target(nodeID)
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, err
+			}
+			if !canHost {
+				delete(attachableNodes, nodeID)
+			}
+		}
 	}
 
 	image := vol.Status.CurrentImage
