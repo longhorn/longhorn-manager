@@ -663,3 +663,22 @@ func TestCollectDiskDataKeepsUnknownReplicaDataStoresOfBlockDisk(t *testing.T) {
 	assert.Equal(testBlockDiskUUID, diskInfo.DiskUUID)
 	assert.Nil(diskInfo.OrphanedReplicaDataStores, "an unknown orphaned set must be nil, not empty")
 }
+
+// An empty set would make the node controller delete the existing orphans of the disk as missing.
+func TestGetReplicaDataStoresOfNotReadyFilesystemDiskIsUnknown(t *testing.T) {
+	const diskName, diskUUID, diskPath = "fs-disk", "fs-disk-uuid", "/var/lib/longhorn"
+	node := &longhorn.Node{
+		Spec: longhorn.NodeSpec{Disks: map[string]longhorn.DiskSpec{
+			diskName: {Type: longhorn.DiskTypeFilesystem, Path: diskPath},
+		}},
+		Status: longhorn.NodeStatus{DiskStatus: map[string]*longhorn.DiskStatus{
+			diskName: {DiskUUID: diskUUID, Conditions: []longhorn.Condition{
+				{Type: longhorn.DiskConditionTypeReady, Status: longhorn.ConditionStatusFalse},
+			}},
+		}},
+	}
+
+	dataStores, err := getReplicaDataStores(longhorn.DiskTypeFilesystem, node, diskName, diskUUID, diskPath, "", nil)
+	require.NoError(t, err)
+	require.Nil(t, dataStores, "unknown replica data stores must be nil, not empty")
+}
