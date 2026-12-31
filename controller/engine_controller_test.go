@@ -6,6 +6,7 @@ import (
 	"io"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -1345,4 +1346,138 @@ func TestRunRebuildStopsWaitingForPurgeWhenEngineOwnerChanges(t *testing.T) {
 
 	require.Equal(t, 0, proxy.addCalls, "the replica must not be added while a purge runs or after the engine moved")
 	require.Equal(t, 0, proxy.purgeCalls, "the skip path must not start a purge")
+}
+
+func TestPollEngine(t *testing.T) {
+	ms := time.Millisecond
+	testCases := map[string]struct {
+		dataEngine    longhorn.DataEngineType
+		settledFrom   int // first sync call that reports settled, 0 for never
+		stopAt        int // sync call that asks to stop
+		syncDuration  time.Duration
+		expectedCalls []time.Duration
+	}{
+		"first refresh succeeds": {
+			dataEngine:    longhorn.DataEngineTypeV1,
+			settledFrom:   1,
+			stopAt:        3,
+			expectedCalls: []time.Duration{500 * ms, 5500 * ms, 10500 * ms},
+		},
+		"running state is not stored yet on the first sync": {
+			dataEngine:    longhorn.DataEngineTypeV1,
+			settledFrom:   2,
+			stopAt:        3,
+			expectedCalls: []time.Duration{500 * ms, 1000 * ms, 6000 * ms},
+		},
+		"refresh keeps failing": {
+			dataEngine: longhorn.DataEngineTypeV1,
+			stopAt:     12,
+			expectedCalls: []time.Duration{
+				500 * ms, 1000 * ms, 1500 * ms, 2000 * ms, 2500 * ms, 3000 * ms, 3500 * ms, 4000 * ms, 4500 * ms, 5000 * ms,
+				10000 * ms, 15000 * ms,
+			},
+		},
+		"v2 engine": {
+			dataEngine:    longhorn.DataEngineTypeV2,
+			settledFrom:   1,
+			stopAt:        3,
+			expectedCalls: []time.Duration{5000 * ms, 10000 * ms, 15000 * ms},
+		},
+		"v2 engine with a slow sync": {
+			dataEngine:    longhorn.DataEngineTypeV2,
+			settledFrom:   1,
+			stopAt:        3,
+			syncDuration:  3000 * ms,
+			expectedCalls: []time.Duration{5000 * ms, 10000 * ms, 15000 * ms},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				var calls []time.Duration
+				pollEngine(make(chan struct{}), getEngineMonitorStartPollInterval(tc.dataEngine), func() (needStop, settled bool) {
+					calls = append(calls, time.Since(start))
+					time.Sleep(tc.syncDuration)
+					return len(calls) == tc.stopAt, tc.settledFrom != 0 && len(calls) >= tc.settledFrom
+				})
+				require.Equal(t, tc.expectedCalls, calls)
+			})
+		})
+	}
+}
+
+func TestPollEngineStopsOnStopCh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		stopCh := make(chan struct{})
+		time.AfterFunc(700*time.Millisecond, func() { close(stopCh) })
+
+		calls := 0
+		pollEngine(stopCh, engineMonitorStartPollInterval, func() (needStop, settled bool) {
+			calls++
+			return false, false
+		})
+		require.Equal(t, 1, calls)
+		require.Equal(t, 700*time.Millisecond, time.Since(start))
+	})
+}
+
+func TestEngineMonitorSyncWithoutRefresh(t *testing.T) {
+	const engineName = "test-engine"
+	newTestEngine := func(ownerID string, state longhorn.InstanceState) *longhorn.Engine {
+		engine := &longhorn.Engine{ObjectMeta: metav1.ObjectMeta{Name: engineName, Namespace: TestNamespace}}
+		engine.Status.OwnerID = ownerID
+		engine.Status.CurrentState = state
+		return engine
+	}
+	testCases := map[string]struct {
+		engine           *longhorn.Engine
+		expectedNeedStop bool
+	}{
+		"starting engine":              {engine: newTestEngine(TestNode1, longhorn.InstanceStateStarting)},
+		"engine owned by another node": {engine: newTestEngine(TestNode2, longhorn.InstanceStateRunning), expectedNeedStop: true},
+		"deleted engine":               {expectedNeedStop: true},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			kubeClient := fake.NewSimpleClientset()                    // nolint: staticcheck
+			lhClient := lhfake.NewSimpleClientset()                    // nolint: staticcheck
+			extensionsClient := apiextensionsfake.NewSimpleClientset() // nolint: staticcheck
+			informerFactories := util.NewInformerFactories(TestNamespace, kubeClient, lhClient, 0)
+			ds := datastore.NewDataStoreForGlobal(TestNamespace, lhClient, kubeClient, extensionsClient, informerFactories)
+			if tc.engine != nil {
+				indexer := informerFactories.LhInformerFactory.Longhorn().V1beta2().Engines().Informer().GetIndexer()
+				require.NoError(t, indexer.Add(tc.engine))
+			}
+
+			monitor := &EngineMonitor{logger: logrus.New(), Name: engineName, ds: ds, controllerID: TestNode1}
+			needStop, settled := monitor.sync()
+			require.Equal(t, tc.expectedNeedStop, needStop)
+			require.False(t, settled)
+		})
+	}
+}
+
+func TestIsEngineEndpointSettled(t *testing.T) {
+	testCases := map[string]struct {
+		endpoint        string
+		disableFrontend bool
+		frontend        longhorn.VolumeFrontend
+		expected        bool
+	}{
+		"endpoint published":          {endpoint: "/dev/longhorn/vol", frontend: longhorn.VolumeFrontendBlockDev, expected: true},
+		"frontend not started yet":    {frontend: longhorn.VolumeFrontendBlockDev},
+		"frontend disabled":           {disableFrontend: true, frontend: longhorn.VolumeFrontendBlockDev, expected: true},
+		"volume without any frontend": {frontend: longhorn.VolumeFrontendEmpty, expected: true},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			engine := &longhorn.Engine{}
+			engine.Status.Endpoint = tc.endpoint
+			engine.Spec.DisableFrontend = tc.disableFrontend
+			engine.Spec.Frontend = tc.frontend
+			require.Equal(t, tc.expected, isEngineEndpointSettled(engine))
+		})
+	}
 }

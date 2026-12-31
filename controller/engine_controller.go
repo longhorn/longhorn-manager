@@ -63,6 +63,9 @@ var (
 	EnginePollInterval = 5 * time.Second
 	EnginePollTimeout  = 30 * time.Second
 
+	// engineMonitorStartPollInterval is used until the v1 endpoint is published.
+	engineMonitorStartPollInterval = 500 * time.Millisecond
+
 	EngineMonitorConflictRetryCount = 5
 
 	purgeWaitIntervalInSecond = 24 * 60 * 60
@@ -147,6 +150,10 @@ type EngineMonitor struct {
 	stopCh           chan struct{}
 	expansionBackoff *flowcontrol.Backoff
 	restoreBackoff   *flowcontrol.Backoff
+
+	startPollInterval time.Duration
+	// frontendStartFailed is set when the last refresh failed to start the v1 frontend.
+	frontendStartFailed bool
 
 	expansionUpdateTime time.Time
 
@@ -1058,6 +1065,7 @@ func (ec *EngineController) startMonitoring(e *longhorn.Engine) {
 		monitorVoluntaryStopCh: monitorVoluntaryStopCh,
 		expansionBackoff:       flowcontrol.NewBackOff(time.Second*10, time.Minute*5),
 		restoreBackoff:         flowcontrol.NewBackOff(time.Second*10, restoreMaxInterval),
+		startPollInterval:      getEngineMonitorStartPollInterval(e.Spec.DataEngine),
 		controllerID:           ec.controllerID,
 		proxyConnCounter:       ec.proxyConnCounter,
 		restoringCounter:       ec.restoringCounter,
@@ -1123,55 +1131,89 @@ func (m *EngineMonitor) Run() {
 		close(m.monitorVoluntaryStopCh)
 	}()
 
-	ticker := time.NewTicker(EnginePollInterval)
+	pollEngine(m.stopCh, m.startPollInterval, m.sync)
+}
+
+func getEngineMonitorStartPollInterval(dataEngine longhorn.DataEngineType) time.Duration {
+	if types.IsDataEngineV1(dataEngine) {
+		return engineMonitorStartPollInterval
+	}
+	// v2 endpoints come from the EngineFrontendMonitor.
+	return EnginePollInterval
+}
+
+// pollEngine polls at startInterval until sync reports the endpoint as settled, for at most EnginePollInterval.
+// One early sync is not enough, it can run before the engine controller has stored the running state.
+func pollEngine(stopCh <-chan struct{}, startInterval time.Duration, sync func() (needStop, settled bool)) {
+	startedAt := time.Now()
+	starting := startInterval < EnginePollInterval
+
+	ticker := time.NewTicker(startInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			if needStop := m.sync(); needStop {
+			needStop, settled := sync()
+			if needStop {
 				return
 			}
-		case <-m.stopCh:
+			if starting && (settled || time.Since(startedAt) >= EnginePollInterval) {
+				starting = false
+				ticker.Reset(EnginePollInterval)
+			}
+		case <-stopCh:
 			return
 		}
 	}
 }
 
-func (m *EngineMonitor) sync() bool {
+// isEngineEndpointSettled returns false while a v1 frontend is expected but its endpoint is not published yet.
+func isEngineEndpointSettled(e *longhorn.Engine) bool {
+	return e.Status.Endpoint != "" || e.Spec.DisableFrontend || e.Spec.Frontend == longhorn.VolumeFrontendEmpty
+}
+
+// sync refreshes the engine. settled ends the start phase: the endpoint is settled, or a failed frontend start
+// is retried at the normal interval.
+func (m *EngineMonitor) sync() (needStop, settled bool) {
 	for count := 0; count < EngineMonitorConflictRetryCount; count++ {
 		engine, err := m.ds.GetEngine(m.Name)
 		if err != nil {
 			if datastore.ErrorIsNotFound(err) {
 				m.logger.Warn("Stopping monitoring because the engine no longer exists")
-				return true
+				return true, false
 			}
 			utilruntime.HandleError(errors.Wrapf(err, "failed to get engine %v for monitoring", m.Name))
-			return false
+			return false, false
 		}
 
 		if engine.Status.OwnerID != m.controllerID {
 			m.logger.Warnf("Stopping monitoring the engine on this node (%v) because the engine has new ownerID %v", m.controllerID, engine.Status.OwnerID)
-			return true
+			return true, false
 		}
 
 		// engine is maybe starting
 		if engine.Status.CurrentState != longhorn.InstanceStateRunning {
-			return false
+			return false, false
 		}
 
 		// engine is upgrading
 		if isV1EngineUpgrading(engine) || len(engine.Spec.UpgradedReplicaAddressMap) != 0 {
-			return false
+			return false, false
 		}
 
-		if err := m.refresh(engine); err == nil || !apierrors.IsConflict(errors.Cause(err)) {
+		m.frontendStartFailed = false
+		err = m.refresh(engine)
+		if err == nil {
+			return false, isEngineEndpointSettled(engine)
+		}
+		if !apierrors.IsConflict(errors.Cause(err)) {
 			utilruntime.HandleError(errors.Wrapf(err, "failed to update status for engine %v", m.Name))
-			break
+			return false, m.frontendStartFailed
 		}
 		// Retry if the error is due to conflict
 	}
 
-	return false
+	return false, false
 }
 
 func (m *EngineMonitor) refresh(engine *longhorn.Engine) error {
@@ -1335,6 +1377,7 @@ func (m *EngineMonitor) refresh(engine *longhorn.Engine) error {
 			if engine.Status.Endpoint == "" && !engine.Spec.DisableFrontend && engine.Spec.Frontend != longhorn.VolumeFrontendEmpty {
 				m.logger.Infof("Starting frontend %v", engine.Spec.Frontend)
 				if err := engineClientProxy.VolumeFrontendStart(engine); err != nil {
+					m.frontendStartFailed = true
 					return errors.Wrapf(err, "failed to start frontend %v", engine.Spec.Frontend)
 				}
 			}
