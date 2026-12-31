@@ -453,7 +453,14 @@ func (nc *NodeController) syncNode(key string) (err error) {
 		return err
 	}
 
-	if err = nc.setReadyAndSchedulableConditions(node, kubeNode, managerPods); err != nil {
+	nodeReady := nc.setReadyConditionForManagerPod(node, managerPods, true)
+	nodeReady = nc.setReadyConditionForKubeNode(node, kubeNode, nodeReady)
+	if nodeReady && nc.controllerID != node.Name {
+		// Other managers only step in for a not ready node, whose own manager may be unable to report it.
+		return nil
+	}
+
+	if err = nc.setReadyAndSchedulableConditions(node, kubeNode, nodeReady); err != nil {
 		return err
 	}
 
@@ -473,6 +480,16 @@ func (nc *NodeController) syncNode(key string) (err error) {
 
 	if nc.controllerID != node.Name {
 		return nil
+	}
+
+	// No other manager records that this node is ready, so save it before a later step can fail.
+	if !reflect.DeepEqual(existingNode.Status, node.Status) {
+		updatedNode, err := nc.ds.UpdateNodeStatus(node)
+		if err != nil {
+			return err
+		}
+		node = updatedNode
+		existingNode = node.DeepCopy()
 	}
 
 	// Getting here is enough proof of life to turn on the services that might
@@ -726,6 +743,9 @@ func (nc *NodeController) enqueueKubernetesNode(obj interface{}) {
 func (nc *NodeController) syncDiskStatus(node *longhorn.Node, collectedDataInfo map[string]*monitor.CollectedDiskInfo) error {
 	nc.alignDiskSpecAndStatus(node)
 
+	// All managers write these conditions while the node is not ready, so the collected disk info must not change them.
+	nc.markAllDisksNotReadyWhenNodeNotReady(node)
+
 	monitorDiskHealth := true
 	if enabled, err := nc.ds.GetSettingAsBool(types.SettingNameNodeDiskHealthMonitoring); err != nil {
 		nc.logger.WithError(err).Warn("Failed to get node disk health monitoring setting, defaulting to enabled")
@@ -735,13 +755,19 @@ func (nc *NodeController) syncDiskStatus(node *longhorn.Node, collectedDataInfo 
 
 	notReadyDiskInfoMap, readyDiskInfoMap := nc.findNotReadyAndReadyDiskMaps(node, collectedDataInfo)
 
-	for _, diskInfoMap := range notReadyDiskInfoMap {
-		nc.updateNotReadyDiskStatusReadyCondition(node, diskInfoMap)
+	if isLonghornNodeReady(node) {
+		for _, diskInfoMap := range notReadyDiskInfoMap {
+			nc.updateNotReadyDiskStatusReadyCondition(node, diskInfoMap)
+		}
 	}
 
+	usableDisks := map[string]bool{}
 	for _, diskInfoMap := range readyDiskInfoMap {
 		nc.updateReadyDiskStatusReadyCondition(node, diskInfoMap, monitorDiskHealth)
 		nc.updateDiskStatusFileSystemType(node, diskInfoMap)
+		for diskName := range diskInfoMap {
+			usableDisks[diskName] = true
+		}
 	}
 
 	if !monitorDiskHealth {
@@ -753,7 +779,7 @@ func (nc *NodeController) syncDiskStatus(node *longhorn.Node, collectedDataInfo 
 		}
 	}
 
-	return nc.updateDiskStatusSchedulableCondition(node)
+	return nc.updateDiskStatusSchedulableCondition(node, usableDisks)
 }
 
 func (nc *NodeController) syncEnvironmentCheckConditions(node *longhorn.Node, conditions []longhorn.Condition) {
@@ -888,6 +914,7 @@ func (nc *NodeController) updateNotReadyDiskStatusReadyCondition(node *longhorn.
 
 func (nc *NodeController) updateReadyDiskStatusReadyCondition(node *longhorn.Node, diskInfoMap map[string]*monitor.CollectedDiskInfo, monitorDiskHealth bool) {
 	diskStatusMap := node.Status.DiskStatus
+	nodeReady := isLonghornNodeReady(node)
 
 	for diskName, info := range diskInfoMap {
 		diskStatus := diskStatusMap[diskName]
@@ -922,10 +949,12 @@ func (nc *NodeController) updateReadyDiskStatusReadyCondition(node *longhorn.Nod
 				diskStatus.HealthDataLastCollectedAt = metav1.Time{}
 			}
 
-			diskStatusMap[diskName].Conditions = types.SetConditionAndRecord(diskStatusMap[diskName].Conditions,
-				longhorn.DiskConditionTypeReady, longhorn.ConditionStatusTrue,
-				"", fmt.Sprintf("Disk %v(%v) on node %v is ready", diskName, diskInfoMap[diskName].Path, node.Name),
-				nc.eventRecorder, node, corev1.EventTypeNormal)
+			if nodeReady {
+				diskStatusMap[diskName].Conditions = types.SetConditionAndRecord(diskStatusMap[diskName].Conditions,
+					longhorn.DiskConditionTypeReady, longhorn.ConditionStatusTrue,
+					"", fmt.Sprintf("Disk %v(%v) on node %v is ready", diskName, diskInfoMap[diskName].Path, node.Name),
+					nc.eventRecorder, node, corev1.EventTypeNormal)
+			}
 		}
 		diskStatusMap[diskName] = diskStatus
 	}
@@ -942,8 +971,9 @@ func (nc *NodeController) updateDiskStatusFileSystemType(node *longhorn.Node, di
 	}
 }
 
-func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.Node) error {
+func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.Node, usableDisks map[string]bool) error {
 	log := getLoggerForNode(nc.logger, node)
+	nodeReady := isLonghornNodeReady(node)
 
 	diskStatusMap := node.Status.DiskStatus
 
@@ -956,14 +986,16 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 	for diskName, disk := range node.Spec.Disks {
 		diskStatus := diskStatusMap[diskName]
 
-		if types.GetCondition(diskStatus.Conditions, longhorn.DiskConditionTypeReady).Status != longhorn.ConditionStatusTrue {
+		if !usableDisks[diskName] {
 			diskStatus.StorageScheduled = 0
 			diskStatus.ScheduledReplica = map[string]int64{}
-			diskStatus.Conditions = types.SetConditionAndRecord(diskStatus.Conditions,
-				longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusFalse,
-				string(longhorn.DiskConditionReasonDiskNotReady),
-				fmt.Sprintf("Disk %v (%v) on the node %v is not ready", diskName, disk.Path, node.Name),
-				nc.eventRecorder, node, corev1.EventTypeWarning)
+			if nodeReady {
+				diskStatus.Conditions = types.SetConditionAndRecord(diskStatus.Conditions,
+					longhorn.DiskConditionTypeSchedulable, longhorn.ConditionStatusFalse,
+					string(longhorn.DiskConditionReasonDiskNotReady),
+					fmt.Sprintf("Disk %v (%v) on the node %v is not ready", diskName, disk.Path, node.Name),
+					nc.eventRecorder, node, corev1.EventTypeWarning)
+			}
 		} else {
 			// sync backing image managers
 			list, err := nc.ds.ListBackingImageManagersByDiskUUID(diskStatus.DiskUUID)
@@ -1027,6 +1059,10 @@ func (nc *NodeController) updateDiskStatusSchedulableCondition(node *longhorn.No
 			diskStatus.StorageScheduled = storageScheduled
 			diskStatus.ScheduledReplica = scheduledReplica
 			diskStatus.ScheduledBackingImage = scheduledBackingImage
+
+			if !nodeReady {
+				continue
+			}
 
 			// check disk pressure
 			info, err := nc.scheduler.GetDiskSchedulingInfo(disk, diskStatus)
@@ -2352,10 +2388,7 @@ func isNodeOrDisksEvictionRequested(node *longhorn.Node) bool {
 	return false
 }
 
-func (nc *NodeController) setReadyAndSchedulableConditions(node *longhorn.Node, kubeNode *corev1.Node, managerPods []*corev1.Pod) error {
-	nodeReady := true
-	nodeReady = nc.setReadyConditionForManagerPod(node, managerPods, nodeReady)
-	nodeReady = nc.setReadyConditionForKubeNode(node, kubeNode, nodeReady)
+func (nc *NodeController) setReadyAndSchedulableConditions(node *longhorn.Node, kubeNode *corev1.Node, nodeReady bool) error {
 	if nodeReady {
 		// Only record true if we did not already record false.
 		node.Status.Conditions = types.SetConditionAndRecord(node.Status.Conditions,
@@ -2374,48 +2407,66 @@ func (nc *NodeController) setReadyAndSchedulableConditions(node *longhorn.Node, 
 }
 
 func (nc *NodeController) setReadyConditionForManagerPod(node *longhorn.Node, managerPods []*corev1.Pod, nodeReady bool) bool {
-	nodeManagerFound := false
-	for _, pod := range managerPods {
-		if pod.Spec.NodeName == node.Name {
-			nodeManagerFound = true
-			podConditions := pod.Status.Conditions
-			for _, podCondition := range podConditions {
-				if podCondition.Type == corev1.PodReady {
-					if podCondition.Status != corev1.ConditionTrue || pod.Status.Phase != corev1.PodRunning {
-						nodeReady = false
-						node.Status.Conditions = types.SetConditionAndRecord(node.Status.Conditions,
-							longhorn.NodeConditionTypeReady, longhorn.ConditionStatusFalse,
-							string(longhorn.NodeConditionReasonManagerPodDown),
-							fmt.Sprintf("Node %v is down: manager pod %v is not running", node.Name, pod.Name),
-							nc.eventRecorder, node, corev1.EventTypeWarning)
-					}
-					break
-				}
-			}
-			break
-		}
-	}
-	if !nodeManagerFound {
-		nodeReady = false
+	pod := getManagerPodOnNode(managerPods, node.Name)
+	if pod == nil {
 		node.Status.Conditions = types.SetConditionAndRecord(node.Status.Conditions,
 			longhorn.NodeConditionTypeReady, longhorn.ConditionStatusFalse,
 			string(longhorn.NodeConditionReasonManagerPodMissing),
 			fmt.Sprintf("Manager pod is missing: node %v has no manager pod running on it", node.Name),
 			nc.eventRecorder, node, corev1.EventTypeWarning)
+		return false
+	}
+	for _, podCondition := range pod.Status.Conditions {
+		if podCondition.Type == corev1.PodReady {
+			if podCondition.Status != corev1.ConditionTrue || pod.Status.Phase != corev1.PodRunning {
+				nodeReady = false
+				node.Status.Conditions = types.SetConditionAndRecord(node.Status.Conditions,
+					longhorn.NodeConditionTypeReady, longhorn.ConditionStatusFalse,
+					string(longhorn.NodeConditionReasonManagerPodDown),
+					fmt.Sprintf("Node %v is down: manager pod %v is not running", node.Name, pod.Name),
+					nc.eventRecorder, node, corev1.EventTypeWarning)
+			}
+			break
+		}
 	}
 	return nodeReady
 }
 
-func (nc *NodeController) markAllDisksNotReadyWhenNodeNotReady(node *longhorn.Node) {
-	nodeReady := true
-	for _, con := range node.Status.Conditions {
-		if con.Type == longhorn.NodeConditionTypeReady {
-			nodeReady = con.Status == longhorn.ConditionStatusTrue
-			break
+// getManagerPodOnNode picks the same pod in every manager, even while the old and the new pod are both listed.
+func getManagerPodOnNode(managerPods []*corev1.Pod, nodeName string) *corev1.Pod {
+	var current *corev1.Pod
+	for _, pod := range managerPods {
+		if pod.Spec.NodeName != nodeName {
+			continue
+		}
+		if current == nil || isNewerManagerPod(pod, current) {
+			current = pod
 		}
 	}
+	return current
+}
 
-	if nodeReady {
+func isNewerManagerPod(a, b *corev1.Pod) bool {
+	if (a.DeletionTimestamp == nil) != (b.DeletionTimestamp == nil) {
+		return a.DeletionTimestamp == nil
+	}
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return b.CreationTimestamp.Before(&a.CreationTimestamp)
+	}
+	return a.Name > b.Name
+}
+
+func isLonghornNodeReady(node *longhorn.Node) bool {
+	for _, con := range node.Status.Conditions {
+		if con.Type == longhorn.NodeConditionTypeReady {
+			return con.Status == longhorn.ConditionStatusTrue
+		}
+	}
+	return true
+}
+
+func (nc *NodeController) markAllDisksNotReadyWhenNodeNotReady(node *longhorn.Node) {
+	if isLonghornNodeReady(node) {
 		return
 	}
 

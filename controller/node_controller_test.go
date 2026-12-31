@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,7 @@ import (
 	. "gopkg.in/check.v1"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
@@ -24,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	fake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	lhtypes "github.com/longhorn/go-common-libs/types"
 
@@ -210,8 +213,8 @@ func (s *NodeControllerSuite) TestManagerPodUp(c *C) {
 			},
 			TestNode2: {
 				Conditions: []longhorn.Condition{
-					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 				},
 			},
 		},
@@ -298,8 +301,8 @@ func (s *NodeControllerSuite) TestManagerPodDown(c *C) {
 			},
 			TestNode2: {
 				Conditions: []longhorn.Condition{
-					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 				},
 			},
 		},
@@ -386,8 +389,8 @@ func (s *NodeControllerSuite) TestKubeNodeDown(c *C) {
 			},
 			TestNode2: {
 				Conditions: []longhorn.Condition{
-					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 				},
 			},
 		},
@@ -474,8 +477,8 @@ func (s *NodeControllerSuite) TestKubeNodePressure(c *C) {
 			},
 			TestNode2: {
 				Conditions: []longhorn.Condition{
-					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 				},
 			},
 		},
@@ -616,8 +619,8 @@ func (s *NodeControllerSuite) TestUpdateDiskStatus(c *C) {
 			},
 			TestNode2: {
 				Conditions: []longhorn.Condition{
-					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 				},
 				DiskStatus: map[string]*longhorn.DiskStatus{
 					TestDiskID1: {
@@ -768,8 +771,8 @@ func (s *NodeControllerSuite) TestCleanDiskStatus(c *C) {
 			},
 			TestNode2: {
 				Conditions: []longhorn.Condition{
-					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 				},
 				DiskStatus: map[string]*longhorn.DiskStatus{
 					TestDiskID1: {
@@ -927,8 +930,8 @@ func (s *NodeControllerSuite) TestDisableDiskOnFilesystemChange(c *C) {
 			},
 			TestNode2: {
 				Conditions: []longhorn.Condition{
-					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+					newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+					newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 				},
 				DiskStatus: map[string]*longhorn.DiskStatus{
 					TestDiskID1: {
@@ -1554,11 +1557,6 @@ func (s *NodeControllerSuite) TestEventOnNotReady(c *C) {
 
 	expectation := &NodeControllerExpectation{
 		events: map[string]*corev1.Event{
-			"node2-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Node test-node-name-2 is ready",
-			},
 			"node-schedulable": {
 				Type:    "Normal",
 				Reason:  "Schedulable",
@@ -1573,11 +1571,6 @@ func (s *NodeControllerSuite) TestEventOnNotReady(c *C) {
 				Type:    "Warning",
 				Reason:  "Schedulable",
 				Message: "Waiting for disk fsid (/var/lib/longhorn) on node test-node-name-1 to be schedulable",
-			},
-			"disk-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Disk fsid(/var/lib/longhorn) on node test-node-name-1 is ready",
 			},
 			"node1-not-ready": {
 				Type:    "Warning",
@@ -1655,11 +1648,6 @@ func (s *NodeControllerSuite) TestEventOnDiskPressure(c *C) {
 
 	expectation := &NodeControllerExpectation{
 		events: map[string]*corev1.Event{
-			"node2-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Node test-node-name-2 is ready",
-			},
 			"node-schedulable": {
 				Type:    "Normal",
 				Reason:  "Schedulable",
@@ -1674,11 +1662,6 @@ func (s *NodeControllerSuite) TestEventOnDiskPressure(c *C) {
 				Type:    "Warning",
 				Reason:  "Schedulable",
 				Message: "Waiting for disk fsid (/var/lib/longhorn) on node test-node-name-1 to be schedulable",
-			},
-			"disk-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Disk fsid(/var/lib/longhorn) on node test-node-name-1 is ready",
 			},
 			"node1-disk-pressure": {
 				Type:    "Warning",
@@ -1756,11 +1739,6 @@ func (s *NodeControllerSuite) TestEventOnMemoryPressure(c *C) {
 
 	expectation := &NodeControllerExpectation{
 		events: map[string]*corev1.Event{
-			"node2-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Node test-node-name-2 is ready",
-			},
 			"node-schedulable": {
 				Type:    "Normal",
 				Reason:  "Schedulable",
@@ -1775,11 +1753,6 @@ func (s *NodeControllerSuite) TestEventOnMemoryPressure(c *C) {
 				Type:    "Warning",
 				Reason:  "Schedulable",
 				Message: "Waiting for disk fsid (/var/lib/longhorn) on node test-node-name-1 to be schedulable",
-			},
-			"disk-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Disk fsid(/var/lib/longhorn) on node test-node-name-1 is ready",
 			},
 			"node1-memory-pressure": {
 				Type:    "Warning",
@@ -1857,11 +1830,6 @@ func (s *NodeControllerSuite) TestEventOnPidPressure(c *C) {
 
 	expectation := &NodeControllerExpectation{
 		events: map[string]*corev1.Event{
-			"node2-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Node test-node-name-2 is ready",
-			},
 			"node-schedulable": {
 				Type:    "Normal",
 				Reason:  "Schedulable",
@@ -1876,11 +1844,6 @@ func (s *NodeControllerSuite) TestEventOnPidPressure(c *C) {
 				Type:    "Warning",
 				Reason:  "Schedulable",
 				Message: "Waiting for disk fsid (/var/lib/longhorn) on node test-node-name-1 to be schedulable",
-			},
-			"disk-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Disk fsid(/var/lib/longhorn) on node test-node-name-1 is ready",
 			},
 			"node1-pid-pressure": {
 				Type:    "Warning",
@@ -1958,11 +1921,6 @@ func (s *NodeControllerSuite) TestEventOnNetworkPressure(c *C) {
 
 	expectation := &NodeControllerExpectation{
 		events: map[string]*corev1.Event{
-			"node2-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Node test-node-name-2 is ready",
-			},
 			"node-schedulable": {
 				Type:    "Normal",
 				Reason:  "Schedulable",
@@ -1977,11 +1935,6 @@ func (s *NodeControllerSuite) TestEventOnNetworkPressure(c *C) {
 				Type:    "Warning",
 				Reason:  "Schedulable",
 				Message: "Waiting for disk fsid (/var/lib/longhorn) on node test-node-name-1 to be schedulable",
-			},
-			"disk-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Disk fsid(/var/lib/longhorn) on node test-node-name-1 is ready",
 			},
 			"node1-network-pressure": {
 				Type:    "Warning",
@@ -2069,11 +2022,6 @@ func (s *NodeControllerSuite) TestNoEventOnUnknownTrueNodeCondition(c *C) {
 				Type:    "Normal",
 				Reason:  "Ready",
 				Message: "Node test-node-name-1 is ready",
-			},
-			"node2-ready": {
-				Type:    "Normal",
-				Reason:  "Ready",
-				Message: "Node test-node-name-2 is ready",
 			},
 			"node-schedulable": {
 				Type:    "Normal",
@@ -2590,8 +2538,8 @@ CONFIG_NFS_V4_2=y`
 					},
 					TestNode2: {
 						Conditions: []longhorn.Condition{
-							newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusTrue, ""),
-							newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusTrue, ""),
+							newNodeCondition(longhorn.NodeConditionTypeSchedulable, longhorn.ConditionStatusUnknown, ""),
+							newNodeCondition(longhorn.NodeConditionTypeReady, longhorn.ConditionStatusUnknown, ""),
 						},
 					},
 				},
@@ -4064,4 +4012,236 @@ func TestSyncOrphansKeepsOrphansOfDiskWithUnknownDataStores(t *testing.T) {
 			require.NoError(t, err, "the orphan must be kept")
 		})
 	}
+}
+
+func newNodeStatusWriterFixture(kubeNode1, kubeNode2 *corev1.Node) *NodeControllerFixture {
+	return &NodeControllerFixture{
+		lhNodes: map[string]*longhorn.Node{
+			TestNode1: newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, ""),
+			TestNode2: newNode(TestNode2, TestNamespace, true, longhorn.ConditionStatusFalse, longhorn.NodeConditionReasonManagerPodDown),
+		},
+		lhSettings: map[string]*longhorn.Setting{
+			string(types.SettingNameDefaultInstanceManagerImage): newDefaultInstanceManagerImageSetting(),
+		},
+		lhInstanceManagers: map[string]*longhorn.InstanceManager{
+			TestInstanceManagerName: DefaultInstanceManagerTestNode1,
+		},
+		lhOrphans: map[string]*longhorn.Orphan{
+			DefaultOrphanTestNode1.Name: DefaultOrphanTestNode1,
+		},
+		pods: map[string]*corev1.Pod{
+			TestDaemon1: newDaemonPod(corev1.PodRunning, TestDaemon1, TestNamespace, TestNode1, TestIP1, &MountPropagationBidirectional),
+			TestDaemon2: newDaemonPod(corev1.PodRunning, TestDaemon2, TestNamespace, TestNode2, TestIP2, &MountPropagationBidirectional),
+		},
+		nodes: map[string]*corev1.Node{
+			TestNode1: kubeNode1,
+			TestNode2: kubeNode2,
+		},
+	}
+}
+
+func newKubernetesNodeWithConditions(name string, ready, memoryPressure corev1.ConditionStatus) *corev1.Node {
+	return newKubernetesNode(name, ready, corev1.ConditionFalse, memoryPressure, corev1.ConditionFalse, corev1.ConditionFalse, corev1.ConditionTrue)
+}
+
+func (s *NodeControllerSuite) runNodeMonitorsOnce(c *C) {
+	c.Assert(s.controller.diskMonitor.RunOnce(), IsNil)
+	c.Assert(s.controller.environmentCheckMonitor.RunOnce(), IsNil)
+	c.Assert(s.controller.cpuPolicyCheckMonitor.RunOnce(), IsNil)
+}
+
+func (s *NodeControllerSuite) syncNodeAndCountStatusWrites(c *C, nc *NodeController, nodeName string) (*longhorn.Node, int) {
+	s.lhClient.ClearActions()
+	c.Assert(nc.syncNode(TestNamespace+"/"+nodeName), IsNil)
+	writes := 0
+	for _, action := range s.lhClient.Actions() {
+		if action.Matches("update", "nodes/status") {
+			writes++
+		}
+	}
+	node, err := s.lhClient.LonghornV1beta2().Nodes(TestNamespace).Get(context.TODO(), nodeName, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(s.lhNodeIndexer.Update(node.DeepCopy()), IsNil)
+	return node, writes
+}
+
+func (s *NodeControllerSuite) TestOtherManagerLeavesReadyNodeStatus(c *C) {
+	kubeNode2 := newKubernetesNodeWithConditions(TestNode2, corev1.ConditionTrue, corev1.ConditionFalse)
+	kubeNode2.Spec.Unschedulable = true
+	s.initTest(c, newNodeStatusWriterFixture(
+		newKubernetesNodeWithConditions(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse), kubeNode2))
+
+	_, writes := s.syncNodeAndCountStatusWrites(c, s.controller, TestNode2)
+	c.Assert(writes, Equals, 0)
+	c.Assert(s.eventRecorder.Events, HasLen, 0)
+}
+
+func (s *NodeControllerSuite) TestOtherManagerReportsNotReadyNode(c *C) {
+	kubeNode2 := newKubernetesNodeWithConditions(TestNode2, corev1.ConditionFalse, corev1.ConditionFalse)
+	kubeNode2.Spec.Unschedulable = true
+	s.initTest(c, newNodeStatusWriterFixture(
+		newKubernetesNodeWithConditions(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse), kubeNode2))
+
+	node, writes := s.syncNodeAndCountStatusWrites(c, s.controller, TestNode2)
+	c.Assert(writes, Equals, 1)
+	ready := types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeReady)
+	c.Assert(ready.Status, Equals, longhorn.ConditionStatusFalse)
+	c.Assert(ready.Reason, Equals, longhorn.NodeConditionReasonKubernetesNodeNotReady)
+	schedulable := types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeSchedulable)
+	c.Assert(schedulable.Status, Equals, longhorn.ConditionStatusFalse)
+	c.Assert(node.Status.DiskStatus, Not(HasLen), 0)
+	for _, disk := range node.Status.DiskStatus {
+		c.Assert(types.GetCondition(disk.Conditions, longhorn.DiskConditionTypeReady).Reason, Equals, string(longhorn.DiskConditionReasonNodeNotReady))
+	}
+}
+
+func (s *NodeControllerSuite) TestManagersAgreeOnNotReadyNodeStatus(c *C) {
+	for _, tc := range []struct {
+		name                  string
+		ready, memoryPressure corev1.ConditionStatus
+		diskFailed            bool
+	}{
+		{"kubelet stopped", corev1.ConditionUnknown, corev1.ConditionFalse, false},
+		{"kubelet stopped, disk failed", corev1.ConditionUnknown, corev1.ConditionFalse, true},
+		{"memory pressure", corev1.ConditionTrue, corev1.ConditionTrue, false},
+	} {
+		c.Log(tc.name)
+		s.SetUpTest(c)
+		s.initTest(c, newNodeStatusWriterFixture(
+			newKubernetesNodeWithConditions(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse),
+			newKubernetesNodeWithConditions(TestNode2, corev1.ConditionTrue, corev1.ConditionFalse)))
+		s.runNodeMonitorsOnce(c)
+		other, err := newTestNodeController(s.lhClient, s.kubeClient, s.extensionsClient, s.informerFactories, s.eventRecorder, TestNode2)
+		c.Assert(err, IsNil)
+
+		healthy, _ := s.syncNodeAndCountStatusWrites(c, s.controller, TestNode1)
+		c.Assert(types.GetCondition(healthy.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeReady).Status, Equals, longhorn.ConditionStatusTrue)
+		if tc.diskFailed {
+			// The monitor keeps reporting the original UUID, so the manager of the node sees a not ready disk.
+			healthy.Status.DiskStatus[TestDiskID1].DiskUUID = "replaced"
+			_, err := s.lhClient.LonghornV1beta2().Nodes(TestNamespace).UpdateStatus(context.TODO(), healthy, metav1.UpdateOptions{})
+			c.Assert(err, IsNil)
+			c.Assert(s.lhNodeIndexer.Update(healthy.DeepCopy()), IsNil)
+		}
+
+		c.Assert(s.nodeIndexer.Update(newKubernetesNodeWithConditions(TestNode1, tc.ready, tc.memoryPressure)), IsNil)
+		_, writes := s.syncNodeAndCountStatusWrites(c, other, TestNode1)
+		c.Assert(writes, Equals, 1)
+		// The manager of the node may still update what only it knows, such as the capacity of a failed disk.
+		s.syncNodeAndCountStatusWrites(c, s.controller, TestNode1)
+		for i := 0; i < 3; i++ {
+			_, writes = s.syncNodeAndCountStatusWrites(c, other, TestNode1)
+			c.Assert(writes, Equals, 0)
+			node, writes := s.syncNodeAndCountStatusWrites(c, s.controller, TestNode1)
+			c.Assert(writes, Equals, 0)
+			c.Assert(types.GetCondition(node.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeReady).Reason, Equals, string(longhorn.DiskConditionReasonNodeNotReady))
+			if !tc.diskFailed {
+				c.Assert(node.Status.DiskStatus[TestDiskID1].StorageMaximum, Equals, healthy.Status.DiskStatus[TestDiskID1].StorageMaximum)
+			}
+		}
+
+		if tc.diskFailed {
+			continue
+		}
+		c.Assert(s.nodeIndexer.Update(newKubernetesNodeWithConditions(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse)), IsNil)
+		_, writes = s.syncNodeAndCountStatusWrites(c, other, TestNode1)
+		c.Assert(writes, Equals, 0)
+		node, _ := s.syncNodeAndCountStatusWrites(c, s.controller, TestNode1)
+		c.Assert(types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeReady).Status, Equals, longhorn.ConditionStatusTrue)
+		c.Assert(types.GetCondition(node.Status.DiskStatus[TestDiskID1].Conditions, longhorn.DiskConditionTypeReady).Status, Equals, longhorn.ConditionStatusTrue)
+	}
+}
+
+func (s *NodeControllerSuite) TestNodeReadyIsSavedWhenLaterStepFails(c *C) {
+	fixture := newNodeStatusWriterFixture(
+		newKubernetesNodeWithConditions(TestNode1, corev1.ConditionTrue, corev1.ConditionFalse),
+		newKubernetesNodeWithConditions(TestNode2, corev1.ConditionTrue, corev1.ConditionFalse))
+	fixture.lhNodes[TestNode1] = newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusFalse, longhorn.NodeConditionReasonKubernetesNodeNotReady)
+	s.initTest(c, fixture)
+	s.runNodeMonitorsOnce(c)
+	s.kubeClient.PrependReactor("update", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("injected failure")
+	})
+
+	c.Assert(s.controller.syncNode(TestNamespace+"/"+TestNode1), ErrorMatches, ".*injected failure.*")
+	node, err := s.lhClient.LonghornV1beta2().Nodes(TestNamespace).Get(context.TODO(), TestNode1, metav1.GetOptions{})
+	c.Assert(err, IsNil)
+	c.Assert(types.GetCondition(node.Status.Conditions, longhorn.NodeConditionTypeReady).Status, Equals, longhorn.ConditionStatusTrue)
+}
+
+func (s *NodeControllerSuite) TestReadyConditionWithTwoManagerPods(c *C) {
+	now := metav1.Now()
+	newPod := func(name string, age time.Duration, deleting, ready bool) *corev1.Pod {
+		phase := corev1.PodRunning
+		if !ready {
+			phase = corev1.PodPending
+		}
+		pod := newDaemonPod(phase, name, TestNamespace, TestNode1, TestIP1, nil)
+		pod.CreationTimestamp = metav1.NewTime(now.Add(-age))
+		if deleting {
+			pod.DeletionTimestamp = &now
+		}
+		return pod
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second *corev1.Pod
+		ready         bool
+	}{
+		{"old pod is terminating", newPod("old", time.Hour, true, false), newPod("new", 0, false, true), true},
+		{"old pod is terminating and still ready", newPod("old", time.Hour, true, true), newPod("new", 0, false, false), false},
+		{"both are terminating", newPod("old", time.Hour, true, true), newPod("new", 0, true, false), false},
+		{"none is terminating", newPod("old", time.Hour, false, false), newPod("new", 0, false, true), true},
+	} {
+		c.Log(tc.name)
+		for _, pods := range [][]*corev1.Pod{{tc.first, tc.second}, {tc.second, tc.first}} {
+			node := newNode(TestNode1, TestNamespace, true, longhorn.ConditionStatusTrue, "")
+			c.Assert(s.controller.setReadyConditionForManagerPod(node, pods, true), Equals, tc.ready)
+		}
+	}
+}
+
+func (s *NodeControllerSuite) TestDiskChangesOnNotReadyNode(c *C) {
+	fixture := newNodeStatusWriterFixture(
+		newKubernetesNodeWithConditions(TestNode1, corev1.ConditionTrue, corev1.ConditionTrue),
+		newKubernetesNodeWithConditions(TestNode2, corev1.ConditionTrue, corev1.ConditionFalse))
+	node := fixture.lhNodes[TestNode1]
+	removed := *node.Status.DiskStatus[TestDiskID1]
+	removed.DiskUUID, removed.DiskPath = "removed-uuid", "/mnt/removed"
+	node.Status.DiskStatus["removed"] = &removed
+	node.Status.DiskStatus[TestDiskID1].ScheduledReplica = map[string]int64{"deleted-replica": TestVolumeSize}
+	node.Status.DiskStatus[TestDiskID1].StorageScheduled = TestVolumeSize
+	node.Spec.Disks["added"] = longhorn.DiskSpec{Type: longhorn.DiskTypeFilesystem, Path: "/mnt/added", AllowScheduling: true}
+	volume := newVolume(TestVolumeName, 1)
+	replica := newReplicaForVolume(volume, newEngineForVolume(volume), TestNode1, TestDiskID1)
+	replica.Spec.VolumeSize = TestVolumeSize
+	fixture.lhReplicas = []*longhorn.Replica{replica}
+	s.initTest(c, fixture)
+
+	const storageMaximum = int64(10 * TestVolumeSize)
+	collected := map[string]*monitor.CollectedDiskInfo{}
+	for diskName, disk := range node.Spec.Disks {
+		stat := &lhtypes.DiskStat{DiskID: "fsid-" + diskName, Type: "ext4", StorageMaximum: storageMaximum, StorageAvailable: storageMaximum}
+		collected[diskName] = monitor.NewDiskInfo(diskName, diskName, disk.Path, longhorn.DiskDriverNone, false, stat, nil, "", "", "")
+	}
+	node = node.DeepCopy()
+	node.Status.Conditions = types.SetCondition(node.Status.Conditions, longhorn.NodeConditionTypeReady, longhorn.ConditionStatusFalse,
+		longhorn.NodeConditionReasonKubernetesNodePressure, "")
+	c.Assert(s.controller.syncDiskStatus(node, collected), IsNil)
+
+	c.Assert(node.Status.DiskStatus["removed"], IsNil)
+	c.Assert(node.Status.DiskStatus["added"], NotNil)
+	c.Assert(node.Status.DiskStatus[TestDiskID1].ScheduledReplica, DeepEquals, map[string]int64{replica.Name: TestVolumeSize})
+	c.Assert(node.Status.DiskStatus[TestDiskID1].StorageScheduled, Equals, int64(TestVolumeSize))
+	for _, disk := range node.Status.DiskStatus {
+		c.Assert(disk.StorageMaximum, Equals, storageMaximum)
+		for _, conditionType := range []string{longhorn.DiskConditionTypeReady, longhorn.DiskConditionTypeSchedulable} {
+			condition := types.GetCondition(disk.Conditions, conditionType)
+			c.Assert(condition.Status, Equals, longhorn.ConditionStatusFalse)
+			c.Assert(condition.Reason, Equals, string(longhorn.DiskConditionReasonNodeNotReady))
+		}
+	}
+	kubeNode, err := s.controller.ds.GetKubernetesNodeRO(TestNode1)
+	c.Assert(err, IsNil)
+	c.Assert(s.controller.syncReplicaEvictionRequested(node, kubeNode), IsNil)
 }

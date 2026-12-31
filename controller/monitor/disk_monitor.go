@@ -511,7 +511,7 @@ func getReplicaDataStores(diskType longhorn.DiskType, node *longhorn.Node, diskN
 
 func getReplicaDirectoryNames(node *longhorn.Node, diskName, diskUUID, diskPath string) (map[string]string, error) {
 	if !canCollectDiskData(node, diskName, diskUUID, diskPath) {
-		return map[string]string{}, nil
+		return nil, nil
 	}
 
 	possibleReplicaDirectoryNames, err := util.GetPossibleReplicaDirectoryNames(diskPath)
