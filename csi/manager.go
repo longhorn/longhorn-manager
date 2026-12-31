@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/sirupsen/logrus"
 
 	longhornclient "github.com/longhorn/longhorn-manager/client"
@@ -25,7 +26,7 @@ func GetCSIManager() *Manager {
 	return &Manager{}
 }
 
-func (m *Manager) Run(driverName, nodeID, endpoint, identityVersion, managerURL string, volumeGroupSnapshotEnabled bool) error {
+func (m *Manager) Run(driverName, nodeID, endpoint, controllerEndpoint, identityVersion, managerURL string, volumeGroupSnapshotEnabled bool) error {
 	logrus.Infof("CSI Driver: %v version: %v, manager URL %v, volume group snapshot enabled %v", driverName, identityVersion, managerURL, volumeGroupSnapshotEnabled)
 
 	// Longhorn API Client
@@ -52,11 +53,57 @@ func (m *Manager) Run(driverName, nodeID, endpoint, identityVersion, managerURL 
 		return errors.Wrap(err, "failed to create CSI group controller server")
 	}
 
-	s := NewNonBlockingGRPCServer()
-	s.Start(endpoint, m.ids, m.cs, m.ns, m.gcs)
-	s.Wait()
+	servers := startPluginServers(endpoint, controllerEndpoint, CSISidecarGroupID, m.ids, m.cs, m.ns, m.gcs)
+	servers.Wait()
 
-	return nil
+	return errors.New("CSI gRPC servers stopped")
+}
+
+// pluginServers serves the plugin on two endpoints. The main endpoint serves
+// every service from a root-only socket, for kubelet and the sidecars in the
+// plugin pod. The controller sidecars run as non-root members of a group and
+// connect to the controller endpoint, which gives that group the identity,
+// controller and group controller services but not the node service.
+type pluginServers struct {
+	server           *NonBlockingGRPCServer
+	controllerServer *NonBlockingGRPCServer
+}
+
+func startPluginServers(endpoint, controllerEndpoint string, controllerGroupID int, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer, gcs *GroupControllerServer) *pluginServers {
+	server := NewNonBlockingGRPCServer()
+	server.Start(endpoint, ids, cs, ns, gcs)
+
+	controllerServer := NewNonBlockingGRPCServer(WithSocketGroup(controllerGroupID))
+	controllerServer.Start(controllerEndpoint, ids, cs, nil, gcs)
+
+	return &pluginServers{
+		server:           server,
+		controllerServer: controllerServer,
+	}
+}
+
+// Wait returns once both servers have stopped. When one stops, it stops the
+// other, so the plugin exits and restarts with both endpoints rather than
+// running on with one.
+func (p *pluginServers) Wait() {
+	stopped := make(chan struct{}, 2)
+	go func() {
+		p.server.Wait()
+		stopped <- struct{}{}
+	}()
+	go func() {
+		p.controllerServer.Wait()
+		stopped <- struct{}{}
+	}()
+
+	<-stopped
+	p.ForceStop()
+	<-stopped
+}
+
+func (p *pluginServers) ForceStop() {
+	p.server.ForceStop()
+	p.controllerServer.ForceStop()
 }
 
 func initRancherClient(clientOpts *longhornclient.ClientOpts) (*longhornclient.RancherClient, error) {

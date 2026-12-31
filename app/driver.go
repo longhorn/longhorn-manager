@@ -399,6 +399,16 @@ func deployCSIDriver(kubeClient *clientset.Clientset, lhClient *lhclientset.Clie
 		return err
 	}
 
+	// Deploy the plugin before the controller sidecars. The sidecars connect
+	// to the plugin's controller endpoint, which older plugins don't serve.
+	// The plugin DaemonSet is deleted and recreated, so deploying it first
+	// keeps new sidecar pods from starting against old plugin pods. Old
+	// sidecars use the main endpoint and work with either plugin.
+	pluginDeployment := csi.NewPluginDeployment(namespace, serviceAccountName, csiNodeDriverRegistrarImage, csiLivenessProbeImage, managerImage, managerURL, rootDir, tolerations, string(tolerationsByte), priorityClass, registrySecret, imagePullPolicy, nodeSelector, endpointNetworkForRWXVolumeSetting, resourceLimits, volumeGroupSnapshotEnabled)
+	if err := pluginDeployment.Deploy(kubeClient); err != nil {
+		return err
+	}
+
 	attacherDeployment := csi.NewAttacherDeployment(namespace, types.CSIControllerServiceAccountName, csiAttacherImage, rootDir, csiAttacherReplicaCount, csiPodAntiAffinityPreset, tolerations, string(tolerationsByte), priorityClass, registrySecret, imagePullPolicy, nodeSelector, resourceLimits.CSIAttacher)
 	if err := attacherDeployment.Deploy(kubeClient); err != nil {
 		return err
@@ -416,11 +426,6 @@ func deployCSIDriver(kubeClient *clientset.Clientset, lhClient *lhclientset.Clie
 
 	snapshotterDeployment := csi.NewSnapshotterDeployment(namespace, types.CSIControllerServiceAccountName, csiSnapshotterImage, rootDir, csiSnapshotterReplicaCount, csiPodAntiAffinityPreset, tolerations, string(tolerationsByte), priorityClass, registrySecret, imagePullPolicy, nodeSelector, resourceLimits.CSISnapshotter, volumeGroupSnapshotEnabled)
 	if err := snapshotterDeployment.Deploy(kubeClient); err != nil {
-		return err
-	}
-
-	pluginDeployment := csi.NewPluginDeployment(namespace, serviceAccountName, csiNodeDriverRegistrarImage, csiLivenessProbeImage, managerImage, managerURL, rootDir, tolerations, string(tolerationsByte), priorityClass, registrySecret, imagePullPolicy, nodeSelector, endpointNetworkForRWXVolumeSetting, resourceLimits, volumeGroupSnapshotEnabled)
-	if err := pluginDeployment.Deploy(kubeClient); err != nil {
 		return err
 	}
 
