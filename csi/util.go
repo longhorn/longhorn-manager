@@ -42,6 +42,7 @@ const (
 	nsmounterPath = "/usr/local/sbin/nsmounter"
 
 	tempTestMountPointValidStatusFile = ".longhorn-volume-mount-point-test.tmp"
+	mountPointProbeFileAttempts       = 3
 )
 
 func logCSIRequest(log *logrus.Entry, function string, req any) {
@@ -471,8 +472,18 @@ func syncMountPointDirectory(targetPath string) error {
 
 	// it would not always return `Input/Output Error` or `read-only file system` errors if we only use ReadDir() or Readdirnames() without an I/O operation
 	// an I/O operation will make the targetPath mount point invalid immediately
-	tempFile := path.Join(targetPath, tempTestMountPointValidStatusFile)
-	f, err := os.OpenFile(tempFile, os.O_CREATE|os.O_RDWR|os.O_SYNC|os.O_TRUNC, 0666)
+	// The mount point is the volume root, which the workload controls. Create the probe file exclusively, so that a
+	// symlink placed there is never followed, and under a unique name, so that concurrent probes do not collide.
+	// A name that is already taken does not mean the mount is broken, so try another one.
+	var tempFile string
+	var f *os.File
+	for range mountPointProbeFileAttempts {
+		tempFile = path.Join(targetPath, tempTestMountPointValidStatusFile+"."+util.RandomID())
+		f, err = os.OpenFile(tempFile, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_SYNC|unix.O_NOFOLLOW, 0666)
+		if !errors.Is(err, os.ErrExist) {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -514,7 +525,8 @@ func ensureMountPoint(path string, mounter mount.Interface) (bool, error) {
 	}
 
 	IsCorruptedMnt := mount.IsCorruptedMnt(err)
-	if !IsCorruptedMnt {
+	// Only probe a mounted path: a probe file left in the bare directory by a crash would block its removal later.
+	if isMnt && !IsCorruptedMnt {
 		logrus.Infof("Mount point %v try opening and syncing dir to make sure it's healthy", path)
 		if err := syncMountPointDirectory(path); err != nil {
 			logrus.WithError(err).Warnf("Mount point %v was identified as corrupt by opening and syncing", path)

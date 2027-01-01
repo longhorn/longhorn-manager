@@ -1,19 +1,24 @@
 package csi
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"k8s.io/mount-utils"
 
 	longhornclient "github.com/longhorn/longhorn-manager/client"
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
@@ -487,4 +492,142 @@ func TestCheckVolumeEndpointNetwork(t *testing.T) {
 	err := checkVolumeEndpointNetwork(volume)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.ErrorContains(t, err, "volume test-vol uses endpoint network kube-system/rwx-net-a")
+}
+
+func TestSyncMountPointDirectory(t *testing.T) {
+	const outsideContent = "content outside the mount point"
+
+	tests := map[string]struct {
+		// prepare puts an entry with the probe name prefix in the mount point and returns the path outside of it to check.
+		prepare       func(t *testing.T, probeFile, outsideDir string) string
+		outsideExists bool
+	}{
+		"no probe file": {},
+		"stale regular file": {
+			prepare: func(t *testing.T, probeFile, outsideDir string) string {
+				require.NoError(t, os.WriteFile(probeFile, []byte("stale"), 0644))
+				return ""
+			},
+		},
+		"symlink to a missing file": {
+			prepare: func(t *testing.T, probeFile, outsideDir string) string {
+				outsideFile := filepath.Join(outsideDir, "missing")
+				require.NoError(t, os.Symlink(outsideFile, probeFile))
+				return outsideFile
+			},
+		},
+		"symlink to an existing file": {
+			prepare: func(t *testing.T, probeFile, outsideDir string) string {
+				outsideFile := filepath.Join(outsideDir, "existing")
+				require.NoError(t, os.WriteFile(outsideFile, []byte(outsideContent), 0600))
+				require.NoError(t, os.Symlink(outsideFile, probeFile))
+				return outsideFile
+			},
+			outsideExists: true,
+		},
+		"directory": {
+			prepare: func(t *testing.T, probeFile, outsideDir string) string {
+				require.NoError(t, os.Mkdir(probeFile, 0755))
+				return ""
+			},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			mountPoint := t.TempDir()
+			outsideDir := t.TempDir()
+			probeFile := filepath.Join(mountPoint, tempTestMountPointValidStatusFile)
+
+			outsideFile := ""
+			if tc.prepare != nil {
+				outsideFile = tc.prepare(t, probeFile, outsideDir)
+			}
+
+			require.NoError(t, syncMountPointDirectory(mountPoint))
+
+			leftovers, err := filepath.Glob(probeFile + ".*")
+			require.NoError(t, err)
+			assert.Empty(t, leftovers, "the probe must remove its own file")
+
+			if outsideFile == "" {
+				return
+			}
+			content, err := os.ReadFile(outsideFile)
+			if !tc.outsideExists {
+				assert.True(t, os.IsNotExist(err), "%v must not be created, err=%v", outsideFile, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, outsideContent, string(content))
+		})
+	}
+
+	// A fixed random source makes util.RandomID() predictable, so an entry can be put at the name the probe opens:
+	// 16 zero bytes give "00000000" and 16 bytes of 0x11 give "11111111".
+	collisionTests := map[string]struct {
+		randomSource  []byte
+		expectedIsMnt bool
+	}{
+		"probe file name taken once": {
+			randomSource:  append(make([]byte, 16), bytes.Repeat([]byte{0x11}, 16)...),
+			expectedIsMnt: true,
+		},
+		"probe file name taken on every attempt": {
+			randomSource:  make([]byte, 16*mountPointProbeFileAttempts),
+			expectedIsMnt: false,
+		},
+	}
+	for name, tc := range collisionTests {
+		t.Run(name, func(t *testing.T) {
+			mountPoint := t.TempDir()
+			outsideFile := filepath.Join(t.TempDir(), "existing")
+			require.NoError(t, os.WriteFile(outsideFile, []byte(outsideContent), 0600))
+			takenFile := filepath.Join(mountPoint, tempTestMountPointValidStatusFile+".00000000")
+			require.NoError(t, os.Symlink(outsideFile, takenFile))
+
+			uuid.SetRand(bytes.NewReader(tc.randomSource))
+			t.Cleanup(func() { uuid.SetRand(nil) })
+
+			// ensureMountPoint unmounts the path and returns false when the probe fails.
+			mounter := mount.NewFakeMounter([]mount.MountPoint{{Device: "/dev/longhorn/vol", Path: mountPoint}})
+			isMnt, err := ensureMountPoint(mountPoint, mounter)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedIsMnt, isMnt)
+
+			content, err := os.ReadFile(outsideFile)
+			require.NoError(t, err)
+			assert.Equal(t, outsideContent, string(content))
+			entries, err := os.ReadDir(mountPoint)
+			require.NoError(t, err)
+			require.Len(t, entries, 1, "the probe must leave only the entry it did not create")
+			assert.Equal(t, filepath.Base(takenFile), entries[0].Name())
+		})
+	}
+
+	t.Run("concurrent probes", func(t *testing.T) {
+		mountPoint := t.TempDir()
+
+		errs := make(chan error, 64)
+		for range cap(errs) {
+			go func() { errs <- syncMountPointDirectory(mountPoint) }()
+		}
+		for range cap(errs) {
+			assert.NoError(t, <-errs)
+		}
+	})
+}
+
+func TestEnsureMountPointNotMounted(t *testing.T) {
+	dir := t.TempDir()
+	modTime := time.Now().Add(-time.Hour).Truncate(time.Second)
+	require.NoError(t, os.Chtimes(dir, modTime, modTime))
+
+	isMnt, err := ensureMountPoint(dir, mount.NewFakeMounter(nil))
+	require.NoError(t, err)
+	assert.False(t, isMnt)
+
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.True(t, info.ModTime().Equal(modTime), "a directory that is not mounted must not be probed")
 }
