@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -115,6 +116,13 @@ func NewLonghornVolumeAttachmentController(
 		return nil, err
 	}
 	vac.cacheSyncs = append(vac.cacheSyncs, ds.KubeNodeInformer.HasSynced)
+
+	if _, err = ds.SnapshotInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+		DeleteFunc: vac.enqueueForSnapshotDeletion,
+	}, 0); err != nil {
+		return nil, err
+	}
+	vac.cacheSyncs = append(vac.cacheSyncs, ds.SnapshotInformer.HasSynced)
 
 	return vac, nil
 }
@@ -250,6 +258,35 @@ func (vac *VolumeAttachmentController) enqueueNodeChange(obj interface{}) {
 	}
 }
 
+func (vac *VolumeAttachmentController) enqueueForSnapshotDeletion(obj any) {
+	snap, ok := obj.(*longhorn.Snapshot)
+	if !ok {
+		deletedState, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			utilruntime.HandleError(fmt.Errorf("received unexpected obj: %#v", obj))
+			return
+		}
+		snap, ok = deletedState.Obj.(*longhorn.Snapshot)
+		if !ok {
+			utilruntime.HandleError(fmt.Errorf("DeletedFinalStateUnknown contained invalid object: %#v", deletedState.Obj))
+			return
+		}
+	}
+
+	va, err := vac.ds.GetLHVolumeAttachmentRO(types.GetLHVolumeAttachmentNameFromVolumeName(snap.Spec.Volume))
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			utilruntime.HandleError(fmt.Errorf("failed to get Longhorn VolumeAttachment of volume %v when enqueuing deleted snapshot %v: %v", snap.Spec.Volume, snap.Name, err))
+		}
+		return
+	}
+
+	ticketID := longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snap.Name)
+	if _, ok := va.Spec.AttachmentTickets[ticketID]; ok {
+		vac.enqueueVolumeAttachment(va)
+	}
+}
+
 func (vac *VolumeAttachmentController) Run(workers int, stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
 	defer vac.queue.ShutDown()
@@ -368,6 +405,10 @@ func (vac *VolumeAttachmentController) reconcile(vaName string) (err error) {
 
 	vac.handleNodeCordoned(va, vol)
 
+	if err = vac.cleanupOrphanSnapshotAttachmentTickets(va); err != nil {
+		return err
+	}
+
 	vac.handleVolumeDetachment(va, vol)
 
 	vac.handleVolumeAttachment(va, vol)
@@ -412,6 +453,52 @@ func (vac *VolumeAttachmentController) handleNodeCordoned(va *longhorn.VolumeAtt
 			delete(va.Spec.AttachmentTickets, manualAttachmentTicket.ID)
 		}
 	}
+}
+
+// cleanupOrphanSnapshotAttachmentTickets removes the snapshot-controller
+// tickets whose Snapshot CR no longer exists.
+//
+// These tickets belong to the snapshot controller, and this controller normally
+// only reads va.Spec. The cleanup is done here because an orphan ticket must be
+// gone before this controller decides where to attach the volume.
+func (vac *VolumeAttachmentController) cleanupOrphanSnapshotAttachmentTickets(va *longhorn.VolumeAttachment) error {
+	prefix := longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, "")
+	orphans := map[string]bool{}
+	for ticketID := range va.Spec.AttachmentTickets {
+		if strings.HasPrefix(ticketID, prefix) {
+			orphans[ticketID] = true
+		}
+	}
+	if len(orphans) == 0 {
+		return nil
+	}
+
+	snapshots, err := vac.ds.ListVolumeSnapshotsRO(va.Spec.Volume)
+	if err != nil {
+		return errors.Wrapf(err, "failed to list snapshots for volume %v", va.Spec.Volume)
+	}
+	for _, snap := range snapshots {
+		delete(orphans, longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snap.Name))
+	}
+	if len(orphans) == 0 {
+		return nil
+	}
+
+	// The cache may be behind, so confirm with the API server before removing a ticket.
+	snapshotList, err := vac.ds.ListVolumeSnapshotsUncached(va.Spec.Volume)
+	if err != nil {
+		return errors.Wrapf(err, "failed to list uncached snapshots for volume %v", va.Spec.Volume)
+	}
+	for i := range snapshotList.Items {
+		delete(orphans, longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snapshotList.Items[i].Name))
+	}
+
+	log := getLoggerForLHVolumeAttachment(vac.logger, va)
+	for ticketID := range orphans {
+		log.Infof("Deleting orphan snapshot attachment ticket %v because its snapshot no longer exists", ticketID)
+		delete(va.Spec.AttachmentTickets, ticketID)
+	}
+	return nil
 }
 
 func (vac *VolumeAttachmentController) handleVolumeMigration(va *longhorn.VolumeAttachment, vol *longhorn.Volume) {

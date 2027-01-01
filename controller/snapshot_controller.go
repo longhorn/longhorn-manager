@@ -494,6 +494,18 @@ func (sc *SnapshotController) reconcile(snapshotName string) (err error) {
 			return sc.handleAttachmentTicketDeletion(snapshot)
 		}
 
+		// If the active running engine already reports a valid snapshot list
+		// without this snapshot (for example, a system snapshot purged during
+		// replica rebuild), finish CR cleanup without creating a new attachment
+		// ticket.
+		if isSnapshotRemovedFromRunningEngine(snapshot, engine) {
+			sc.clearChildSnapshotChecksums(snapshot)
+			if err = sc.handleAttachmentTicketDeletion(snapshot); err != nil {
+				return err
+			}
+			return sc.ds.RemoveFinalizerForSnapshot(snapshot)
+		}
+
 		if err := sc.handleAttachmentTicketCreation(snapshot, true); err != nil {
 			return err
 		}
@@ -506,25 +518,7 @@ func (sc *SnapshotController) reconcile(snapshotName string) (err error) {
 			return err
 		}
 
-		// Best-effort cleanup.
-		// The child snapshot data content will change since the deleting parent snapshot data will be coalesced into its child.
-		for childSnapshotName := range snapshot.Status.Children {
-			if childSnapshotName == "volume-head" {
-				continue
-			}
-			childSnapshot, err := sc.ds.GetSnapshot(childSnapshotName)
-			if err != nil {
-				sc.logger.WithError(err).Errorf("Failed to get the child snapshot %s during snapshot %s deletion", childSnapshotName, snapshotName)
-				continue
-			}
-			if childSnapshot.Status.Checksum != "" {
-				childSnapshot.Status.Checksum = ""
-				if _, err = sc.ds.UpdateSnapshotStatus(childSnapshot); err != nil {
-					sc.logger.WithError(err).Errorf("Failed to clean up the child snapshot %s checksum during snapshot %s deletion", childSnapshotName, snapshotName)
-					continue
-				}
-			}
-		}
+		sc.clearChildSnapshotChecksums(snapshot)
 
 		// Wait for the snapshot to be removed from engine.Status.Snapshots
 		engine, err = sc.ds.GetEngineRO(engine.Name)
@@ -746,6 +740,46 @@ func (sc *SnapshotController) isVolumeDeletedOrBeingDeleted(volumeName string) (
 		return false, err
 	}
 	return !volume.DeletionTimestamp.IsZero(), nil
+}
+
+func isSnapshotRemovedFromRunningEngine(snapshot *longhorn.Snapshot, engine *longhorn.Engine) bool {
+	if engine == nil || engine.Status.CurrentState != longhorn.InstanceStateRunning {
+		return false
+	}
+	if !engine.Spec.Active || len(engine.Status.Snapshots) == 0 || engine.Status.SnapshotsError != "" {
+		return false
+	}
+	if _, exists := engine.Status.Snapshots[snapshot.Name]; exists {
+		return false
+	}
+	// Only treat the snapshot as already removed when it was previously
+	// discovered from engine.Status.Snapshots (CreateSnapshot=false or
+	// CreationTime already populated). A freshly requested user snapshot
+	// whose CreationTime is still empty may exist in the engine process
+	// before the next monitor poll populates engine.Status.Snapshots.
+	return !snapshot.Spec.CreateSnapshot || snapshot.Status.CreationTime != ""
+}
+
+func (sc *SnapshotController) clearChildSnapshotChecksums(snapshot *longhorn.Snapshot) {
+	// Best-effort cleanup.
+	// The child snapshot data content will change since the deleting parent snapshot data will be coalesced into its child.
+	for childSnapshotName := range snapshot.Status.Children {
+		if childSnapshotName == "volume-head" {
+			continue
+		}
+		childSnapshot, err := sc.ds.GetSnapshot(childSnapshotName)
+		if err != nil {
+			sc.logger.WithError(err).Errorf("Failed to get the child snapshot %s during snapshot %s deletion", childSnapshotName, snapshot.Name)
+			continue
+		}
+		if childSnapshot.Status.Checksum != "" {
+			childSnapshot.Status.Checksum = ""
+			if _, err = sc.ds.UpdateSnapshotStatus(childSnapshot); err != nil {
+				sc.logger.WithError(err).Errorf("Failed to clean up the child snapshot %s checksum during snapshot %s deletion", childSnapshotName, snapshot.Name)
+				continue
+			}
+		}
+	}
 }
 
 func syncSnapshotWithSnapshotInfo(logger logrus.FieldLogger, snap *longhorn.Snapshot, snapInfo *longhorn.SnapshotInfo, restoreSize int64) error {
