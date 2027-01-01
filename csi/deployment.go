@@ -410,6 +410,9 @@ func NewPluginDeployment(namespace, serviceAccount, nodeDriverRegistrarImage, li
 							Name:            "longhorn-liveness-probe",
 							ImagePullPolicy: imagePullPolicy,
 							Image:           livenessProbeImage,
+							SecurityContext: &corev1.SecurityContext{
+								AllowPrivilegeEscalation: ptr.To(false),
+							},
 							Args: []string{
 								"--v=4",
 								fmt.Sprintf("--csi-address=%s", GetInContainerCSISocketFilePath()),
