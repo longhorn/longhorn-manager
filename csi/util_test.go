@@ -563,25 +563,47 @@ func TestSyncMountPointDirectory(t *testing.T) {
 		})
 	}
 
-	t.Run("entry at the probe file name", func(t *testing.T) {
-		mountPoint := t.TempDir()
-		outsideFile := filepath.Join(t.TempDir(), "existing")
-		require.NoError(t, os.WriteFile(outsideFile, []byte(outsideContent), 0600))
+	// A fixed random source makes util.RandomID() predictable, so an entry can be put at the name the probe opens:
+	// 16 zero bytes give "00000000" and 16 bytes of 0x11 give "11111111".
+	collisionTests := map[string]struct {
+		randomSource  []byte
+		expectedIsMnt bool
+	}{
+		"probe file name taken once": {
+			randomSource:  append(make([]byte, 16), bytes.Repeat([]byte{0x11}, 16)...),
+			expectedIsMnt: true,
+		},
+		"probe file name taken on every attempt": {
+			randomSource:  make([]byte, 16*mountPointProbeFileAttempts),
+			expectedIsMnt: false,
+		},
+	}
+	for name, tc := range collisionTests {
+		t.Run(name, func(t *testing.T) {
+			mountPoint := t.TempDir()
+			outsideFile := filepath.Join(t.TempDir(), "existing")
+			require.NoError(t, os.WriteFile(outsideFile, []byte(outsideContent), 0600))
+			takenFile := filepath.Join(mountPoint, tempTestMountPointValidStatusFile+".00000000")
+			require.NoError(t, os.Symlink(outsideFile, takenFile))
 
-		// A zero random source makes util.RandomID() return "00000000", so the probe file name is known.
-		uuid.SetRand(bytes.NewReader(make([]byte, 16)))
-		t.Cleanup(func() { uuid.SetRand(nil) })
-		probeFile := filepath.Join(mountPoint, tempTestMountPointValidStatusFile+".00000000")
-		require.NoError(t, os.Symlink(outsideFile, probeFile))
+			uuid.SetRand(bytes.NewReader(tc.randomSource))
+			t.Cleanup(func() { uuid.SetRand(nil) })
 
-		require.ErrorIs(t, syncMountPointDirectory(mountPoint), os.ErrExist)
+			// ensureMountPoint unmounts the path and returns false when the probe fails.
+			mounter := mount.NewFakeMounter([]mount.MountPoint{{Device: "/dev/longhorn/vol", Path: mountPoint}})
+			isMnt, err := ensureMountPoint(mountPoint, mounter)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedIsMnt, isMnt)
 
-		content, err := os.ReadFile(outsideFile)
-		require.NoError(t, err)
-		assert.Equal(t, outsideContent, string(content))
-		_, err = os.Lstat(probeFile)
-		assert.NoError(t, err, "an entry the probe did not create must not be removed")
-	})
+			content, err := os.ReadFile(outsideFile)
+			require.NoError(t, err)
+			assert.Equal(t, outsideContent, string(content))
+			entries, err := os.ReadDir(mountPoint)
+			require.NoError(t, err)
+			require.Len(t, entries, 1, "the probe must leave only the entry it did not create")
+			assert.Equal(t, filepath.Base(takenFile), entries[0].Name())
+		})
+	}
 
 	t.Run("concurrent probes", func(t *testing.T) {
 		mountPoint := t.TempDir()

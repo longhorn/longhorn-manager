@@ -42,6 +42,7 @@ const (
 	nsmounterPath = "/usr/local/sbin/nsmounter"
 
 	tempTestMountPointValidStatusFile = ".longhorn-volume-mount-point-test.tmp"
+	mountPointProbeFileAttempts       = 3
 )
 
 func logCSIRequest(log *logrus.Entry, function string, req any) {
@@ -473,8 +474,16 @@ func syncMountPointDirectory(targetPath string) error {
 	// an I/O operation will make the targetPath mount point invalid immediately
 	// The mount point is the volume root, which the workload controls. Create the probe file exclusively, so that a
 	// symlink placed there is never followed, and under a unique name, so that concurrent probes do not collide.
-	tempFile := path.Join(targetPath, tempTestMountPointValidStatusFile+"."+util.RandomID())
-	f, err := os.OpenFile(tempFile, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_SYNC|unix.O_NOFOLLOW, 0666)
+	// A name that is already taken does not mean the mount is broken, so try another one.
+	var tempFile string
+	var f *os.File
+	for range mountPointProbeFileAttempts {
+		tempFile = path.Join(targetPath, tempTestMountPointValidStatusFile+"."+util.RandomID())
+		f, err = os.OpenFile(tempFile, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_SYNC|unix.O_NOFOLLOW, 0666)
+		if !errors.Is(err, os.ErrExist) {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}
