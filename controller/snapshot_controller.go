@@ -743,10 +743,10 @@ func (sc *SnapshotController) isVolumeDeletedOrBeingDeleted(volumeName string) (
 }
 
 func isSnapshotRemovedFromRunningEngine(snapshot *longhorn.Snapshot, engine *longhorn.Engine) bool {
-	if engine == nil || !engine.Spec.Active || engine.Status.CurrentState != longhorn.InstanceStateRunning {
+	if engine == nil || engine.Status.CurrentState != longhorn.InstanceStateRunning {
 		return false
 	}
-	if len(engine.Status.Snapshots) == 0 || engine.Status.SnapshotsError != "" {
+	if !engine.Spec.Active || len(engine.Status.Snapshots) == 0 || engine.Status.SnapshotsError != "" {
 		return false
 	}
 	if _, exists := engine.Status.Snapshots[snapshot.Name]; exists {

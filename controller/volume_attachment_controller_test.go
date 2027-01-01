@@ -1107,8 +1107,8 @@ func TestCleanupOrphanSnapshotAttachmentTickets(t *testing.T) {
 		liveSnap := makeVolumeSnap(longLiveName)
 		liveTicket := makeSnapTicket(longLiveName, TestNode1)
 		orphanTicket := makeSnapTicket(longOrphanName, TestNode2)
-		require.Len(t, liveTicket.ID, maxAttachmentTicketIDLength)
-		require.Len(t, orphanTicket.ID, maxAttachmentTicketIDLength)
+		require.Len(t, liveTicket.ID, 253)
+		require.Len(t, orphanTicket.ID, 253)
 
 		va := newVolumeAttachment(TestVolumeName)
 		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
@@ -1125,6 +1125,35 @@ func TestCleanupOrphanSnapshotAttachmentTickets(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, retVA.Spec.AttachmentTickets, liveTicket.ID)
 		assert.NotContains(t, retVA.Spec.AttachmentTickets, orphanTicket.ID)
+	})
+
+	t.Run("same-name snapshot on another volume does not preserve orphan ticket", func(t *testing.T) {
+		vol := newVolume(TestVolumeName, 1)
+		vol.Status.OwnerID = TestOwnerID1
+		vol.Status.State = longhorn.VolumeStateDetached
+
+		otherVolSnap := newSnapshot("reused-snap-1")
+		otherVolSnap.Labels = types.GetVolumeLabels("other-volume")
+		otherVolSnap.Spec.Volume = "other-volume"
+
+		orphanTicket := makeSnapTicket("reused-snap-1", TestNode2)
+		va := newVolumeAttachment(TestVolumeName)
+		va.Spec.AttachmentTickets = map[string]*longhorn.AttachmentTicket{
+			orphanTicket.ID: orphanTicket,
+		}
+
+		vac, lhClient := newFixture(t, vol, va, []*longhorn.Snapshot{otherVolSnap}, nil)
+		key, err := cache.MetaNamespaceKeyFunc(va)
+		require.NoError(t, err)
+		require.NoError(t, vac.syncHandler(key))
+
+		retVol, err := lhClient.LonghornV1beta2().Volumes(TestNamespace).Get(context.TODO(), vol.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, retVol.Spec.NodeID)
+
+		retVA, err := lhClient.LonghornV1beta2().VolumeAttachments(TestNamespace).Get(context.TODO(), va.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, retVA.Spec.AttachmentTickets)
 	})
 
 	t.Run("enqueueForSnapshotDeletion enqueues VA only when snapshot ticket is present", func(t *testing.T) {

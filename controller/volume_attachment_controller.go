@@ -455,93 +455,49 @@ func (vac *VolumeAttachmentController) handleNodeCordoned(va *longhorn.VolumeAtt
 	}
 }
 
-const maxAttachmentTicketIDLength = 253
-
-// cleanupOrphanSnapshotAttachmentTickets removes snapshot-controller attachment
-// tickets whose corresponding Snapshot CR no longer exists, after confirming
-// against the API server so informer cache lag cannot cause false deletion.
+// cleanupOrphanSnapshotAttachmentTickets removes the snapshot-controller
+// tickets whose Snapshot CR no longer exists.
+//
+// These tickets belong to the snapshot controller, and this controller normally
+// only reads va.Spec. The cleanup is done here because an orphan ticket must be
+// gone before this controller decides where to attach the volume.
 func (vac *VolumeAttachmentController) cleanupOrphanSnapshotAttachmentTickets(va *longhorn.VolumeAttachment) error {
-	log := getLoggerForLHVolumeAttachment(vac.logger, va)
-	snapshotTicketPrefix := string(longhorn.AttacherTypeSnapshotController) + "-"
-
-	var cachedVolumeTickets map[string]struct{}
-	var missingTickets []string
-	hasTruncatedTicket := false
-
-	for ticketID, ticket := range va.Spec.AttachmentTickets {
-		if ticket == nil || ticket.Type != longhorn.AttacherTypeSnapshotController {
-			continue
-		}
-		if !strings.HasPrefix(ticketID, snapshotTicketPrefix) {
-			continue
-		}
-
-		if len(ticketID) < maxAttachmentTicketIDLength {
-			snapName := strings.TrimPrefix(ticketID, snapshotTicketPrefix)
-			if snapName == "" {
-				continue
-			}
-			if _, err := vac.ds.GetSnapshotRO(snapName); err == nil {
-				continue
-			} else if !apierrors.IsNotFound(err) {
-				return errors.Wrapf(err, "failed to check snapshot %v for attachment ticket %v", snapName, ticketID)
-			}
-			missingTickets = append(missingTickets, ticketID)
-			continue
-		}
-
-		hasTruncatedTicket = true
-		if cachedVolumeTickets == nil {
-			snapshots, err := vac.ds.ListVolumeSnapshotsRO(va.Spec.Volume)
-			if err != nil {
-				return errors.Wrapf(err, "failed to list snapshots for volume %v", va.Spec.Volume)
-			}
-			cachedVolumeTickets = make(map[string]struct{}, len(snapshots))
-			for _, snap := range snapshots {
-				cachedVolumeTickets[longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snap.Name)] = struct{}{}
-			}
-		}
-		if _, ok := cachedVolumeTickets[ticketID]; !ok {
-			missingTickets = append(missingTickets, ticketID)
+	prefix := longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, "")
+	orphans := map[string]bool{}
+	for ticketID := range va.Spec.AttachmentTickets {
+		if strings.HasPrefix(ticketID, prefix) {
+			orphans[ticketID] = true
 		}
 	}
-
-	if len(missingTickets) == 0 {
+	if len(orphans) == 0 {
 		return nil
 	}
 
-	if len(missingTickets) == 1 && !hasTruncatedTicket {
-		ticketID := missingTickets[0]
-		snapName := strings.TrimPrefix(ticketID, snapshotTicketPrefix)
-		_, err := vac.ds.GetLonghornSnapshotUncached(snapName)
-		if err == nil {
-			return nil
-		}
-		if !apierrors.IsNotFound(err) {
-			return errors.Wrapf(err, "failed to verify snapshot %v on API server for attachment ticket %v", snapName, ticketID)
-		}
-		log.Infof("Deleting orphan snapshot attachment ticket %v because snapshot %v no longer exists", ticketID, snapName)
-		delete(va.Spec.AttachmentTickets, ticketID)
+	snapshots, err := vac.ds.ListVolumeSnapshotsRO(va.Spec.Volume)
+	if err != nil {
+		return errors.Wrapf(err, "failed to list snapshots for volume %v", va.Spec.Volume)
+	}
+	for _, snap := range snapshots {
+		delete(orphans, longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snap.Name))
+	}
+	if len(orphans) == 0 {
 		return nil
 	}
 
+	// The cache may be behind, so confirm with the API server before removing a ticket.
 	snapshotList, err := vac.ds.ListVolumeSnapshotsUncached(va.Spec.Volume)
 	if err != nil {
 		return errors.Wrapf(err, "failed to list uncached snapshots for volume %v", va.Spec.Volume)
 	}
-	liveTickets := make(map[string]struct{}, len(snapshotList.Items))
 	for i := range snapshotList.Items {
-		liveTickets[longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snapshotList.Items[i].Name)] = struct{}{}
+		delete(orphans, longhorn.GetAttachmentTicketID(longhorn.AttacherTypeSnapshotController, snapshotList.Items[i].Name))
 	}
 
-	for _, ticketID := range missingTickets {
-		if _, exists := liveTickets[ticketID]; exists {
-			continue
-		}
+	log := getLoggerForLHVolumeAttachment(vac.logger, va)
+	for ticketID := range orphans {
 		log.Infof("Deleting orphan snapshot attachment ticket %v because its snapshot no longer exists", ticketID)
 		delete(va.Spec.AttachmentTickets, ticketID)
 	}
-
 	return nil
 }
 
