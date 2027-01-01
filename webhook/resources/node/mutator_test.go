@@ -13,6 +13,23 @@ import (
 // The provisioningMode field is omitempty, so an unset mode has no key in the
 // stored object: the stamp must be an "add" op, a "replace" would be rejected
 // when the API server applies the patch.
+func TestDiskPatchPath(t *testing.T) {
+	tests := []struct {
+		name string
+		want string
+	}{
+		{name: "default", want: `"/spec/disks/default/tags"`},
+		{name: "a/b", want: `"/spec/disks/a~1b/tags"`},
+		{name: "a~b", want: `"/spec/disks/a~0b/tags"`},
+		{name: "a~1b", want: `"/spec/disks/a~01b/tags"`},
+		{name: `a"b`, want: `"/spec/disks/a\"b/tags"`},
+		{name: `a\b`, want: `"/spec/disks/a\\b/tags"`},
+	}
+	for _, tt := range tests {
+		require.Equal(t, tt.want, diskPatchPath(tt.name, "tags"))
+	}
+}
+
 func TestMutateStampsLVMDiskProvisioningModeWithAddOp(t *testing.T) {
 	node := &longhorn.Node{
 		Spec: longhorn.NodeSpec{
