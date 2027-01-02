@@ -82,7 +82,7 @@ func mutate(oldDisks map[string]longhorn.DiskSpec, newObj runtime.Object) (admis
 	} else {
 		for name, disk := range node.Spec.Disks {
 			if disk.Tags == nil {
-				patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/disks/%s/tags", "value": []}`, name))
+				patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": %s, "value": []}`, diskPatchPath(name, "tags")))
 			} else {
 				if len(disk.Tags) > 0 {
 					tags := deduplicateTags(disk.Tags)
@@ -91,16 +91,16 @@ func mutate(oldDisks map[string]longhorn.DiskSpec, newObj runtime.Object) (admis
 						err = errors.Wrapf(err, "failed to get JSON encoding for node %v disk labels", node.Name)
 						return nil, werror.NewInvalidError(err.Error(), "")
 					}
-					patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/disks/%s/tags", "value": %s}`, name, string(bytes)))
+					patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": %s, "value": %s}`, diskPatchPath(name, "tags"), string(bytes)))
 				}
 			}
 
 			switch disk.Type {
 			case "":
-				patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/disks/%s/diskType", "value": "filesystem"}`, name))
+				patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": %s, "value": "filesystem"}`, diskPatchPath(name, "diskType")))
 			case longhorn.DiskTypeBlock:
 				if disk.DiskDriver == longhorn.DiskDriverNone {
-					patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": "/spec/disks/%s/diskDriver", "value": "auto"}`, name))
+					patchOps = append(patchOps, fmt.Sprintf(`{"op": "replace", "path": %s, "value": "auto"}`, diskPatchPath(name, "diskDriver")))
 				}
 			}
 
@@ -116,7 +116,7 @@ func mutate(oldDisks map[string]longhorn.DiskSpec, newObj runtime.Object) (admis
 				if mode == "" {
 					mode = types.DefaultLocalDataEngineProvisioningMode
 				}
-				patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": "/spec/disks/%s/provisioningMode", "value": "%s"}`, name, mode))
+				patchOps = append(patchOps, fmt.Sprintf(`{"op": "add", "path": %s, "value": "%s"}`, diskPatchPath(name, "provisioningMode"), mode))
 			}
 		}
 	}
@@ -131,6 +131,14 @@ func mutate(oldDisks map[string]longhorn.DiskSpec, newObj runtime.Object) (admis
 	}
 
 	return patchOps, nil
+}
+
+// diskPatchPath returns the JSON-encoded JSONPatch path for a disk field,
+// escaping the disk name as a single JSON Pointer reference token (RFC 6901).
+func diskPatchPath(name, field string) string {
+	escaped := strings.NewReplacer("~", "~0", "/", "~1").Replace(name)
+	path, _ := json.Marshal("/spec/disks/" + escaped + "/" + field)
+	return string(path)
 }
 
 func deduplicateTags(inputTags []string) []string {

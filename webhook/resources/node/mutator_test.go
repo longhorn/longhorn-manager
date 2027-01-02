@@ -10,6 +10,13 @@ import (
 	longhorn "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 )
 
+func TestDiskPatchPath(t *testing.T) {
+	require.Equal(t, `"/spec/disks/disk-1/tags"`, diskPatchPath("disk-1", "tags"))
+	require.Equal(t, `"/spec/disks/a~1b/tags"`, diskPatchPath("a/b", "tags"))
+	require.Equal(t, `"/spec/disks/a~0b/tags"`, diskPatchPath("a~b", "tags"))
+	require.Equal(t, `"/spec/disks/a\"b/tags"`, diskPatchPath(`a"b`, "tags"))
+}
+
 // The provisioningMode field is omitempty, so an unset mode has no key in the
 // stored object: the stamp must be an "add" op, a "replace" would be rejected
 // when the API server applies the patch.
